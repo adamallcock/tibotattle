@@ -69,39 +69,54 @@ const durableHistoryFixture = (target = 'darwin-arm64') => ({ ...fixture(target)
   buildNumber: '2026112701', bundleVersion: '1039', predecessorAsarSha256: published030Asars[target] });
 const published030 = { version: '0.1.30', sourceRevision: '0bb1fa31932a56adeb54d8abbb17118d2e1d434f',
   buildNumber: '2026112101', bundleVersion: '1038' };
-test('v6 admits only 031 and pins both 030 architectures and their exact signed ASARs', async () => {
-  const bytes = await readFile(new URL('./fixtures/releases/v0.1.30/release-manifest.json', import.meta.url));
-  assert.equal(hash(bytes), '55e976ef04b8193530d6a33580b16ae0cf1f35ac12bb643054dfbbe9965d6cfe');
+const published031Asars = {
+  'darwin-arm64': '1d099315ffc01c9d162020337fb42861a4552b302ce115ab26de03076c7d8df5',
+  'darwin-x64': 'ce1d0b7ffd8f0cf42707adfbf0e4c073058bcb1adcbc7219b83109992dfc13ab',
+};
+const astraFixture = target => ({ ...fixture(target),
+  schemaVersion: 'tibotattle-production-electron-update-intake-v7', version: '0.1.32',
+  buildNumber: '2026121101', bundleVersion: '1040', predecessorAsarSha256: published031Asars[target] });
+const published031 = { version: '0.1.31', sourceRevision: 'a8a650092ca371db9df54279b86c34b947636909',
+  buildNumber: '2026112701', bundleVersion: '1039' };
+for (const [predecessor, asars, manifestHash, makeIntake, previousIntake] of [
+  [published030, published030Asars, '55e976ef04b8193530d6a33580b16ae0cf1f35ac12bb643054dfbbe9965d6cfe',
+    durableHistoryFixture, modelSupportFixture],
+  [published031, published031Asars, 'b3cbec0c09dcb1920022f801dfb27d5d0b24f163489666433f844a983a6ee402',
+    astraFixture, durableHistoryFixture],
+]) test(`${makeIntake('darwin-arm64').schemaVersion} pins both immutable ${predecessor.version} DMGs and signed ASARs`, async () => {
+  const bytes = await readFile(new URL(`./fixtures/releases/v${predecessor.version}/release-manifest.json`, import.meta.url));
+  assert.equal(hash(bytes), manifestHash);
   const manifest = JSON.parse(bytes);
-  assert.equal(manifest.commit, published030.sourceRevision);
-  assert.equal(manifest.version, published030.version);
-  for (const [index, target] of Object.keys(published030Asars).entries()) {
-    const identity = durableHistoryFixture(target);
+  assert.equal(manifest.commit, predecessor.sourceRevision);
+  assert.equal(manifest.version, predecessor.version);
+  for (const [index, target] of Object.keys(asars).entries()) {
+    const identity = makeIntake(target);
     const input = runner.validateProductionUpdateIntake(identity);
     const artifact = manifest.artifacts.find(row => row.platform === 'macos' && row.architecture === input.architecture);
     assert.equal(input.predecessorDmgSha256, artifact.sha256);
     assert.equal(input.predecessorUrl, artifact.downloadUrl);
-    assert.equal(input.feedUrl, runner.validateProductionUpdateIntake(modelSupportFixture(target)).feedUrl);
-    assert.equal(input.candidateUrl, `https://github.com/adamallcock/tibotattle/releases/download/v0.1.31/TiboTattle-0.1.31-mac-${input.architecture}.dmg`);
-    const pkg = { name: 'app-usagemonitor', version: published030.version,
-      tibotattleDistribution: createProductionDistributionMetadata({ ...published030, target }) };
-    const plist = { CFBundleIdentifier: 'com.usagemonitor.local', CFBundleShortVersionString: published030.version,
-      CFBundleVersion: published030.bundleVersion };
+    assert.equal(input.feedUrl, runner.validateProductionUpdateIntake(previousIntake(target)).feedUrl);
+    assert.equal(input.candidateUrl, `https://github.com/adamallcock/tibotattle/releases/download/v${identity.version}/TiboTattle-${identity.version}-mac-${input.architecture}.dmg`);
+    const pkg = { name: 'app-usagemonitor', version: predecessor.version,
+      tibotattleDistribution: createProductionDistributionMetadata({ ...predecessor, target }) };
+    const plist = { CFBundleIdentifier: 'com.usagemonitor.local', CFBundleShortVersionString: predecessor.version,
+      CFBundleVersion: predecessor.bundleVersion };
     assert.deepEqual(runner.validateProductionUpdatePredecessorMetadata(input, pkg, plist), pkg.tibotattleDistribution);
-    for (const change of [{ schemaVersion: fixture().schemaVersion }, { schemaVersion: modelSupportFixture().schemaVersion },
-      { version: '0.1.30', bundleVersion: '1038' }, { bundleVersion: '1038' }, { bundleVersion: identity.buildNumber },
-      { buildNumber: '2026112702' }, { buildNumber: 2026112701 }, { predecessorAsarSha256: 'f'.repeat(64) },
-      { predecessorAsarSha256: Object.values(published030Asars)[1 - index] },
+    for (const change of [{ schemaVersion: fixture().schemaVersion }, { schemaVersion: previousIntake(target).schemaVersion },
+      { version: predecessor.version, bundleVersion: predecessor.bundleVersion }, { bundleVersion: predecessor.bundleVersion },
+      { bundleVersion: identity.buildNumber }, { buildNumber: predecessor.buildNumber },
+      { buildNumber: Number(identity.buildNumber) }, { predecessorAsarSha256: 'f'.repeat(64) },
+      { predecessorAsarSha256: Object.values(asars)[1 - index] },
       { predecessorUrl: 'https://example.invalid' }, { feedUrl: 'https://example.invalid' }]) {
       assert.throws(() => runner.validateProductionUpdateIntake({ ...identity, ...change }));
     }
     for (const change of [{ sourceRevision: 'a'.repeat(40) }, { buildNumber: identity.buildNumber },
-      { target: Object.keys(published030Asars)[1 - index] }]) {
+      { target: Object.keys(asars)[1 - index] }]) {
       const altered = structuredClone(pkg);
       Object.assign(altered.tibotattleDistribution, change);
       assert.throws(() => runner.validateProductionUpdatePredecessorMetadata(input, altered, plist));
     }
-    assert.throws(() => runner.validateProductionUpdatePredecessorMetadata(input, pkg, { ...plist, CFBundleVersion: '1039' }));
+    assert.throws(() => runner.validateProductionUpdatePredecessorMetadata(input, pkg, { ...plist, CFBundleVersion: identity.bundleVersion }));
   }
 });
 
@@ -243,7 +258,8 @@ test('predecessor metadata refuses mixed source, build, bundle, architecture and
 });
 test('live feed must bind both exact artifacts and cannot redirect the updater', () => {
   const identities = [fixture(), { ...fixture(), version: '0.1.23', bundleVersion: '1030' },
-    currentFixture(), replacementFixture(), terraFixture(), modelSupportFixture(), durableHistoryFixture()];
+    currentFixture(), replacementFixture(), terraFixture(), modelSupportFixture(), durableHistoryFixture(),
+    astraFixture('darwin-arm64')];
   for (const identity of identities) {
     const { version } = identity;
     const zip = Buffer.from('signed ZIP'), dmg = Buffer.from('signed DMG');
@@ -276,7 +292,8 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
   [replacementFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V3, published026],
   [terraFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V4, published028],
   [modelSupportFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5, Object.values(published029)],
-  [durableHistoryFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, Object.values(published030)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
+  [durableHistoryFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, Object.values(published030)],
+  [astraFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, Object.values(published031)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'production-update-plan-v2-')));
   try {
     for (const target of ['darwin-arm64', 'darwin-x64']) {
@@ -290,7 +307,10 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
         result.predecessorBuildNumber, result.predecessorBundleVersion], published);
       assert.equal(result.predecessorProcessesExitedNaturally, false);
       for (const key of ['postRestartActivityIndexed', 'postRestartRefreshNoDuplicates']) {
-        assert.equal(result[key], schema === runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6 ? false : undefined);
+        const checksPostRestart = [
+          runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7,
+        ].includes(schema);
+        assert.equal(result[key], checksPostRestart ? false : undefined);
       }
       for (const key of ['productionFeedVerified', 'signedArtifactVerified', 'disposableAccountVerified',
         'updaterRelaunchedCandidate', 'candidateCopiedByRunner', 'ownedProcessesStopped', 'existingCredentialFixture', 'feedOverrideApplied']) {
@@ -639,7 +659,8 @@ test('predecessor API loads exact packed archive bytes with private permissions 
 });
 
 for (const schemaVersion of ['tibotattle-production-electron-update-intake-v3', 'tibotattle-production-electron-update-intake-v4',
-  'tibotattle-production-electron-update-intake-v5', 'tibotattle-production-electron-update-intake-v6'])
+  'tibotattle-production-electron-update-intake-v5', 'tibotattle-production-electron-update-intake-v6',
+  'tibotattle-production-electron-update-intake-v7'])
   test(`${schemaVersion} loads and requires the verified predecessor public ingestion API`, async t => {
   const valid = await predecessorArchiveFixture(t);
   const result = await runner.withProductionUpdatePredecessorIndex({ ...valid.input,
