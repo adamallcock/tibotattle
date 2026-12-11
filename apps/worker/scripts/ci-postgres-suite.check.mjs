@@ -1401,6 +1401,7 @@ async function withPrivateTmp(callback) {
 
 function fakeDocker({
   onRun = () => {},
+  onPull = () => ({ status: 0, stdout: "", stderr: "" }),
   logs = `${INIT_COMPLETE_MARKER}\n`,
   state = "running",
   exists = false,
@@ -1414,7 +1415,7 @@ function fakeDocker({
     calls.push(args);
     switch (args[0]) {
       case "ps": return { status: 0, stdout: exists ? "0123456789ab\n" : "", stderr: "" };
-      case "pull": return { status: 0, stdout: "", stderr: "" };
+      case "pull": return onPull(args);
       case "run": onRun(args); return { status: 0, stdout: "container-id\n", stderr: "" };
       case "inspect": return { status: 0, stdout: `${state}\n`, stderr: "" };
       case "logs": return { status: 0, stdout: logs, stderr: "" };
@@ -1442,11 +1443,12 @@ function fakeClient(row = { server_version_num: "170011", unix_socket: true }) {
 }
 
 test("the container runs the digest-pinned PostgreSQL 17 image as the caller with a private socket mount", () => {
-  assert.match(POSTGRES_IMAGE, /^postgres:17\.\d+-bookworm@sha256:[0-9a-f]{64}$/u);
+  assert.match(POSTGRES_IMAGE, /^postgres@sha256:[0-9a-f]{64}$/u);
   const args = dockerRunArguments({ uid: 1001, gid: 118 });
   const pairs = (flag) => args.flatMap((value, index) => (value === flag ? [args[index + 1]] : []));
   assert.deepEqual(pairs("--user"), ["1001:118"]);
   assert.deepEqual(pairs("--platform"), ["linux/amd64"], "the amd64 digest never runs under emulation");
+  assert.deepEqual(pairs("--pull"), ["never"], "docker run uses the explicitly pulled image");
   assert.deepEqual(pairs("--publish"), ["127.0.0.1:55432:5432"]);
   assert.deepEqual(pairs("--env"), ["POSTGRES_HOST_AUTH_METHOD=trust"]);
   assert.deepEqual(pairs("--volume"), [
@@ -1478,6 +1480,7 @@ test("bring-up creates 0700 caller-owned directories, waits for the final server
       ...paths, run: docker.run, createClient: client.createClient, sleep: async () => {},
     });
     assert.equal(result.status, "ready");
+    assert.equal(result.image, POSTGRES_IMAGE);
     assert.equal(result.serverVersionNum, "170011");
     assert.deepEqual(result.profiles.socket, {
       PG_TEST_SOCKET: join(paths.workDirectory, "socket"),
@@ -1493,6 +1496,50 @@ test("bring-up creates 0700 caller-owned directories, waits for the final server
     assert.deepEqual(client.seen.map(({ host, port, user, ssl }) => [host, port, user, ssl]),
       [[join(paths.workDirectory, "socket"), 5432, "postgres", false]]);
     assert.equal(client.seen[0].password, undefined);
+  });
+});
+
+test("Docker Hub failures fall back to the same pinned linux/amd64 manifest published by Docker on ECR", async () => {
+  await withPrivateTmp(async (paths) => {
+    const fallback = `public.ecr.aws/docker/library/${POSTGRES_IMAGE}`;
+    const docker = fakeDocker({
+      onPull(args) {
+        return args.at(-1) === POSTGRES_IMAGE
+          ? { status: 1, stderr: "toomanyrequests: rate limited" }
+          : { status: 0, stderr: "" };
+      },
+    });
+    const result = await startCiPostgres({
+      platform: "linux", arch: "x64", uid: process.getuid(), gid: process.getgid(),
+      ...paths, run: docker.run, createClient: fakeClient().createClient, sleep: async () => {},
+    });
+    assert.deepEqual(docker.calls.slice(1, 4), [
+      ["pull", "--platform", "linux/amd64", POSTGRES_IMAGE],
+      ["pull", "--platform", "linux/amd64", fallback],
+      dockerRunArguments({ uid: process.getuid(), gid: process.getgid(), workDirectory: paths.workDirectory, image: fallback }),
+    ]);
+    assert.equal(result.image, fallback);
+    assert.equal(result.serverVersionNum, "170011");
+  });
+});
+
+test("both pinned pulls failing prevents container startup and reports fixed failure reasons", async () => {
+  await withPrivateTmp(async (paths) => {
+    const docker = fakeDocker({
+      onPull(args) {
+        return args.at(-1) === POSTGRES_IMAGE
+          ? { status: 1, stderr: "manifest unknown: synthetic-private-detail" }
+          : { status: 1, stderr: "network timeout: synthetic-private-detail" };
+      },
+    });
+    await assert.rejects(startCiPostgres({
+      platform: "linux", arch: "x64", uid: process.getuid(), gid: process.getgid(),
+      ...paths, run: docker.run, createClient: fakeClient().createClient, sleep: async () => {},
+    }), {
+      code: "CI_POSTGRES_IMAGE_PULL_FAILED",
+      message: "CI_POSTGRES_IMAGE_PULL_FAILED: pinned image: Docker Hub manifest unavailable, Docker on ECR Public network failure",
+    });
+    assert.deepEqual(docker.calls.map((args) => args[0]), ["ps", "pull", "pull"]);
   });
 });
 

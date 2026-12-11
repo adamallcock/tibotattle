@@ -8,7 +8,10 @@
  * manifest digest of 17.11-bookworm (multi-platform index
  * sha256:639ab7ceb90e13123085b741fb31ef493fba25463002f6da665352e7b534b652,
  * source docker-library/postgres@2603e26e245e558218728ee14e0a42dcb020dc7f,
- * resolved 2026-09-26). Changing it is a reviewed supply-chain change.
+ * resolved 2026-09-26). Docker also publishes that exact manifest in its
+ * Amazon ECR Public registry, which is used if Docker Hub fails. Changing
+ * the digest or registry list is a reviewed supply-chain change. The
+ * references omit the tag because it can move to a newer image build.
  *
  * Boundary:
  * - The server runs as the caller's uid:gid with /etc/passwd mounted
@@ -55,7 +58,8 @@ import pg from "pg";
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 
 export const POSTGRES_IMAGE =
-  "postgres:17.11-bookworm@sha256:91eb910c44c7ed13f7f1a4ccadaa9ca72ef14cddc04cacb6e070e48eb44731a3";
+  "postgres@sha256:91eb910c44c7ed13f7f1a4ccadaa9ca72ef14cddc04cacb6e070e48eb44731a3";
+const POSTGRES_ECR_IMAGE = `public.ecr.aws/docker/library/${POSTGRES_IMAGE}`;
 export const POSTGRES_IMAGE_PLATFORM = "linux/amd64";
 export const CONTAINER_NAME = "tibotattle-pg-ci";
 export const PRIVATE_TMP_DIRECTORY = "/private/tmp";
@@ -117,6 +121,7 @@ export function dockerRunArguments({
   return Object.freeze([
     "run",
     "--detach",
+    "--pull", "never",
     "--name", CONTAINER_NAME,
     "--platform", POSTGRES_IMAGE_PLATFORM,
     "--user", `${uid}:${gid}`,
@@ -144,6 +149,29 @@ function defaultRun(command, args) {
     return { status: 127, stdout: "", stderr: String(result.error.message) };
   }
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+function imagePullFailure({ stderr }) {
+  // Docker errors can include signed registry URLs. Report fixed reasons only.
+  if (/toomanyrequests|rate.?limit|429 Too Many Requests/iu.test(stderr)) return "rate limited";
+  if (/manifest unknown|manifest not found|no matching manifest/iu.test(stderr)) return "manifest unavailable";
+  if (/unauthorized|denied|authentication required/iu.test(stderr)) return "access denied";
+  if (/timeout|deadline exceeded|connection reset|network is unreachable|no such host/iu.test(stderr)) {
+    return "network failure";
+  }
+  return "pull failed";
+}
+
+function pullPostgresImage(run) {
+  const pull = (image) => run("docker", ["pull", "--platform", POSTGRES_IMAGE_PLATFORM, image]);
+  const dockerHub = pull(POSTGRES_IMAGE);
+  if (dockerHub.status === 0) return POSTGRES_IMAGE;
+
+  const ecr = pull(POSTGRES_ECR_IMAGE);
+  if (ecr.status === 0) return POSTGRES_ECR_IMAGE;
+
+  throw new CiPostgresError("CI_POSTGRES_IMAGE_PULL_FAILED",
+    `pinned image: Docker Hub ${imagePullFailure(dockerHub)}, Docker on ECR Public ${imagePullFailure(ecr)}`);
 }
 
 async function lstatOrNull(path) {
@@ -318,11 +346,8 @@ export async function startCiPostgres({
   const { socketDirectory } = await prepareCiWorkDirectory({
     workDirectory, privateTmpDirectory, privateTmpOwnerUid, uid,
   });
-  const pull = run("docker", ["pull", "--platform", POSTGRES_IMAGE_PLATFORM, POSTGRES_IMAGE]);
-  if (pull.status !== 0) {
-    throw new CiPostgresError("CI_POSTGRES_IMAGE_PULL_FAILED", "docker pull of the pinned image failed");
-  }
-  const started = run("docker", dockerRunArguments({ uid, gid, workDirectory }));
+  const image = pullPostgresImage(run);
+  const started = run("docker", dockerRunArguments({ uid, gid, workDirectory, image }));
   if (started.status !== 0) {
     throw new CiPostgresError("CI_POSTGRES_CONTAINER_START_FAILED", "docker run failed");
   }
@@ -332,7 +357,7 @@ export async function startCiPostgres({
   await verifyPrivateDirectory(socketDirectory, { uid, code: "CI_SOCKET_DIR_MODE_CHANGED" });
   return Object.freeze({
     status: "ready",
-    image: POSTGRES_IMAGE,
+    image,
     container: CONTAINER_NAME,
     serverVersionNum: server.serverVersionNum,
     socketDirectory,
