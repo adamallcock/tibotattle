@@ -152,12 +152,6 @@ describe("baseline projection (manifest version 1)", () => {
     expect(astraCards).toHaveLength(6);
     expect([...new Set(astraCards.map(({ service_tier }) => service_tier))].sort())
       .toEqual(["batch", "priority", "standard"]);
-    expect(astraCards.map((card) => [card.service_tier, card.components.find(
-      ({ usage_component }) => usage_component === "input_cache_write_12h_tokens",
-    )?.price.amount])).toEqual([
-      ["standard", "20"], ["standard", "40"], ["batch", "10"], ["batch", "20"],
-      ["priority", "40"], ["priority", "80"],
-    ]);
     expect(current.priceCards.some((card) => card.model === "gpt-6.3-astra-healthcare")).toBe(false);
     expect(current.plans.some((plan) => plan.id === "promax")).toBe(true);
     const signer = await syntheticSigner();
@@ -168,6 +162,12 @@ describe("baseline projection (manifest version 1)", () => {
     const manifestCards = activeCatalogPriceCards(verified.manifest) as unknown as readonly AccountingPriceCard[];
     expect(manifestCards).not.toBe(APP_OFFICIAL_PRICE_CARDS);
     expect(JSON.stringify(manifestCards)).toBe(JSON.stringify(APP_OFFICIAL_PRICE_CARDS));
+    expect(manifestCards.filter(({ model }) => model === "gpt-6.3-astra").map((card) => [card.service_tier, card.components.find(
+      ({ usage_component }) => usage_component === "input_cache_write_12h_tokens",
+    )?.price.amount])).toEqual([
+      ["standard", "20"], ["standard", "40"], ["batch", "10"], ["batch", "20"],
+      ["priority", "40"], ["priority", "80"],
+    ]);
 
     const context = { priceEpochBasis: "event_time_when_registry_has_effective_evidence" } as const;
     for (const [pricedAt, totalUsd] of [["2027-03-01T07:59:59.999Z", "0.000006"],

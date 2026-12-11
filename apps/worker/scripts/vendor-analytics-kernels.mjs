@@ -87,7 +87,7 @@ import {
 
 /** The default and original vendored revision (what runs without `--commit`). */
 export const SOURCE_COMMIT = "d43c8f92a059d9c577776f7eca8a331eb305b8a6";
-export const GPT63_SOURCE_COMMIT = "16b0af591c888bd937d039e7441ba7e81bf80101";
+const GPT63_SOURCE_COMMITS = new Set(["16b0af591c888bd937d039e7441ba7e81bf80101", "b7e64b65304dbd66c81aaaa313a35ac4a6154835"]);
 export const GPT62_SOURCE_COMMIT = "2175b2c6960a8ef71c74161c25a71de80460e612";
 export const MANIFEST_SCHEMA = "analytics-kernel-vendor-manifest-v1";
 export const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -149,7 +149,7 @@ const GPT63_EXPORT_PATCHES = Object.freeze([...EXPORT_PATCHES,
 ].map((patch) => Object.freeze(patch)));
 
 function exportPatchesAt(commit) {
-  return commit === GPT63_SOURCE_COMMIT ? GPT63_EXPORT_PATCHES : EXPORT_PATCHES;
+  return GPT63_SOURCE_COMMITS.has(commit) ? GPT63_EXPORT_PATCHES : EXPORT_PATCHES;
 }
 
 export class VendorError extends Error {
@@ -896,7 +896,7 @@ const GPT63_SOURCE_PATCHES = Object.freeze(SOURCE_PATCHES.flatMap((patch) => {
 }));
 
 export function sourcePatchesAt(commit) {
-  if (commit === GPT63_SOURCE_COMMIT) return GPT63_SOURCE_PATCHES;
+  if (GPT63_SOURCE_COMMITS.has(commit)) return GPT63_SOURCE_PATCHES;
   return commit === GPT62_SOURCE_COMMIT ? GPT62_SOURCE_PATCHES : SOURCE_PATCHES;
 }
 

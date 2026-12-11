@@ -1,14 +1,14 @@
 // The one import surface for the production analytics kernels on the GCP line.
 //
-// Every other source file in this directory is a byte copy of commit 16b0af591c888bd937d039e7441ba7e81bf80101
+// Every other source file in this directory is a byte copy of commit b7e64b65304dbd66c81aaaa313a35ac4a6154835
 // (the reviewed GPT-6.3 Astra pricing source on the preserved historical kernel graph), written by scripts/vendor-analytics-kernels.mjs and
 // verified by scripts/vendor-analytics-kernels.check.mjs against MANIFEST.json.
 // The only edits are eight `export ` tokens and the reviewed, semantics-preserving
 // source patches (SOURCE_PATCHES in the generator) that MANIFEST.json lists. The
 // apps/worker/src/*.d.ts files (MANIFEST.json typeStubs) are tsc declarations of
-// 16b0af591c888bd937d039e7441ba7e81bf80101 modules the copies import only for types; they keep tsc-checked
+// b7e64b65304dbd66c81aaaa313a35ac4a6154835 modules the copies import only for types; they keep tsc-checked
 // consumers compiling and are never loaded at runtime. The three
-// workspace packages are vendored at 16b0af591c888bd937d039e7441ba7e81bf80101 too: tsconfig.json `paths` (for
+// workspace packages are vendored at b7e64b65304dbd66c81aaaa313a35ac4a6154835 too: tsconfig.json `paths` (for
 // esbuild) and vitest.analytics-v2.config.mjs (for Vitest) resolve
 // @app-usagemonitor/* imports made inside this directory to those copies, so
 // the kernels never run against the GCP line's own packages.
