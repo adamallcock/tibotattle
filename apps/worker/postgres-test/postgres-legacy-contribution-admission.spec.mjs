@@ -2030,9 +2030,9 @@ test("PG17 the default current v0.1 test composition stores complete v0.6 pricin
   };
   const currentPricing = {
     ...predecessorPricing,
-    registryVersion: "app-official-api-prices-v0.11",
-    registrySha256: "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77",
-    registryObservedAt: "2026-11-21T14:12:40Z",
+    registryVersion: "app-official-api-prices-v0.12",
+    registrySha256: "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+    registryObservedAt: "2026-12-11T20:07:45Z",
   };
   const current = await workerModule("/src/server-pricing.ts");
   const priced = current.priceTelemetryUsageEvent(record.usageEvents[0]);
@@ -2084,8 +2084,8 @@ test("PG17 the default current v0.1 test composition stores complete v0.6 pricin
     server_price_event_time_start: "2026-07-25T12:05:00.000Z", server_price_event_time_end: "2026-07-25T12:05:00.000Z",
   };
   const currentRegistryColumns = {
-    server_price_registry_version: "app-official-api-prices-v0.11",
-    server_price_registry_sha256: "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77",
+    server_price_registry_version: "app-official-api-prices-v0.12",
+    server_price_registry_sha256: "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
   };
   for (const [actual, predecessor] of [[serverColumns(usage), predecessorUsagePricing],
     [serverColumns(rows.contributions[0]), predecessorContributionPricing]]) {

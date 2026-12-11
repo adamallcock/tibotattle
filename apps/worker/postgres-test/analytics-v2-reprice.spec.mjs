@@ -767,8 +767,12 @@ test("PG: independent completed proofs survive the writer's cross-day event cap 
     assert.deepEqual(year.slice(-days.length), narrow);
     assert.ok(year.slice(0, -days.length).every(({ payload }) => !("apiEquivalentSpend" in payload)));
     const proofReads = queries.filter(({ sql }) => sql.includes(`FROM ${q(schema, "analytics_v2_price_equivalences")} e`));
-    assert.equal(proofReads.length, 12);
-    assert.equal(proofReads.reduce((total, { params }) => total + params[0].length, 0), 366);
+    const currentProofReads = proofReads.filter(({ params }) => params[1] === BUNDLED.kernelId);
+    assert.equal(currentProofReads.length, 12);
+    assert.equal(currentProofReads.reduce((total, { params }) => total + params[0].length, 0), 366);
+    const retainedProofReads = proofReads.filter(({ params }) => params[1] !== BUNDLED.kernelId);
+    assert.ok(retainedProofReads.every(({ params }) => params[1] === 28));
+    assert.equal(retainedProofReads.reduce((total, { params }) => total + params[0].length, 0), 366 - days.length);
     for (const { sql, params, rows } of proofReads) {
       assert.match(sql, /LIMIT 1001$/u);
       assert.ok(params[0].length <= limits.days && rows <= 1001);
@@ -812,5 +816,88 @@ test("PG: independent completed proofs survive the writer's cross-day event cap 
     assert.deepEqual(drifted.map(withoutSpend), narrow.map(withoutSpend));
     assert.equal("apiEquivalentSpend" in drifted[1].payload, false);
     assert.deepEqual(drifted[2], narrow[2]);
+  });
+});
+
+test("PG: an Astra 6.3 kernel serves completed kernel 28 spend without changing its price identity", { skip: SKIP }, async () => {
+  await withSchema(async (schema) => {
+    const noneDay = "2026-09-22";
+    const nativeDay = DAY;
+    const provedDay = NEXT_DAY;
+    const kernel28 = store.analyticsV2KernelRegistry()[27];
+    const retained = store.analyticsV2BaselineRunStamp(kernel28);
+    const retainedMethod = "server-api-price-equivalent-v0.6";
+    assert.equal(kernel28.kernelId, 28);
+    assert.ok(BUNDLED.kernelId > 28);
+    assert.notEqual(kernel28.priceRegistrySha256, BUNDLED.priceRegistrySha256);
+    await infrastructure(schema);
+    for (const day of [nativeDay, provedDay, noneDay]) {
+      await seedDay(schema, { day, stalePublicSpend: true });
+    }
+
+    const persisted = await headRow(schema, nativeDay);
+    const nativeSpend = { ...persisted.payload.apiEquivalentSpend, pricingMethodVersion: retainedMethod,
+      registrySha256: kernel28.priceRegistrySha256 };
+    const revision = persisted.revision + 1;
+    const releasedAt = "2026-09-23T03:00:00.000Z";
+    const nativePayload = { ...persisted.payload, revision, aggregateId: `community-daily:${nativeDay}:r${revision}`,
+      releasedAt, apiEquivalentSpend: nativeSpend };
+    const currentMetadata = await readReprice.readAnalyticsV2RepriceMetadata(pool, { schema, stamp: target,
+      bounds: bounds({ fromDay: provedDay, throughDay: provedDay }) });
+    const proofHead = currentMetadata.headRows[0];
+    const proofPlan = currentMetadata.planSha256;
+    await transaction(async (client) => {
+      await runStore.registerAnalyticsV2RunKernel(client, `"${schema}"`, retained, RELEASED);
+      const runId = randomUUID();
+      await client.query(`INSERT INTO ${q(schema, "analytics_v2_runs")}
+        SELECT $1,started_at,finished_at,mode,state,owners,owner_days,refusals,publication,timings,28,manifest_version,
+          compatibility_sha256,exclusions_sha256 FROM ${q(schema, "analytics_v2_runs")} WHERE kernel_id=10`, [runId]);
+      await client.query(`UPDATE ${q(schema, "analytics_v2_published_daily")}
+        SET payload=$2,payload_sha256=$3,kernel_id=28,run_id=$4,revision=$5,released_at=$6 WHERE day=$1`,
+      [nativeDay, JSON.stringify(nativePayload), await store.analyticsV2DailyContentSha256(nativePayload), runId, revision, releasedAt]);
+      const proofId = randomUUID();
+      await insert(client, schema, "analytics_v2_reprice_runs", {
+        run_id: proofId, plan_sha256: proofPlan, kernel_id: 28, manifest_version: 1,
+        registry_sha256: kernel28.priceRegistrySha256, pricing_method_version: retainedMethod,
+        bounds: JSON.stringify(bounds()), finished_at: RELEASED,
+        receipt: JSON.stringify({
+          schema: "analytics-v2-reprice-execution-v1", status: "complete", replayed: false, planSha256: proofPlan,
+          counts: { planned: 1, changed: 0, equivalent: 1, unchanged: 0, refused: 0, contributionVersions: 0 },
+          refusals: { contribution_invalid: 0, member_link_unavailable: 0, owner_set_unavailable: 0,
+            price_input_association_unproven: 0, price_inputs_corrupt: 0, price_inputs_unavailable: 0,
+            reprice_membership_or_evidence_drift: 0 },
+        }),
+      });
+      await insert(client, schema, "analytics_v2_price_equivalences", {
+        day: provedDay, revision: proofHead.revision, payload_sha256: proofHead.payload_sha256,
+        source_sha256: currentMetadata.sourceSha256.get(provedDay), exclusions_sha256: currentMetadata.exclusionsSha256,
+        kernel_id: 28, manifest_version: 1, registry_sha256: kernel28.priceRegistrySha256,
+        pricing_method_version: retainedMethod, run_id: proofId,
+      });
+    });
+
+    const read = async () => {
+      const response = await route.createAnalyticsV2CommunityDailyRoute({ pool, schema }).handler(
+        new Request(`http://127.0.0.1/api/v1/community/daily?from=${nativeDay}&to=${noneDay}`));
+      assert.equal(response.status, 200);
+      return (await response.json()).days;
+    };
+    const before = await snapshot(schema);
+    const known = await read();
+    assert.deepEqual(known.map(({ day }) => day), [nativeDay, provedDay, noneDay]);
+    assert.deepEqual(known[0].payload.apiEquivalentSpend, nativeSpend);
+    assert.deepEqual(known[1].payload.apiEquivalentSpend, {
+      ...(await headRow(schema, provedDay)).payload.apiEquivalentSpend,
+      registrySha256: kernel28.priceRegistrySha256, pricingMethodVersion: retainedMethod,
+    });
+    assert.equal(known[2].payload.apiEquivalentSpend, undefined);
+    assert.deepEqual(await snapshot(schema), before, "serving proofs must leave stored publications and inputs intact");
+
+    await insert(pool, schema, "community_aggregate_exclusions", {
+      exclusion_id: "synthetic-retained-spend-exclusion", participant_id: "synthetic-reprice-owner-1",
+      scope: "community_weekly", reason_code: "manual_review", state: "active",
+      effective_at: "2026-01-01T00:00:00.000Z", created_at: RELEASED, created_by_digest: hash("synthetic-admin"),
+    });
+    assert.ok((await read()).every(({ payload }) => payload.apiEquivalentSpend === undefined));
   });
 });

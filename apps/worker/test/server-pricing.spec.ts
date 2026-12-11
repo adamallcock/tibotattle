@@ -511,6 +511,7 @@ describe("server pricing", () => {
     let checkedTerra = 0;
     let checkedGpt62Astra = 0;
     let checkedGpt62Sol = 0;
+    let checkedGpt63Astra = 0;
     for (const card of APP_OFFICIAL_PRICE_CARDS.filter(
       (entry) => entry.provider === "openai" && entry.service_tier === "priority",
     )) {
@@ -518,7 +519,10 @@ describe("server pricing", () => {
       const totalInputContextTokens = card.metadata?.total_input_context_band === "long"
         ? Number(card.components[0]?.conditions?.min_total_input_tokens) : 4_000;
       const tokens = Object.fromEntries(card.components
-        .filter((component) => component.usage_component.endsWith("_tokens"))
+        // Compare the same reported quantities on both sides. The signed
+        // catalog test covers 12-hour writes supplied to the accounting API.
+        .filter((component) => component.usage_component.endsWith("_tokens")
+          && component.usage_component !== "input_cache_write_12h_tokens")
         .map((component) => [component.usage_component, 1_000]));
       for (const modelId of [card.model, ...(card.aliases ?? [])]) {
         const localEvent = { model: modelId, timestamp: eventTime, totalInputContextTokens, components: tokens };
@@ -549,14 +553,16 @@ describe("server pricing", () => {
         if (card.model === "gpt-6.1-terra") checkedTerra += 1;
         if (card.model === "gpt-6.2-astra") checkedGpt62Astra += 1;
         if (card.model === "gpt-6.2-sol") checkedGpt62Sol += 1;
+        if (card.model === "gpt-6.3-astra") checkedGpt63Astra += 1;
       }
     }
     expect(checkedAstra).toBe(2);
     expect(checkedTerra).toBe(2);
     expect(checkedGpt62Astra).toBe(2);
     expect(checkedGpt62Sol).toBe(2);
-    expect(checked - checkedAstra - checkedTerra - checkedGpt62Astra - checkedGpt62Sol).toBe(32);
-    expect(checked).toBe(40);
+    expect(checkedGpt63Astra).toBe(2);
+    expect(checked - checkedAstra - checkedTerra - checkedGpt62Astra - checkedGpt62Sol - checkedGpt63Astra).toBe(32);
+    expect(checked).toBe(42);
     const provenance: SpeedModeProvenance = "assumed_fast_scenario";
     expect(resolveEffectiveSpeedMode({ unresolvedScenario: "unresolved_as_fast" }).provenance).toBe(provenance);
   });

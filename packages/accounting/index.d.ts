@@ -145,7 +145,10 @@ export interface NormalizedUsageEvent {
   timestamp?: string | Date | null;
   region?: string | null;
   totalInputTokens?: string | number | null;
+  /** Request context for rate selection when it differs from billed input quantities. */
   totalInputContextTokens?: string | number | null;
+  /** OpenAI cache writes use disjoint 30-minute (inputCacheWriteTokens) and 12-hour
+   * (inputCacheWrite12hTokens) counts where the selected card supports both. */
   components?: Readonly<
     Record<string, string | number | null | undefined>
   >;

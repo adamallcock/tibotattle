@@ -51,10 +51,10 @@ test("the named current Q-1 contract preserves strict legacy rejection and exact
   assert.equal(perDate.equal, true);
   assert.deepEqual(perDate.currentContract, report.currentContract);
   const legacy = compareAnalyticsV2Parity({ ...fixture, currentContract: null });
-  assert.equal(legacy.unexpectedDiffs, 562, "the historical lane also rejects the appended current admin entries");
+  assert.equal(legacy.unexpectedDiffs, 564, "the historical lane also rejects the appended current admin entries");
   const octoberPreview = structuredClone(fixture.actualPreview);
   assert.deepEqual(octoberPreview.models.modelConfig.splice(44).map(({ modelId }) => modelId),
-    ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]);
+    ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]);
   assert.equal(compareAnalyticsV2Parity({ ...fixture, actualPreview: octoberPreview, currentContract: null }).unexpectedDiffs,
     559, "the October header preserves the prior historical regression signature");
   assert.equal(Object.hasOwn(legacy, "currentContract"), false);
@@ -566,18 +566,20 @@ function checkPreview(value, expectedModelDays) {
   }
   assert.equal(value.models.basis, CURRENT_MODEL_BASIS);
   assert.equal(value.models.gate, "shared_composition_kernel_identification");
-  assert.equal(value.models.modelConfig.length, 47);
+  assert.equal(value.models.modelConfig.length, 49);
   equal(value.models.modelConfig[43], { modelId: "gpt-6.1-terra", label: "GPT-6.1 Terra",
     allowanceTrack: "primary", pricingStatus: "published" }, "the Terra wire position is stable");
   equal(value.models.modelConfig.slice(44), [
     { modelId: "gpt-6.2-astra", label: "GPT-6.2 Astra", allowanceTrack: "primary", pricingStatus: "published" },
     { modelId: "gpt-6.2-sol", label: "GPT-6.2 Sol", allowanceTrack: "primary", pricingStatus: "published" },
     { modelId: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", allowanceTrack: "primary", pricingStatus: "published" },
-  ], "GPT-6.2 models append to current wire metadata");
+  { modelId: "gpt-6.3-astra", label: "GPT-6.3 Astra", allowanceTrack: "primary", pricingStatus: "published" },
+  { modelId: "gpt-6.3-astra-healthcare", label: "GPT-6.3 Astra Healthcare", allowanceTrack: "primary", pricingStatus: "unpriced" },
+  ], "GPT-6.2 and 6.3 models append to current wire metadata");
   assert.equal(value.models.days.length, expectedModelDays);
   for (const day of value.models.days) {
-    assert.equal(day.catalogVersion, "reviewed-model-catalog-2026-11-17.1");
-    assert.equal(day.values.some(([id]) => ["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"].includes(id)),
+    assert.equal(day.catalogVersion, "reviewed-model-catalog-2026-12-11.1");
+    assert.equal(day.values.some(([id]) => ["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"].includes(id)),
       false, "metadata alone adds no historical evidence");
   }
 }
@@ -602,7 +604,7 @@ test("all added headers, empty summaries, metadata and catalog stamps have the d
   checkPreview(expected.goldenPreview, 56);
   checkPreview(expected.perDateExpected.preview, 70);
   assert.equal(expected.perDateExpected.days.length, 70);
-  for (const day of expected.perDateExpected.days) assert.equal(day.payload.catalogVersion, "reviewed-model-catalog-2026-11-17.1");
+  for (const day of expected.perDateExpected.days) assert.equal(day.payload.catalogVersion, "reviewed-model-catalog-2026-12-11.1");
   const admin = await readJson(join(FIXTURES, "fixtures/allowance-preview-v04.json"));
   const publicFixture = await readJson(join(FIXTURES, "fixtures/allowance-breakdowns-v14-expected.json"));
   equal(expected.goldenPreview.models.modelConfig.slice(0, 43), admin.models.modelConfig, "pinned retained admin metadata unchanged");
@@ -613,7 +615,7 @@ test("all added headers, empty summaries, metadata and catalog stamps have the d
   for (const day of expected.golden.days) {
     assert.equal(day.payload.apiEquivalentSpend.pricingMethodVersion, "server-api-price-equivalent-v0.6");
     assert.equal(day.payload.apiEquivalentSpend.registrySha256,
-      "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+      "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
   }
 });
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ADMIN_MODEL_CONFIG,
   ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   OCTOBER26_ADMIN_MODEL_CONFIG,
   OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   SEPTEMBER29_ADMIN_MODEL_CONFIG,
@@ -34,7 +35,8 @@ const catalogs = {
   42: [SEPTEMBER23, SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42)],
   43: [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, SEPTEMBER29_ADMIN_MODEL_CONFIG],
   44: [OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, OCTOBER26_ADMIN_MODEL_CONFIG],
-  47: [ADMIN_MODEL_HISTORY_CATALOG_VERSION, ADMIN_MODEL_CONFIG],
+  47: [NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, NOVEMBER17_ADMIN_MODEL_CONFIG],
+  49: [ADMIN_MODEL_HISTORY_CATALOG_VERSION, ADMIN_MODEL_CONFIG],
 } as const;
 
 function preview(length: keyof typeof catalogs) {
@@ -61,10 +63,10 @@ describe("vendored catalog transitions preserve retained v0.3 publications", () 
     expect(OCTOBER26_ADMIN_MODEL_CONFIG[43]?.modelId).toBe("gpt-6.1-terra");
     expect(ADMIN_MODEL_CONFIG.slice(0, 44)).toEqual(OCTOBER26_ADMIN_MODEL_CONFIG);
     expect(ADMIN_MODEL_CONFIG.slice(44).map((model) => model.modelId))
-      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]);
+      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]);
   });
 
-  it.each([42, 43, 44, 47] as const)("reads the exact %i-row contract without changing values, dates or units", async length => {
+  it.each([42, 43, 44, 47, 49] as const)("reads the exact %i-row contract without changing values, dates or units", async length => {
     const value = preview(length);
     const bytes = JSON.stringify(value);
     expect(value.schemaVersion).toBe("admin-community-allowance-preview-v0.3");
@@ -94,7 +96,7 @@ describe("vendored catalog transitions preserve retained v0.3 publications", () 
   });
 
   it("refuses newer sparse evidence beneath every retained header", () => {
-    for (const length of [42, 43, 44] as const) {
+    for (const length of [42, 43, 44, 47] as const) {
       const value = preview(length);
       value.models.days = [modelDay(ADMIN_MODEL_HISTORY_CATALOG_VERSION, "gpt-6-astra")];
       expect(validCachedAdminCommunityAllowancePreview(value, value.generatedAt, NOW)).toBe(false);

@@ -16,6 +16,8 @@ const PROVIDER_COMPONENTS = Object.freeze({
     input_cache_read_tokens: "input_cache_read_tokens",
     inputCacheWriteTokens: "input_cache_write_tokens",
     input_cache_write_tokens: "input_cache_write_tokens",
+    inputCacheWrite12hTokens: "input_cache_write_12h_tokens",
+    input_cache_write_12h_tokens: "input_cache_write_12h_tokens",
     outputTextTokens: "output_text_tokens",
     output_text_tokens: "output_text_tokens",
     outputReasoningTokens: "output_reasoning_tokens",
@@ -215,8 +217,10 @@ function compiledTierCatalog(priceCards, serviceTier, inputContextUnavailable, p
 
 function emptyOfficialOpenAiPriceWarning(identity, serviceTier, pricedAt, inputContextUnavailable) {
   const cards = APP_OFFICIAL_PRICE_CARDS.filter((card) => cardMatchesIdentity(card, identity));
-  if (cards.length === 0) return null;
   const metadata = { ...identity, serviceTier };
+  if (cards.length === 0) {
+    return warning("unknown_model", "No official API price card covers the requested model.", metadata);
+  }
   const exactTier = cards.filter((card) => card.service_tier === serviceTier);
   if (exactTier.length === 0) {
     return warning("service_tier_exact_card_missing", "No exact price card covers the requested tier.", metadata);
@@ -267,6 +271,7 @@ function normalizedTokenComponents(provider, rawComponents, coverageWarnings, in
       ["input_uncached_tokens", ["inputUncachedTokens", "input_uncached_tokens"]],
       ["input_cache_read_tokens", ["inputCacheReadTokens", "input_cache_read_tokens"]],
       ["input_cache_write_tokens", ["inputCacheWriteTokens", "input_cache_write_tokens"]],
+      ["input_cache_write_12h_tokens", ["inputCacheWrite12hTokens", "input_cache_write_12h_tokens"]],
       ["output_text_tokens", ["outputTextTokens", "output_text_tokens"]],
       ["output_reasoning_tokens", ["outputReasoningTokens", "output_reasoning_tokens"]],
     ];
@@ -586,8 +591,8 @@ export function priceUsageEvent(event, { priceCards = [], pricingContext = {} } 
     || tokenResult.preUnpriced.some((component) => isInputComponent(component.name))
   );
   // RunCost need not select a card when all observed quantities are zero.
-  // Historical coverage still requires a published tier, epoch and context.
-  const emptyEventPriceWarning = historicalPricing && pricedAt && provider === "openai"
+  // Claiming coverage still requires a published model, tier, epoch and context.
+  const emptyEventPriceWarning = pricedAt && provider === "openai"
     && priceCards === APP_OFFICIAL_PRICE_CARDS && candidates.length === 0
     && preUnpriced.length === 0 && observation.unavailable.length === 0
     ? emptyOfficialOpenAiPriceWarning(identity, serviceTier, pricedAt, inputContextUnavailable)

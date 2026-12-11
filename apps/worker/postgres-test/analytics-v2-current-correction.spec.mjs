@@ -52,8 +52,13 @@ before(async () => {
   canonical = (await load("/src/canonical-json.ts")).canonicalJson;
   target = store.analyticsV2BaselineRunStamp(BUNDLED);
   old = store.analyticsV2BaselineRunStamp(store.analyticsV2KernelRegistry()[9]);
-  // Kernel 26 is the registered v0.11 predecessor on the GCP compute line.
-  const sourceKernel = store.analyticsV2KernelRegistry().find(k => k.kernelId === 26);
+  // A current-owner-day correction needs a separately registered predecessor
+  // carrying the same price registry and method as the executing kernel.
+  const sourceKernel = store.analyticsV2KernelRegistry().find(k => k.kernelId < target.kernel.kernelId
+    && k.computeClosureSha256 !== target.kernel.computeClosureSha256
+    && k.priceRegistrySha256 === target.kernel.priceRegistrySha256
+    && k.priceRegistryVersion === target.kernel.priceRegistryVersion
+    && k.methodVersion === target.kernel.methodVersion);
   assert.ok(sourceKernel);
   assert.ok(sourceKernel.kernelId < target.kernel.kernelId);
   assert.notEqual(sourceKernel.computeClosureSha256, target.kernel.computeClosureSha256);

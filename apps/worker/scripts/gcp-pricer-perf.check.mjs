@@ -63,7 +63,7 @@ test("the live Job pricer uses the reviewed GPT-6.2 cards and exact Ultrafast cu
       assert.equal(result.exactCostUsd, expected);
       assert.deepEqual(result.unpricedReasonCodes, []);
       assert.equal(result.selectedPriceCardIds.length, 1);
-      assert.equal(result.registryVersion, "app-official-api-prices-v0.11");
+      assert.equal(result.registryVersion, "app-official-api-prices-v0.12");
     }
   }
 
