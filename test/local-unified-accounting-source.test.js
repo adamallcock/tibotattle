@@ -1308,13 +1308,16 @@ test("current inherited-model provenance remains generation-bound through accoun
   }
 });
 
-test("current mixed cache-write provenance rebuilds and reads back a generation-bound summary", async () => {
+test("v22 and v23 mixed cache-write provenance rebuilds and reads back a generation-bound summary", async () => {
   const { root, indexFile } = await createIndex({
     inheritedModel: true,
     mixedCacheWriteProvenance: true,
   });
   try {
-    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    const database = openLocalUnifiedIndex(indexFile);
+    database.prepare("UPDATE parser_version SET parser_version = ? WHERE parser_version = ?")
+      .run("unified-rollout-typed-v22-parent-model-cache-write-zero",
+        `${LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION}-cache-write-zero`);
     const generation = readUnifiedIndexGenerationDescriptor(database);
     const before = database.prepare(`
       SELECT p.parser_version AS parserVersion, COUNT(*) AS records
@@ -1326,7 +1329,7 @@ test("current mixed cache-write provenance rebuilds and reads back a generation-
       LOCAL_UNIFIED_INDEX_PARSER_VERSION,
       `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-cache-write-zero`,
       LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION,
-      `${LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION}-cache-write-zero`,
+      "unified-rollout-typed-v22-parent-model-cache-write-zero",
     ].sort();
     assert.deepEqual(before.map((row) => row.parserVersion), expectedVersions);
     const scan = createLocalUnifiedAccountingSource({
@@ -1420,6 +1423,9 @@ test("unsupported mixed parser stamps stay blocked even alongside an attested so
         "unified-rollout-typed-v15-cache-write-zero",
         "unified-rollout-typed-v19-cache-write-zero",
         "unified-rollout-typed-v20-cache-write-zero",
+        "unified-rollout-typed-v21-cache-write-zero",
+        "unified-rollout-typed-v22-partial",
+        "unified-rollout-typed-v22-parent-model-partial-cache-write-zero",
         "unified-rollout-typed-v24-cache-write-zero",
         `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-cache-write-zero-unknown`,
         "unknown-parser-cache-write-zero",

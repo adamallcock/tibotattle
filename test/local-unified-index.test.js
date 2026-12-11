@@ -963,13 +963,17 @@ function logicalProjection(database) {
   };
 }
 
-test("the enum ordinals match the telemetry contract's fixed member lists", () => {
-  assert.equal(REASONING_EFFORTS.length, 9);
-  assert.equal(OUTCOMES.length, 6);
-  assert.equal(reasoningEffortOrdinal("xhigh"), 5);
-  assert.equal(reasoningEffortOrdinal("not-a-member"), REASONING_EFFORTS.length - 1);
+test("typed ordinals preserve the old members and append the observed Persistent setting", () => {
+  assert.deepEqual(REASONING_EFFORTS, [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "unknown", "persistent",
+  ]);
+  assert.deepEqual(OUTCOMES, ["completed", "failed", "cancelled", "interrupted", "retry", "unknown"]);
+  for (const [ordinal, effort] of REASONING_EFFORTS.entries()) {
+    assert.equal(reasoningEffortOrdinal(effort), ordinal);
+  }
+  assert.equal(reasoningEffortOrdinal("not-a-member"), 8);
   assert.equal(outcomeOrdinal("cancelled"), 2);
-  assert.equal(outcomeOrdinal("not-a-member"), OUTCOMES.length - 1);
+  assert.equal(outcomeOrdinal("not-a-member"), 5);
 });
 
 test("a model declaration separates recognized, unrecognized and never-observed", () => {

@@ -177,6 +177,45 @@ test("v1.2 stages, encrypts and acknowledges only a complete successor domain", 
   assert.ok(fixture.calls.every(({ path }) => !path.includes("v1.1") && !path.includes("telemetry-v11")));
 });
 
+test("v1.2 stages a corrected Astra day against its acknowledged predecessor and skips identical retried chunks", async () => {
+  const fixture = server();
+  const prior = [
+    { ...usage(0), modelId: "unknown", reasoningEffort: "unknown" },
+    { ...usage(1), modelId: "unknown", reasoningEffort: "unknown" },
+    { ...usage(2), modelId: "unknown", speedMode: "unknown", reasoningEffort: "unknown" },
+  ];
+  const corrected = [
+    { ...prior[0], modelId: "gpt-6.3-astra", reasoningEffort: "persistent" },
+    { ...prior[1], modelId: "gpt-6.3-astra-healthcare" },
+    prior[2],
+  ];
+  const run = (parserVersion, records) => runTelemetryV12Sync({ ...fixture.options,
+    readDay: (selectedDay) => createTelemetryV12Day({ day: selectedDay, parserVersion,
+      recordsByStream: { usage: records } }),
+  });
+  const initial = await run("unified-rollout-typed-v22", prior);
+  assert.equal(initial.status, "complete");
+  assert.equal(initial.recordsUploaded, 3);
+  const previous = fixture.active();
+  const replacement = await run("unified-rollout-typed-v23", corrected);
+  assert.equal(replacement.status, "complete");
+  assert.equal(replacement.recordsUploaded, 3);
+  assert.notEqual(fixture.active().manifestDigest, previous.manifestDigest);
+  const uploaded = [...fixture.envelopes.values()];
+  assert.equal(uploaded.length, 2);
+  assert.deepEqual(uploaded[1].records.map(record => record.eventId),
+    uploaded[0].records.map(record => record.eventId));
+  assert.deepEqual(uploaded[1].records.map(record => [record.modelId, record.speedMode, record.reasoningEffort]),
+    [["gpt-6.3-astra", "standard", "persistent"], ["gpt-6.3-astra-healthcare", "standard", "unknown"],
+      ["unknown", "unknown", "unknown"]]);
+  const replay = await run("unified-rollout-typed-v23", corrected);
+  assert.equal(replay.status, "complete");
+  assert.equal(replay.chunksSkipped, 1);
+  assert.equal(replay.chunksUploaded, 0);
+  assert.equal(replay.recordsUploaded, 0);
+  assert.equal(fixture.manifests.size, 2);
+});
+
 test("v1.2 resumes a partial day without reposting an accepted chunk", async () => {
   const fixture = server({ count: 201 });
   const first = await runTelemetryV12Sync({ ...fixture.options, maxChunks: 1 });
