@@ -3,13 +3,19 @@ packages:
 
 overrides:
   app-builder-lib@26.15.7>@electron/get: 5.1.0
-  app-builder-lib@26.15.7>minimatch: 11.0.3
-  '@electron/universal@2.0.3>minimatch': 11.0.3
+  app-builder-lib@26.15.7>minimatch: 11.0.12
+  app-builder-lib@26.15.7>tar: 8.1.7
+  '@electron/asar@3.4.1>glob': 14.0.9
+  '@electron/universal@2.0.3>minimatch': 11.0.12
   '@electron/get@5.1.0>undici': 7.30.1
   brace-expansion@1.1.18: 1.1.21
   brace-expansion@2.1.4: 2.1.7
   brace-expansion@5.0.9: 5.0.12
+  cross-spawn@7: 7.1.2
   fast-uri: 3.1.9
+  glob@14.0.9>minimatch: 11.0.12
+  node-gyp@12.4.0>tar: 8.1.7
+  temp@0.9.4>rimraf: "-"
   undici@6.28.0: 6.29.1
   undici@7.29.0: 7.30.1
 
@@ -19,3 +25,5 @@ allowBuilds:
 
 patchedDependencies:
   app-builder-lib@26.15.7: config/patches/app-builder-lib@26.15.7.patch
+  '@electron/asar@3.4.1': config/patches/electron-asar@3.4.1.patch
+  temp@0.9.4: config/patches/temp@0.9.4.patch

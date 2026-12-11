@@ -1,0 +1,61 @@
+diff --git a/lib/temp.js b/lib/temp.js
+--- a/lib/temp.js
++++ b/lib/temp.js
+@@ -3,11 +3,10 @@
+ let cnst = require('constants');
+
+ let os         = require('os');
+-let rimraf     = require('rimraf');
+ let mkdirp     = require('mkdirp');
+ let osTmpdir   = require('os').tmpdir();
+
+-const rimrafSync = rimraf.sync;
++const cleanupOptions = { recursive: true, force: true, maxRetries: 6 };
+
+ //== helpers
+ //
+@@ -123,7 +122,7 @@
+   var count = 0;
+   var toDelete;
+   while ((toDelete = filesToDelete.shift()) !== undefined) {
+-    rimrafSync(toDelete, { maxBusyTries: 6 });
++    fs.rmSync(toDelete, cleanupOptions);
+     count++;
+   }
+   return count;
+@@ -165,7 +164,7 @@
+     }
+   };
+   while ((toDelete = filesToDelete.shift()) !== undefined) {
+-    rimraf(toDelete, { maxBusyTries: 6 }, rimrafCallback);
++    fs.rm(toDelete, cleanupOptions, rimrafCallback);
+   }
+   return promise;
+ }
+@@ -177,7 +176,7 @@
+   var count = 0;
+   var toDelete;
+   while ((toDelete = dirsToDelete.shift()) !== undefined) {
+-    rimrafSync(toDelete, { maxBusyTries: 6 });
++    fs.rmSync(toDelete, cleanupOptions);
+     count++;
+   }
+   return count;
+@@ -205,7 +204,7 @@
+       return;
+     }
+     if (err) {
+-      // rimraf handles most "normal" errors; pass the error to the
++      // Recursive removal tolerates missing paths; pass the error to the
+       // callback and abort processing
+       callback(err, count);
+       left = 0;
+@@ -219,7 +218,7 @@
+     }
+   };
+   while ((toDelete = dirsToDelete.shift()) !== undefined) {
+-    rimraf(toDelete, { maxBusyTries: 6 }, rimrafCallback);
++    fs.rm(toDelete, cleanupOptions, rimrafCallback);
+   }
+   return promise;
+ }
