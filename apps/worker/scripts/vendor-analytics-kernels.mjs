@@ -89,6 +89,7 @@ import {
 export const SOURCE_COMMIT = "d43c8f92a059d9c577776f7eca8a331eb305b8a6";
 export const GPT62_SOURCE_COMMIT = "2175b2c6960a8ef71c74161c25a71de80460e612";
 export const GPT63_SOURCE_COMMIT = "16b0af591c888bd937d039e7441ba7e81bf80101";
+export const GPT63_VALIDATED_FIXTURE_SOURCE_COMMIT = "b7e64b65304dbd66c81aaaa313a35ac4a6154835";
 export const MANIFEST_SCHEMA = "analytics-kernel-vendor-manifest-v1";
 export const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const MANIFEST_FILE = "MANIFEST.json";
@@ -879,7 +880,7 @@ const REVIEWED_MODEL_CATALOGS = [
 const GPT62_SOURCE_PATCHES = Object.freeze([GPT62_PREVIEW_PATCH, ...SOURCE_PATCHES.slice(1)]);
 
 export function sourcePatchesAt(commit) {
-  if (commit === GPT63_SOURCE_COMMIT) return SOURCE_PATCHES.slice(1);
+  if (commit === GPT63_SOURCE_COMMIT || commit === GPT63_VALIDATED_FIXTURE_SOURCE_COMMIT) return SOURCE_PATCHES.slice(1);
   return commit === GPT62_SOURCE_COMMIT ? GPT62_SOURCE_PATCHES : SOURCE_PATCHES;
 }
 

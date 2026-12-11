@@ -2032,7 +2032,7 @@ test("PG17 the default current v0.1 test composition stores complete v0.6 pricin
     ...predecessorPricing,
     registryVersion: "app-official-api-prices-v0.12",
     registrySha256: "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
-    registryObservedAt: "2026-11-21T14:12:40Z",
+    registryObservedAt: "2026-12-11T20:07:45Z",
   };
   const current = await workerModule("/src/server-pricing.ts");
   const priced = current.priceTelemetryUsageEvent(record.usageEvents[0]);

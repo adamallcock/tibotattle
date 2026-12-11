@@ -32,8 +32,8 @@ async function fixture(work) {
 }
 
 test("GCP parent resolves fixed glob and minimatch with both named deletion APIs", () => {
-  assert.equal(rimrafRequire("glob/package.json").version, "14.0.3");
-  assert.equal(globRequire("minimatch/package.json").version, "11.0.3");
+  assert.equal(rimrafRequire("glob/package.json").version, "14.0.9");
+  assert.equal(globRequire("minimatch/package.json").version, "11.0.12");
   for (const fn of [rimraf, rimrafSync, glob, globSync, globStream, Minimatch]) {
     assert.equal(typeof fn, "function");
   }
@@ -104,8 +104,8 @@ test("GCP parent refuses a pre-cancelled glob deletion without deleting files", 
 
 test("GCP minimatch bounds preprocessing amplification and preserves ordinary parent traversal", () => {
   const amplified = Array(8).fill("**/../a/b").join("/");
-  const bounded = new Minimatch(amplified, { optimizationLevel: 2, braceExpandMax: 64 });
-  assert.ok(bounded.set.length > 0 && bounded.set.length <= 64);
+  assert.throws(() => new Minimatch(amplified, { optimizationLevel: 2, braceExpandMax: 64 }),
+    { name: "RangeError", message: /^optimizationLevel 2: too many patterns/u });
   const ordinary = new Minimatch("**/../a/b/**/../c/d", { optimizationLevel: 2 });
   assert.equal(ordinary.set.length, 4);
   assert.equal(ordinary.match("../a/b/../c/d"), true);

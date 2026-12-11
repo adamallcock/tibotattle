@@ -1,6 +1,6 @@
 {
   "schemaVersion": "analytics-kernel-vendor-manifest-v1",
-  "sourceCommit": "16b0af591c888bd937d039e7441ba7e81bf80101",
+  "sourceCommit": "b7e64b65304dbd66c81aaaa313a35ac4a6154835",
   "generator": "apps/worker/scripts/vendor-analytics-kernels.mjs",
   "check": "apps/worker/scripts/vendor-analytics-kernels.check.mjs",
   "authoredFiles": [
@@ -1133,7 +1133,7 @@
     {
       "path": "analytics-v2-test/kernel-parity/v11-daily-projection-values.spec.ts",
       "source": "apps/worker/test/v11-daily-projection-values.spec.ts",
-      "blob": "3f4436faeb7b01ba9721a6473886fc025c116e21",
+      "blob": "d4d9a9aa9428287faaf6b1f24d51ed9afb7f9bfc",
       "rewrite": {
         "from": "../src/",
         "to": "../../vendor/analytics-d43c8f92/apps/worker/src/"
