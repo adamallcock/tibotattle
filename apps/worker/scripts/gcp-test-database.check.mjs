@@ -7,7 +7,9 @@
 // client records every statement; no database, connector or credential is used.
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -23,6 +25,7 @@ import {
   grantRuntimePrivileges,
   JobError,
 } from "./gcp-test-database.mjs";
+import { readPostgresMigrations } from "./postgres-migrations.mjs";
 
 const SCRIPTS_ROOT = dirname(fileURLToPath(import.meta.url));
 const RUNTIME = "w2-opsdb-runtime@w2-opsdb-synthetic.iam";
@@ -201,4 +204,36 @@ test("the job configures one primary database and refuses any retired LEDGER_ se
   }
   assert.throws(() => databaseConfig({ ...env, PRIMARY_INSTANCE_CONNECTION_NAME: "" }),
     refusedWith("PRIMARY_INSTANCE_CONNECTION_NAME_MISSING"));
+});
+
+test("the qualification build context carries the checkout's current primary migrations and lockfile", async () => {
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), "tibotattle-gcp-test-context-")));
+  const output = join(scratch, "context");
+  const worker = join(output, "apps/worker");
+  const sourceWorker = join(SCRIPTS_ROOT, "..");
+  const contextScript = join(SCRIPTS_ROOT, "gcp-test-build-context.mjs");
+  try {
+    const checked = JSON.parse(execFileSync(process.execPath, [contextScript, "--check"], { encoding: "utf8" }));
+    const created = JSON.parse(execFileSync(process.execPath, [contextScript, `--output=${output}`], { encoding: "utf8" }));
+    assert.equal(checked.status, "ok");
+    assert.equal(created.status, "ok");
+    assert.equal(checked.primaryMigrations, 78);
+    assert.equal(created.primaryMigrations, checked.primaryMigrations);
+    assert.equal(created.sourceContentDigest, checked.sourceContentDigest);
+    assert.match(created.sourceContentDigest, /^[0-9a-f]{64}$/u);
+    assert.equal(await readFile(join(worker, "gcp-test/source-content-digest.txt"), "utf8"),
+      `${created.sourceContentDigest}\n`);
+
+    const migrations = join(worker, "postgres/migrations");
+    assert.deepEqual(await readdir(migrations), ["primary"]);
+    const fingerprints = (entries) => entries.map(({ name, sha256 }) => ({ name, sha256 }));
+    const packaged = await readPostgresMigrations({ role: "primary", rootDirectory: migrations });
+    assert.equal(packaged.at(-1)?.name, "0078_classification_link_lookup_indexes.sql");
+    assert.deepEqual(fingerprints(packaged), fingerprints(await readPostgresMigrations({ role: "primary" })));
+
+    const lock = "gcp-test/package-lock.json";
+    assert.ok((await readFile(join(worker, lock))).equals(await readFile(join(sourceWorker, lock))));
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 });
