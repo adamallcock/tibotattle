@@ -16,6 +16,7 @@ const forbidden = new Set(REMOVED_PACKAGES);
 export const REVIEWED_PATCHES = Object.freeze({
   "@electron/asar@3.4.1": "config/patches/electron-asar@3.4.1.patch",
   "app-builder-lib@26.15.7": "config/patches/app-builder-lib@26.15.7.patch",
+  "node-gyp@12.4.0": "config/patches/node-gyp@12.4.0.patch",
   "temp@0.9.4": "config/patches/temp@0.9.4.patch",
 });
 const getOverride = "app-builder-lib@26.15.7>@electron/get";

@@ -25,6 +25,7 @@ overrides:
 patchedDependencies:
   '@electron/asar@3.4.1': fa74dee66bf3f9bb7a054d7a1682fbc26768e5893707f9fb20e39633d8127b60
   app-builder-lib@26.15.7: 520aa4c7db7fd2c09c0cae5df6335ea5e337f037bdb4bc8893d6b370995552c5
+  node-gyp@12.4.0: 4a74773bd0ae5fc091f62ed872763dadcf5e075d8e333fa81caeb9a3a8dc70be
   temp@0.9.4: 20b7bee8843981225d8e0e306e9d4d280f17ab47cce187270f5cbfe85865d1f5
 
 importers:
@@ -1056,7 +1057,7 @@ snapshots:
       debug: 4.4.3
       node-abi: 4.35.0
       node-api-version: 0.2.1
-      node-gyp: 12.4.0
+      node-gyp: 12.4.0(patch_hash=4a74773bd0ae5fc091f62ed872763dadcf5e075d8e333fa81caeb9a3a8dc70be)
       read-binary-file-arch: 1.0.6
     transitivePeerDependencies:
       - supports-color
@@ -1702,7 +1703,7 @@ snapshots:
     dependencies:
       semver: 7.8.5
 
-  node-gyp@12.4.0:
+  node-gyp@12.4.0(patch_hash=4a74773bd0ae5fc091f62ed872763dadcf5e075d8e333fa81caeb9a3a8dc70be):
     dependencies:
       env-paths: 2.2.1
       exponential-backoff: 3.1.3

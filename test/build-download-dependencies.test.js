@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { readFile, mkdtemp, stat, writeFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,23 @@ test("recursive committed and installed inventories exclude every retired depend
   assert.ok(result.installedPackages > 0);
   assert.deepEqual(result.removedPackages, ["got", "cacheable-request", "http-cache-semantics", "global-agent", "roarr", "sprintf-js"]);
   await checkLocal();
+});
+
+test("Squirrel's tracked temporary directories clean up literal paths", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "tibotattle-squirrel-temp-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const squirrelRequire = createRequire(appBuilderRequire.resolve("electron-builder-squirrel-windows/package.json"));
+  const installerRequire = createRequire(squirrelRequire.resolve("electron-winstaller/package.json"));
+  const temp = installerRequire("temp").track();
+  for (const mode of ["async", "sync"]) {
+    const directory = temp.mkdirSync({ dir: root, prefix: "literal[dir]" });
+    const missing = temp.mkdirSync({ dir: root, prefix: "already-removed-" });
+    await writeFile(join(directory, "member.txt"), "synthetic temporary data");
+    await rm(missing, { recursive: true });
+    const counts = mode === "async" ? await temp.cleanup() : temp.cleanupSync();
+    assert.deepEqual(counts, { files: 0, dirs: 2 });
+    await assert.rejects(stat(directory), { code: "ENOENT" });
+  }
 });
 
 test("any version of a retired package in either recursive lock section is rejected", async () => {

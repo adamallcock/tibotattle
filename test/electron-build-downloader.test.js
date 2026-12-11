@@ -3,12 +3,14 @@ import { createHash, webcrypto } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { createServer as createSecureServer } from "node:https";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 const builderRequire = createRequire(require.resolve("electron-builder/package.json"));
@@ -18,13 +20,12 @@ const transport = appBuilderRequire("./out/util/electronDownloadTransport.js");
 const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "ELECTRON_GET_USE_PROXY", "ELECTRON_BUILDER_CACHE", "ELECTRON_DOWNLOAD_CACHE_MODE"];
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function fixture(run) {
+async function fixture(run, body = Buffer.from("synthetic pinned build input\n"), routes = new Map()) {
   const root = await mkdtemp(join(tmpdir(), "tibotattle-build-downloader-"));
   const environment = Object.fromEntries(proxyKeys.map(key => [key, process.env[key]]));
   for (const key of proxyKeys) delete process.env[key];
   let requests = 0;
   const requestPaths = new Map();
-  const body = Buffer.from("synthetic pinned build input\n");
   const server = createServer((request, response) => {
     requests++;
     requestPaths.set(request.url, (requestPaths.get(request.url) ?? 0) + 1);
@@ -32,8 +33,9 @@ async function fixture(run) {
     if (request.url === "/retry-timeout" && requestPaths.get(request.url) === 1) return;
     if (request.url === "/retry" && requestPaths.get(request.url) === 1) { response.writeHead(503); response.end(); return; }
     if (request.url === "/fail") { response.writeHead(503); response.end(); return; }
-    response.writeHead(200, { "content-length": body.length, "cache-control": "private, no-cache, max-age=3600", "set-cookie": "synthetic=only" });
-    response.end(body);
+    const payload = routes.get(request.url) ?? body;
+    response.writeHead(200, { "content-length": payload.length, "cache-control": "private, no-cache, max-age=3600", "set-cookie": "synthetic=only" });
+    response.end(payload);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -131,6 +133,56 @@ test("the generic builder download entrypoint also verifies the pinned artifact"
   assert.deepEqual(await readFile(output), body);
   assert.equal(requests(), 1);
 }));
+
+test("builder toolset and node-gyp header extraction retain their download integrity checks", async (context) => {
+  const source = await mkdtemp(join(tmpdir(), "tibotattle-tar-toolset-"));
+  context.after(() => rm(source, { recursive: true, force: true }));
+  const payload = "synthetic toolset member";
+  await mkdir(join(source, "archive-root"));
+  await writeFile(join(source, "archive-root", "fixture.txt"), payload);
+  await writeFile(join(source, "archive-root", "fixture.h"), payload);
+  const tar = appBuilderRequire("tar");
+  const body = await buffer(tar.create({ cwd: source, gzip: true, portable: true }, ["archive-root"]));
+  await fixture(async ({ root, url, requests }) => {
+    process.env.ELECTRON_BUILDER_CACHE = join(root, "toolset-cache");
+    const { downloadBuilderToolset } = appBuilderRequire("./out/util/electronGet.js");
+    const filenameWithExt = "fixture.tar.gz";
+    const options = { releaseName: "fixture", filenameWithExt, overrideUrl: url("/artifacts") };
+    await assert.rejects(downloadBuilderToolset({ ...options, checksums: { [filenameWithExt]: "0".repeat(64) } }), /checksum/i);
+    const directory = await downloadBuilderToolset({ ...options, checksums: { [filenameWithExt]: digest(body) } });
+    assert.equal(await readFile(join(directory, "fixture.txt"), "utf8"), payload);
+    assert.equal(requests(), 2);
+  }, body);
+
+  const rebuildRequire = createRequire(appBuilderRequire.resolve("@electron/rebuild"));
+  const nodeGyp = rebuildRequire("node-gyp");
+  const version = "24.16.0";
+  const versionUrl = `/node/v${version}`;
+  const archiveName = `node-v${version}-headers.tar.gz`;
+  const library = Buffer.from("synthetic import library");
+  // tar's archive ends before the checksum's input. Include trailing gzip padding
+  // to exercise the complete download digest in the streaming header path.
+  const headerBody = Buffer.concat([body, gzipSync(Buffer.alloc(1024))]);
+  const routes = new Map([[`${versionUrl}/win-x64/node.lib`, library]]);
+  for (const expectedBody of [headerBody, body]) {
+    const sums = `${digest(expectedBody)}  ${archiveName}\n${digest(library)}  win-x64/node.lib\n`;
+    routes.set(`${versionUrl}/SHASUMS256.txt`, Buffer.from(sums));
+    await fixture(async ({ root, url }) => {
+      const gyp = nodeGyp();
+      gyp.devDir = join(root, "headers");
+      gyp.opts = { "dist-url": url("/node"), target_arch: "x64" };
+      const installedHeader = join(gyp.devDir, version, "fixture.h");
+      if (expectedBody === headerBody) {
+        await gyp.commands.install([version]);
+        assert.equal(await readFile(installedHeader, "utf8"), payload);
+        await assert.rejects(readFile(join(gyp.devDir, version, "fixture.txt")), { code: "ENOENT" });
+      } else {
+        await assert.rejects(gyp.commands.install([version]), /local checksum .* not match remote/);
+        await assert.rejects(readFile(installedHeader), { code: "ENOENT" });
+      }
+    }, headerBody, routes);
+  }
+});
 
 async function syntheticTlsIdentity() {
   const pkijs = appBuilderRequire("pkijs");

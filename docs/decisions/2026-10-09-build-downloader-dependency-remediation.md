@@ -9,7 +9,7 @@ status: implemented
 
 Root build tooling retains `electron-builder` and `app-builder-lib` **26.15.7**.
 A scoped pnpm override selects **@electron/get 5.1.0**, with its optional proxy
-dependency pinned to **undici 7.29.1**. The existing builder patch retains the
+dependency pinned to **undici 7.30.1**. The existing builder patch retains the
 Windows signing ledger and Linux sandbox changes and adds only the downloader
 adaptation. This changes source tooling; it does not qualify or publish a new
 client artifact and does not deploy the Worker.
@@ -52,10 +52,36 @@ they must not be silently ignored by fetch. A caller-provided downloader retains
 its own option contract. No repository packaging configuration currently uses
 an unsupported custom Got option.
 
+## December 11 build dependency updates
+
+The root lock selects cross-spawn **7.1.2**, minimatch **11.0.12** on the
+existing builder and universal overrides, glob **14.0.9**, and tar **8.1.7**.
+The lock retains builder **26.15.7** and its transport patch. The published
+advisory ranges for glob and tar require newer major versions of those
+packages. [Glob advisory](https://osv.dev/vulnerability/GHSA-c6wh-w8c3-cv3g)
+and [tar advisory](https://osv.dev/vulnerability/GHSA-7c32-79xj-j3jp).
+
+- ASAR **3.4.1** keeps its CommonJS and archive interfaces. Its filesystem
+  crawl uses glob's promise API with upstream's Windows separator handling and
+  a deterministic sort. [ASAR upstream crawl](https://github.com/electron/asar/blob/v4.3.4/src/crawlfs.ts)
+- The Windows Squirrel dependency `temp` **0.9.4** cleans up tracked literal
+  paths with Node's `fs.rm` and `fs.rmSync`, which removes the old `rimraf`
+  and glob dependency chain while retaining recursive cleanup and retries.
+- node-gyp **12.4.0** uses tar 8's explicit stream input via the upstream
+  header-download adapter. It drains the download after extraction so the
+  SHA-256 validation includes every byte. The pinned node-gyp and tar support
+  the workspace Node **22.13.0** floor. [Published node-gyp 13.2.0 source](https://registry.npmjs.org/node-gyp/13.2.0)
+
+Qualify these patches from a fresh checkout-local `node_modules`. An
+incremental pnpm install over the earlier tree resolved the patched node-gyp
+snapshot but retained its previous source file. The fresh frozen install and
+loopback header test exercise the actual applied patch.
+
 ## Permanent validation boundary
 
 `scripts/check-build-download-dependencies.mjs` checks the exact scoped pins,
-patch/lock agreement, all recursive root lock package records and the isolated
+the four reviewed patch paths and digests, all recursive root lock package
+records and the isolated
 installed package inventory. It refuses reintroduced legacy packages, another
 root lock or a root OSV suppression file. Its negative tests cover changed
 pins, missing inventories, changed patch bytes and each removed package.
@@ -64,7 +90,10 @@ pins, missing inventories, changed patch bytes and each removed package.
 exercise actual downloads, the stable builder entrypoint, progress callbacks,
 transient retries, fresh deadlines, cancellation, checksum rejection, corrupt
 cache recovery, explicit disk-cache reuse, HTTP-response non-reuse, proxies and
-TLS trust. No fixture launches an app or uses signing credentials.
+TLS trust. It also verifies builder tar.gz extraction and streamed node-gyp
+headers, including rejection of a partial digest. The dependency guard tests
+exercise Squirrel's temporary-directory cleanup and the archive verifier tests
+exercise ASAR creation and reading.
 
 The OSV workflow runs these checks and retains the Windows signing-patch tests
 and executable scanner-shell failure tests. It still scans all committed locks
