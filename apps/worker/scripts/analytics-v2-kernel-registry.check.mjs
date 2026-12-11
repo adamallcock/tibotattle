@@ -130,6 +130,24 @@ const REGISTRY_PINS = Object.freeze([
   // Kernel 23: exact daily-state key matching and the primitive-zero decimal
   // shortcut preserve historical acceptance, arithmetic and refusal behavior.
   "340b9dab35a63d6c7baaf25b3f5ecde8d5ef683bedf3db2c30c423146a3b6273",
+  // Kernel 24: preserve genuine saved-version pricing inputs before ordinary
+  // refresh replacement. Vendor, price catalog and calculation are unchanged.
+  "eaef4fff91fbe3a790e7ac336a0b3bdb413510d39497701005542dd2c3b0efbf",
+  // Kernel 25: bounded current-owner-day correction with new-version provenance;
+  // prior registry entries, vendor and price catalog remain unchanged.
+  "01e8207c8f36afc40b20fe1368531afb99a04adceb029debff53a70d469e8e85",
+  // Kernel 26: the live job line adopts reviewed GPT-6.2 prices and exact time boundaries.
+  "6e66db8933cabf629a29017555688f90f224b3f867219630c1a44c0c37e3a332",
+  // Kernel 27: the desktop review line has its own compute closure and vendor manifest.
+  "fbeceaad8a635073bae47f7910a03242f7f0a3bc9a1b6b35073a6638e3e5fd9b",
+  // Kernel 28: the live line aligns compiled Worker prices with the existing v0.11 vendor cards.
+  "fde674719fa2eeb7dae540ebc44841ea2d3eb818a709ceef0da40961b7f3b04b",
+  // Kernel 29: additive GPT-6.3 Astra pricing, model identities, and retained roster.
+  "9e731cb3f9021656eeb9c400d6674643582fd216b5c975144096414e036da75c",
+  // Kernel 30: the desktop review line has its own closure.
+  "2fc492b6055e0f8a9a56498228c0f320e8510beaaf851a16aac4f15e866d1f3a",
+  // Kernel 31: live Astra input provenance with a corrected vendored parity fixture.
+  "78d8ad2a477c184bc4d72bc629f1eae276e1816d258650e805b4cb40c5067da5",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];
