@@ -158,7 +158,38 @@ weaken the contract it is judged by. It is mirrored into the app-only
 deliberately not into the public `model-catalog.generated.js`, which carries the
 vocabulary alone: gate-time validation is never served to the public site. A
 deployed base that predates the contract cannot be used for a model-catalogue
-candidate; the lane says so rather than skipping the proof.
+candidate.
+
+### Coordinated product catalog on the production edge line
+
+After the full product release qualifies and publishes a reviewed model
+catalog, the edge line can serve the exact tagged product projection at
+`model-catalog.generated.js`. The edge's telemetry package and shared app
+mirror keep their own canonical source.
+
+Verify the immutable GitHub release and its assets with `gh release verify`,
+verify `release-manifest.json`, and fetch the corresponding versioned tag into
+the edge checkout. Commit `config/public-model-catalog-release.json` with the
+published `version`, the manifest's full `sourceCommit`, and the exact
+`releaseManifestSha256`. Run `npm run telemetry:browser:generate` and commit the
+resulting public mirror with the descriptor. The generator compares the
+projection to the checked-in mirror at the tag and refuses a missing or moved
+tag. Keep the Git source pin in the descriptor and the release receipt. The
+served manifest still contains only public source file hashes.
+
+Prepare from the exact deployed edge commit with
+`product:web-release:prepare -- --coordinated-model-release --base <edge-source> --`
+followed by the normal site arguments and the three published Electron manifest
+flags described below. The ordinary builder validates and streams the four
+installers. The coordinated receipt separately binds the published canonical
+manifest, the tagged product source, the generated public model file and the
+download tuples. The typed deploy rechecks that evidence. Rollback and archive
+verification require the same product tag locally.
+
+Subsequent ordinary releases preserve the committed descriptor and the exact
+generated mirror. Fetch the pinned product tag before checking or releasing
+those sites. Changes to the retained projection use the coordinated release
+procedure again.
 
 ## 2. Reuse the existing installer evidence
 

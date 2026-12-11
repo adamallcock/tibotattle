@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
@@ -10,6 +11,17 @@ import { identityDigest } from '../scripts/lib/release-operation.mjs';
 import { validateCanonicalManifest } from '../scripts/release-evidence-policy.js';
 import { RELEASE_EVIDENCE_SCHEMA_VERSION } from '../config/release-evidence.js';
 import { buildPublicReleaseSite, parseArgs } from '../scripts/build-public-release-site.js';
+import {
+  inspectWebReleaseScope, verifyWebReleaseCoordinatedModelCatalogProof, verifyWebReleaseReceipt,
+  writeWebReleaseReceipt, MODEL_CATALOG_BROWSER_MIRROR_PATH, MODEL_CATALOG_CANONICAL_PATH,
+  WEB_RELEASE_MANIFEST_PATH,
+} from '../scripts/web-release-lane.js';
+import {
+  buildPublicModelCatalogMirror, COORDINATED_PUBLIC_CATALOG_PATH,
+} from '../scripts/generate-telemetry-browser-mirror.js';
+import {
+  createPublicReleaseSourceProvenance, PUBLIC_RELEASE_MANIFEST_SCHEMA,
+} from '../scripts/public-release-provenance.js';
 
 const hash = b => createHash('sha256').update(b).digest('hex');
 // Synthetic PNG/JPEG bytes only; no rendered or hand-copied card enters the repository.
@@ -42,10 +54,10 @@ async function fixture(t) {
   const planPath=join(root,'plan.json');await writeFile(planPath,JSON.stringify(plan));
   return {root,plan,planPath,options:{planPath,artifactRoot:root,approvedPlanSha256:identityDigest(plan)}};
 }
-async function publishedFixture(t) {
+async function publishedFixture(t, commit = '1'.repeat(40)) {
   const root = await mkdtemp(join(tmpdir(), 'electron-published-site-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const version = '0.1.20', tag = `v${version}`, commit = '1'.repeat(40);
+  const version = '0.1.20', tag = `v${version}`;
   const repository = 'https://github.com/adamallcock/tibotattle';
   const source = { version, tag, commit, repository };
   const specs = [
@@ -83,6 +95,114 @@ async function publishedFixture(t) {
   return { root, manifest, manifestPath, writeManifest,
     options: { manifestPath, approvedManifestSha256, buildNumber: '2026091002' } };
 }
+
+test('the coordinated site uses the exact tagged catalog and ordinary releases keep it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coordinated-model-site-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const run = (...args) => execFileSync('/usr/bin/git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const catalog = join(root, MODEL_CATALOG_CANONICAL_PATH);
+  const publicMirror = join(root, MODEL_CATALOG_BROWSER_MIRROR_PATH);
+  const sourceDirectory = join(root, 'packages/telemetry-contract/src');
+  const publicDirectory = join(root, 'apps/web/public');
+  await Promise.all([mkdir(sourceDirectory, { recursive: true }), mkdir(publicDirectory, { recursive: true }),
+    mkdir(join(root, 'config')), mkdir(join(root, '.release-build/public-release-site'), { recursive: true })]);
+  await writeFile(join(root, '.gitignore'), '.release-build/\n');
+  const docs = join(publicDirectory, 'docs.html');
+  await writeFile(docs, '<h1>Release guide</h1>\n');
+  await writeFile(catalog, 'export const REVIEWED_MODEL_CATALOG = [];\n');
+  await writeFile(publicMirror, await buildPublicModelCatalogMirror({ sourceDirectory }));
+  run('init', '-q');
+  run('config', 'user.name', 'Synthetic release');
+  run('config', 'user.email', 'test@example.invalid');
+  run('add', '.');
+  run('commit', '-qm', 'Deployed edge');
+  const baseCommit = run('rev-parse', 'HEAD');
+  run('switch', '-qc', 'product-release');
+  await writeFile(catalog, 'export const REVIEWED_MODEL_CATALOG = [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra" }];\n');
+  const mirror = await buildPublicModelCatalogMirror({ sourceDirectory });
+  await writeFile(publicMirror, mirror);
+  run('commit', '-qam', 'Reviewed product model update');
+  const productCommit = run('rev-parse', 'HEAD');
+  run('tag', 'v0.1.20');
+  run('switch', '--detach', '-q', baseCommit);
+  const product = await publishedFixture(t, productCommit);
+  const manifestText = await readFile(product.manifestPath, 'utf8');
+  await writeFile(join(root, COORDINATED_PUBLIC_CATALOG_PATH), JSON.stringify({
+    version: product.manifest.version, sourceCommit: productCommit,
+    releaseManifestSha256: product.options.approvedManifestSha256,
+  }) + '\n');
+  await writeFile(publicMirror, mirror);
+  assert.ok(mirror.includes('GPT-6.3 Astra'));
+  run('add', '.');
+  run('commit', '-qm', 'Site advances the tagged public model vocabulary');
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit }), /unsupported path/u);
+  const scope = inspectWebReleaseScope({ repositoryRoot: root, baseCommit, coordinatedModelRelease: true });
+  const release = await readPublishedElectronSiteRelease({
+    ...product.options,
+    verifyPublishedInstaller: async ({ expectedBytes, expectedSha256 }) =>
+      ({ bytes: expectedBytes, sha256: expectedSha256 }),
+  });
+  const catalogFile = { path: 'model-catalog.generated.js', bytes: Buffer.byteLength(mirror), sha256: hash(mirror) };
+  const electronRelease = Object.fromEntries(
+    ['version', 'buildNumber', 'publishedInstallersVerified', 'verificationScope', 'downloads'].map(key => [key, release[key]]),
+  );
+  const site = { manifest: { electronRelease, files: [catalogFile], source: { files: [catalogFile] } } };
+  const calls = [];
+  const proofInput = { repositoryRoot: root, scope, site, releaseManifestText: manifestText,
+    verifyPublishedManifest: async options => {
+      calls.push(options);
+      return { bytes: options.expectedBytes, sha256: options.expectedSha256 };
+    } };
+  const proof = await verifyWebReleaseCoordinatedModelCatalogProof(proofInput);
+  assert.equal(proof.sourceCommit, productCommit);
+  assert.equal(proof.sha256, hash(mirror));
+  assert.deepEqual(calls, [{ installerUrl: 'https://github.com/adamallcock/tibotattle/releases/download/v0.1.20/release-manifest.json',
+    expectedBytes: Buffer.byteLength(manifestText), expectedSha256: hash(manifestText) }]);
+  await assert.rejects(verifyWebReleaseCoordinatedModelCatalogProof({
+    ...proofInput, releaseManifestText: manifestText.trimEnd(),
+  }), /pinned catalog or publication evidence/u);
+  await assert.rejects(verifyWebReleaseCoordinatedModelCatalogProof({
+    ...proofInput, site: { manifest: { ...site.manifest, electronRelease: { ...electronRelease, downloads: [] } } },
+  }), /different product releases/u);
+  await assert.rejects(verifyWebReleaseCoordinatedModelCatalogProof({
+    ...proofInput, verifyPublishedManifest: async () => ({ bytes: 0, sha256: '0'.repeat(64) }),
+  }), /public GitHub asset/u);
+  const manifestPath = join(root, WEB_RELEASE_MANIFEST_PATH);
+  const source = await createPublicReleaseSourceProvenance({
+    repositoryRoot: root, sourceRoot: publicDirectory, sourceFiles: [publicMirror, docs],
+  });
+  const siteManifest = { schemaVersion: PUBLIC_RELEASE_MANIFEST_SCHEMA, electronRelease, source, files: [catalogFile] };
+  await writeFile(manifestPath, JSON.stringify(siteManifest));
+  const readPublicManifest = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url.href, calls[0].installerUrl);
+    assert.equal(options.method, 'GET');
+    return new Response(manifestText);
+  });
+  const issued = await writeWebReleaseReceipt({ repositoryRoot: root, scope, coordinatedModelManifest: manifestText });
+  assert.equal(issued.receipt.kind, 'coordinated-model-release');
+  assert.deepEqual((await verifyWebReleaseReceipt({ repositoryRoot: root })).receipt, issued.receipt);
+  assert.equal(readPublicManifest.mock.callCount(), 2);
+  await writeFile(publicMirror, mirror + '// tampered\n');
+  run('commit', '-qam', 'Tampered candidate fixture');
+  const tampered = inspectWebReleaseScope({ repositoryRoot: root, baseCommit, coordinatedModelRelease: true });
+  await assert.rejects(verifyWebReleaseCoordinatedModelCatalogProof({ ...proofInput, scope: tampered }), /differs from the tagged/u);
+  run('switch', '--detach', '-q', scope.sourceCommit);
+  await writeFile(docs, '<h1>Updated guide</h1>\n');
+  run('commit', '-qam', 'Ordinary site copy');
+  const retained = inspectWebReleaseScope({ repositoryRoot: root, baseCommit: scope.sourceCommit });
+  const retainedSource = await createPublicReleaseSourceProvenance({
+    repositoryRoot: root, sourceRoot: publicDirectory, sourceFiles: [publicMirror, docs],
+  });
+  await writeFile(manifestPath, JSON.stringify({
+    ...siteManifest, source: retainedSource,
+  }));
+  const receipt = await writeWebReleaseReceipt({ repositoryRoot: root, scope: retained, replace: true });
+  assert.equal(receipt.receipt.kind, 'web-only');
+  await verifyWebReleaseReceipt({ repositoryRoot: root });
+  assert.equal(readPublicManifest.mock.callCount(), 2);
+  run('tag', '-f', 'v0.1.20', baseCommit);
+  await assert.rejects(verifyWebReleaseReceipt({ repositoryRoot: root }), /release tag differs/u);
+});
 
 test('published release intake pins canonical evidence and verifies all four remote installer bytes', async t => {
   const f = await publishedFixture(t); const calls = [];

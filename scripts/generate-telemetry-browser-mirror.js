@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   open,
@@ -34,6 +35,7 @@ export const TELEMETRY_BROWSER_MIRROR_FILE = join(
 export const PUBLIC_MODEL_BROWSER_MIRROR_FILE = join(
   REPO_ROOT, "apps", "web", "public", "model-catalog.generated.js",
 );
+export const COORDINATED_PUBLIC_CATALOG_PATH = "config/public-model-catalog-release.json";
 
 const CANONICAL_MODULES = Object.freeze([
   Object.freeze({
@@ -205,6 +207,10 @@ export async function buildTelemetryBrowserMirror({
       ),
     }),
   ));
+  return renderTelemetryBrowserMirror(sources);
+}
+
+function renderTelemetryBrowserMirror(sources) {
   const digest = createHash("sha256");
   for (const { descriptor, source } of sources) {
     digest.update(descriptor.basename, "utf8");
@@ -228,6 +234,40 @@ export async function buildTelemetryBrowserMirror({
 
 export function buildPublicModelCatalogMirror(options = {}) {
   return buildTelemetryBrowserMirror({ ...options, publicCatalogOnly: true });
+}
+
+/** The edge site can retain a public projection from a separately released product tree. */
+export function readCoordinatedPublicCatalogProjection({
+  repositoryRoot,
+  descriptorText,
+  git = (root, args) => execFileSync("/usr/bin/git", ["-C", root, ...args], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 512 * 1024,
+  }),
+}) {
+  const descriptor = JSON.parse(descriptorText);
+  const { version, sourceCommit, releaseManifestSha256 } = descriptor ?? {};
+  assert.ok(Object.keys(descriptor ?? {}).length === 3
+    && [version, sourceCommit, releaseManifestSha256].every(value => typeof value === "string")
+    && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(version ?? "")
+    && /^[0-9a-f]{40}$/u.test(sourceCommit ?? "")
+    && /^[0-9a-f]{64}$/u.test(releaseManifestSha256 ?? ""),
+  "Invalid coordinated public model catalog descriptor");
+  const tag = `v${version}`;
+  let taggedCommit;
+  try {
+    taggedCommit = git(repositoryRoot, ["rev-parse", "--verify", `refs/tags/${tag}^{commit}`]).trim();
+  } catch {
+    throw new Error(`Missing product release tag ${tag}. Fetch the exact immutable tag before building the public catalog.`);
+  }
+  assert.equal(taggedCommit, sourceCommit, "Coordinated public model catalog release tag differs from its pinned source");
+  const canonical = git(repositoryRoot, [
+    "show", `${sourceCommit}:packages/telemetry-contract/src/model-catalog.js`,
+  ]);
+  const sourceText = renderTelemetryBrowserMirror([{ descriptor: CANONICAL_MODULES[0], source: canonical }]);
+  assert.equal(sourceText, git(repositoryRoot, [
+    "show", `${sourceCommit}:apps/web/public/model-catalog.generated.js`,
+  ]), "Tagged product public model catalog is stale");
+  return { version, tag, sourceCommit, releaseManifestSha256, ...immutableVerifiedMirrorRecord(sourceText) };
 }
 
 export async function checkTelemetryBrowserMirror({
@@ -331,18 +371,25 @@ async function main() {
   const check = arguments_.includes("--check");
   const unexpected = arguments_.filter((argument) => argument !== "--check");
   assert.deepEqual(unexpected, [], `unexpected arguments: ${unexpected.join(" ")}`);
+  const descriptorText = await readFile(join(REPO_ROOT, COORDINATED_PUBLIC_CATALOG_PATH), "utf8")
+    .catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  const buildPublicMirror = descriptorText === null ? buildPublicModelCatalogMirror : () =>
+    readCoordinatedPublicCatalogProjection({ repositoryRoot: REPO_ROOT, descriptorText }).sourceText;
   if (check) {
     await checkTelemetryBrowserMirror();
     await readVerifiedTelemetryBrowserMirror({
       outputFile: PUBLIC_MODEL_BROWSER_MIRROR_FILE,
-      buildMirror: buildPublicModelCatalogMirror,
+      buildMirror: buildPublicMirror,
     });
     return;
   }
   await writeTelemetryBrowserMirror();
   await writeTelemetryBrowserMirror({
     outputFile: PUBLIC_MODEL_BROWSER_MIRROR_FILE,
-    buildMirror: buildPublicModelCatalogMirror,
+    buildMirror: buildPublicMirror,
   });
 }
 
