@@ -1,6 +1,12 @@
 import {
   ADMIN_MODEL_CONFIG,
   ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG,
+  NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  OCTOBER26_ADMIN_MODEL_CONFIG,
+  OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  SEPTEMBER29_ADMIN_MODEL_CONFIG,
+  SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   projectAdminModelHistoryDay,
 } from "@app-usagemonitor/telemetry-contract";
 import {
@@ -52,6 +58,14 @@ export const ADMIN_COMMUNITY_ALLOWANCE_PLAN_CONFIG =
 // Visibility is not fit eligibility or availability. Raw/custom model strings
 // cannot enter the dashboard through this shared reviewed identity catalog.
 export const ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG = ADMIN_MODEL_CONFIG;
+const SEPTEMBER23_ADMIN_MODEL_CONFIG = Object.freeze(SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42));
+const REVIEWED_MODEL_CATALOGS = [
+  ["reviewed-model-catalog-2026-09-23.1", SEPTEMBER23_ADMIN_MODEL_CONFIG],
+  [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, SEPTEMBER29_ADMIN_MODEL_CONFIG],
+  [OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, OCTOBER26_ADMIN_MODEL_CONFIG],
+  [NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, NOVEMBER17_ADMIN_MODEL_CONFIG],
+  [ADMIN_MODEL_HISTORY_CATALOG_VERSION, ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG],
+] as const;
 
 export const ADMIN_COMMUNITY_ALLOWANCE_MODELS_BASIS =
   "seven_day_codex_pro20x_equivalent_per_model_composition";
@@ -212,16 +226,18 @@ function validAdminCommunityAllowanceModels(
       || models.gate !== ADMIN_COMMUNITY_ALLOWANCE_MODELS_GATE) {
     return false;
   }
-  if (!Array.isArray(models.modelConfig)
-      || models.modelConfig.length !== ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG.length) {
-    return false;
-  }
-  for (const [index, expected] of ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG.entries()) {
+  if (!Array.isArray(models.modelConfig)) return false;
+  const headerLength = models.modelConfig.length;
+  const header = REVIEWED_MODEL_CATALOGS.findIndex(([, config]) => config.length === headerLength);
+  if (header === -1) return false;
+  const september23Catalog = header === 0;
+  for (const [index, expected] of REVIEWED_MODEL_CATALOGS[header]![1].entries()) {
     const model = record(models.modelConfig[index]);
     if (model === null
         || !exactKeys(model, ["modelId", "label", "allowanceTrack", "pricingStatus"])
         || model.modelId !== expected.modelId
         || typeof model.label !== "string" || model.label.length < 1 || model.label.length > 80
+        || (september23Catalog && model.label !== expected.label)
         || model.allowanceTrack !== expected.allowanceTrack
         || model.pricingStatus !== expected.pricingStatus) {
       return false;
@@ -234,6 +250,10 @@ function validAdminCommunityAllowanceModels(
   let previousDay = "";
   for (const candidate of models.days) {
     if (!validModelCompositionDay(candidate)) return false;
+    // The shared reader also admits earlier compact history versions. Only
+    // the known roster transition could place newer evidence below this header.
+    const dayCatalog = REVIEWED_MODEL_CATALOGS.findIndex(([version]) => candidate.catalogVersion === version);
+    if (dayCatalog > header) return false;
     if (candidate.day <= previousDay || candidate.day > latestAllowedDay) {
       return false;
     }
@@ -871,7 +891,8 @@ export async function readCachedAdminCommunityAllowancePreview(
   }
   // Display copy is not analytical identity. Never echo a stored label when a
   // reviewed catalog rename can supply the current content-free presentation.
-  return { ...parsed, models: { ...parsed.models, modelConfig: ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG } };
+  const header = REVIEWED_MODEL_CATALOGS.find(([, config]) => config.length === parsed.models.modelConfig.length)!;
+  return { ...parsed, models: { ...parsed.models, modelConfig: header[1] } };
 }
 
 export interface AdminCommunityAllowancePreviewCacheResult {
