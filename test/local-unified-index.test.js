@@ -7477,26 +7477,27 @@ test("v20 reclassifies present guardian sources once while absent v19 facts and 
   }
 });
 
-test("v19 through v21 parser provenance variants remain qualified after the v22 upgrade", () => {
+test("v19 through v22 parser provenance variants remain qualified after the v23 upgrade", () => {
   for (const suffix of ["", "-partial", "-parent-model", "-parent-model-partial"]) {
     for (const assumption of ["", "-cache-write-zero"]) {
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v19${suffix}${assumption}`), true);
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v20${suffix}${assumption}`), true);
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v21${suffix}${assumption}`), true);
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v22${suffix}${assumption}`), true);
+      assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v23${suffix}${assumption}`), true);
     }
   }
-  assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v23"), false);
+  assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v24"), false);
   assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v20-unreviewed"), false);
 });
 
-async function assertModelUpgradeReplay({ predecessor, day, models, tier, effort }) {
+async function assertModelUpgradeReplay({ predecessor, day, models, tier, effort, firstEffort = "ultra" }) {
   const presentName = `rollout-${day}T00-00-00-present-model.jsonl`;
   const absentName = `rollout-${day}T01-00-00-absent-model.jsonl`;
   const { root, sessions } = await corpus({
     [presentName]: [
       sessionMeta("synthetic-present-model"),
-      turnContext(`${day}T00:00:00.000Z`, models[0], "ultra"),
+      turnContext(`${day}T00:00:00.000Z`, models[0], firstEffort),
       tokenCount(`${day}T00:00:01.000Z`, usage(100, 10), usage(100, 10)),
       threadSettings(`${day}T00:00:01.500Z`, tier),
       turnContext(`${day}T00:00:01.700Z`, models[1], effort),
@@ -7529,6 +7530,10 @@ async function assertModelUpgradeReplay({ predecessor, day, models, tier, effort
     prior.exec(`INSERT INTO model(model_id,recognition) VALUES('unknown','unrecognized') ON CONFLICT DO NOTHING;
       UPDATE usage_event SET model_id=(SELECT id FROM model WHERE model_id='unknown');
       UPDATE parser_version SET parser_version=replace(parser_version,'${LOCAL_UNIFIED_INDEX_PARSER_VERSION}','unified-rollout-typed-${predecessor}');`);
+    if (firstEffort === "persistent") {
+      prior.prepare("UPDATE usage_event SET reasoning_effort = ? WHERE reasoning_effort = ?")
+        .run(reasoningEffortOrdinal("unknown"), reasoningEffortOrdinal(firstEffort));
+    }
     const before = facts(prior);
     assert.equal(before.length, 3);
     assert.ok(before.every(row => row.model_id === "unknown" && row.parser_version === `unified-rollout-typed-${predecessor}`));
@@ -7553,7 +7558,7 @@ async function assertModelUpgradeReplay({ predecessor, day, models, tier, effort
     assert.equal(upgraded.sourcesReparsedForParserVersion, 0);
     assert.equal(upgraded.sourcesScanned, 0);
     assert.equal(upgraded.totalUsageEvents, 3);
-    if (predecessor === "v21") {
+    if (predecessor === "v21" || predecessor === "v22") {
       assert.equal(upgraded.generation.status, "complete");
       assert.equal(upgraded.generation.toolProvenanceComplete, true);
       const projection = await readLocalUnifiedCompanionProjection({ indexFile, nowMs: Date.parse(`${day}T02:00:00.000Z`) });
@@ -7566,11 +7571,12 @@ async function assertModelUpgradeReplay({ predecessor, day, models, tier, effort
       after = facts(current);
       assert.deepEqual(after, before.map((row, index) => index < 2 ? {
         ...row, model_id: models[index], recognition: "recognized", parser_version: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+        reasoning_effort: reasoningEffortOrdinal(index === 0 ? firstEffort : effort),
       } : row));
       assert.deepEqual(after.slice(0, 2).map(row => row.codex_speed_mode), ["unknown", tier]);
       assert.deepEqual(after.slice(0, 2).map(row => row.api_service_tier), ["unknown", "unknown"]);
       assert.deepEqual(after.slice(0, 2).map(row => row.reasoning_effort),
-        ["ultra", effort].map(reasoningEffortOrdinal));
+        [firstEffort, effort].map(reasoningEffortOrdinal));
       assert.equal(after.reduce((sum, row) => sum + row.tokens_in_uncached, 0), 350);
       assert.equal(after.reduce((sum, row) => sum + row.tokens_out_text, 0), 35);
       assert.equal(current.prepare("PRAGMA user_version").get().user_version, LOCAL_UNIFIED_INDEX_USER_VERSION);
@@ -7589,6 +7595,7 @@ for (const fixture of [
   { predecessor: "v20", day: "2026-10-26", models: ["gpt-6.1-terra", "gpt-6.1-terra"], tier: "ultrafast", effort: "max" },
   { predecessor: "v21", day: "2026-11-17", models: ["gpt-6.2-astra", "gpt-6.2-sol"], tier: "ultrafast", effort: "max" },
   { predecessor: "v21", day: "2026-11-17", models: ["gpt-6.2-astra", "gpt-6.2-astra-law"], tier: "standard", effort: "high" },
+  { predecessor: "v22", day: "2026-12-11", models: ["gpt-6.3-astra", "gpt-6.3-astra-healthcare"], tier: "fast", effort: "high", firstEffort: "persistent" },
 ]) {
   const models = [...new Set(fixture.models)].join(" and ");
   test(`replay recognizes ${models} once while absent ${fixture.predecessor} facts retain exact provenance`,

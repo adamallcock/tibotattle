@@ -20,9 +20,10 @@ test("reviewed identity catalog covers priced OpenAI models and explicit aliases
   const priced = new Set(APP_OFFICIAL_PRICE_CARDS.filter((card) => card.provider === "openai"
     && card.model !== "openai-provider-tools").flatMap((card) => [card.model, ...(card.aliases ?? [])]));
   assert.deepEqual(models.filter((entry) => entry.pricingStatus !== "unpriced").map((entry) => entry.id).sort(), [...priced].sort());
-  assert.deepEqual(models.filter((entry) => entry.pricingStatus === "unpriced").map((entry) => entry.id), ["gpt-5.3-codex-spark", "gpt-6.1-astra"]);
-  assert.equal(models.length, 47);
-  for (const id of ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
+  assert.deepEqual(models.filter((entry) => entry.pricingStatus === "unpriced").map((entry) => entry.id), ["gpt-5.3-codex-spark", "gpt-6.1-astra", "gpt-6.3-astra-healthcare"]);
+  assert.equal(models.length, 49);
+  assert.equal(reviewedModelIdentity("gpt-6.3-astra-healthcare").priceModelId, null);
+  for (const id of ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
     assert.equal(reviewedModelIdentity(id).priceModelId, id);
     assert.equal(reviewedModelIdentity(id).pricingStatus, "published");
   }
@@ -40,11 +41,13 @@ test("reviewed identity catalog covers priced OpenAI models and explicit aliases
   for (const [id, label] of [
     ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"],
     ["gpt-6.2-astra-law", "GPT-6.2 Astra for Law"],
+    ["gpt-6.3-astra", "GPT-6.3 Astra"],
+    ["gpt-6.3-astra-healthcare", "GPT-6.3 Astra Healthcare"],
   ]) {
     assert.equal(reviewedModelIdentity(id).label, label);
     assert.equal(publicCatalog.reviewedModelIdentity(id).label, label);
   }
-  for (const value of ["gpt-6t", "gpt-6-astra-private", "gpt-6.1-sol-private", "gpt-6.1-terra-private", "gpt-6.1-terra-wm", "gpt-6-sol-private", "gpt-6-luna-wm", "gpt-6.2", "gpt-6.2-astra-preview", "gpt-6.2-sol-2026-11-17", "gpt-6.2-astra-law-preview", "openai-provider-tools", "gpt-5.6-sol/sensitive", null, {}]) {
+  for (const value of ["gpt-6t", "gpt-6-astra-private", "gpt-6.1-sol-private", "gpt-6.1-terra-private", "gpt-6.1-terra-wm", "gpt-6-sol-private", "gpt-6-luna-wm", "gpt-6.2", "gpt-6.2-astra-preview", "gpt-6.2-sol-2026-11-17", "gpt-6.2-astra-law-preview", "gpt-6.3-astra-2026-12-11", "gpt-6.3-astra-preview", "gpt-6.3-astra-healthcare-preview", "openai-provider-tools", "gpt-5.6-sol/sensitive", null, {}]) {
     assert.equal(reviewedModelIdentity(value), null);
     assert.equal(recognizedCodexModelId(value), null);
   }
@@ -60,12 +63,13 @@ test("package, browser and closed upload schemas preserve all reviewed models an
     "claude-fable-5", "claude-haiku-4-5-20251001", "claude-opus-4-8",
     "claude-sonnet-4-6", "claude-sonnet-5",
   ]);
-  assert.deepEqual(TELEMETRY_MODEL_IDS.slice(-11), [
+  assert.deepEqual(TELEMETRY_MODEL_IDS.slice(-13), [
     "gpt-6-luna",
     "gpt-6.1-astra", "claude-fable-5-1", "claude-mythos-5-1",
     "claude-opus-5", "claude-opus-5-5", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law",
+    "gpt-6.3-astra", "gpt-6.3-astra-healthcare",
   ]);
-  assert.equal(sha256Json(TELEMETRY_MODEL_IDS.slice(0, -3)),
+  assert.equal(sha256Json(TELEMETRY_MODEL_IDS.slice(0, -5)),
     "c2aba9916b92e2d79620ba9a745615b4cef9cdcf1df444c2c715c1a4d66b7898");
   const schema = JSON.parse(await readFile(new URL("../packages/telemetry-contract/schemas/v0.2/usage-event.schema.json", import.meta.url), "utf8"));
   assert.deepEqual([...schema.properties.modelId.enum].sort(), [...TELEMETRY_MODEL_IDS].sort());
@@ -79,7 +83,7 @@ test("package, browser and closed upload schemas preserve all reviewed models an
     record.usageEvents[0].provider = "anthropic_claude_code";
     assert.throws(() => parseTelemetryContribution(record));
   }
-  for (const modelId of ["gpt-6t", "o3-private", "unknown-model-content"]) assert.equal(validateId(modelId), false);
+  for (const modelId of ["gpt-6t", "o3-private", "unknown-model-content", "gpt-6.3-astra-2026-12-11", "gpt-6.3-astra-healthcare-preview"]) assert.equal(validateId(modelId), false);
 });
 
 test("requested effort mapping is model-specific and does not assert cache or effective update state", () => {
@@ -117,6 +121,26 @@ test("GPT-6.2 retains every Codex thinking level and distinguishes Ultra from xh
     }
     assert.equal(api.codexRequestReasoningEffort("gpt-6.2-astra-law", "ultra"), "ultra");
     assert.equal(api.codexCacheReasoningConfiguration("gpt-6.2-astra-law", "ultra"), "ultra");
+  }
+});
+
+test("GPT-6.3 Astra keeps the observed Codex Persistent configuration separate from fixed request effort", () => {
+  for (const api of [
+    { codexRequestReasoningEffort, codexCacheReasoningConfiguration }, browser, publicCatalog,
+  ]) {
+    const base = "gpt-6.3-astra";
+    const healthcare = "gpt-6.3-astra-healthcare";
+    for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+      assert.equal(api.codexRequestReasoningEffort(base, effort), effort);
+      assert.equal(api.codexCacheReasoningConfiguration(base, effort), effort);
+    }
+    assert.equal(api.codexRequestReasoningEffort(base, "ultra"), "xhigh");
+    assert.equal(api.codexCacheReasoningConfiguration(base, "ultra"), "ultra");
+    assert.equal(api.codexRequestReasoningEffort(base, "persistent"), null);
+    assert.equal(api.codexCacheReasoningConfiguration(base, "persistent"), "persistent");
+    assert.equal(api.codexRequestReasoningEffort(healthcare, "ultra"), "ultra");
+    assert.equal(api.codexCacheReasoningConfiguration(healthcare, "persistent"), null);
+    assert.equal(api.codexCacheReasoningConfiguration(`${base}-preview`, "persistent"), null);
   }
 });
 

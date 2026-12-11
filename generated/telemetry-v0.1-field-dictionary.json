@@ -26,7 +26,7 @@
     {
       "schemaName": "compatibility.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
-      "schemaSha256": "7052d31b875551a28baaf43bc361616053035162a4f016be45d348f8045091ed",
+      "schemaSha256": "9e753c3e72912c929a96f4525916e16ede32dcd9a00b6cd83fab0fed1f6173e7",
       "propertyCount": 66
     },
     {
@@ -44,7 +44,7 @@
     {
       "schemaName": "usage-event.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/usage-event.schema.json",
-      "schemaSha256": "c5f5e0d6e0c7ee0f29777d642ce363caa17bec68f579291801e5b9383f961b8e",
+      "schemaSha256": "5b68558da85695469ae1029e5fbfc76ea47bcea0598e0652669e2b2417fc20aa",
       "propertyCount": 40
     }
   ],

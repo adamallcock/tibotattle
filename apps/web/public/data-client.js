@@ -2323,6 +2323,7 @@ const LOCAL_REASONING_EFFORTS = new Set([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
   "unknown"
 ]);
 const CACHE_SWITCH_CHANGE_TYPES = Object.freeze([
@@ -3588,6 +3589,7 @@ const FAST_MODE_MULTIPLIERS = Object.freeze({
   "gpt-6.1-terra": 2,
   "gpt-6.2-astra": 2,
   "gpt-6.2-sol": 2,
+  "gpt-6.3-astra": 2,
 });
 // Date-qualified keys let one period carry both API price ratios without
 // flattening the promotion and list rate into an allowance multiplier.

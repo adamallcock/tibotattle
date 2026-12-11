@@ -116,7 +116,13 @@ const REASONING_EFFORT_VALUES = new Set([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ]);
+
+function observedCodexEffort(model, effort) {
+  return effort === "persistent" && model?.toLowerCase() !== "gpt-6.3-astra"
+    ? null : effort;
+}
 
 const TOKEN_KEYS = [
   "input_tokens",
@@ -741,7 +747,7 @@ export async function extractRolloutUsage(path, {
           observedAtMs,
           sourceOffset: lineEndOffset,
           model: currentModel,
-          reasoningEffort: currentEffort ?? settingsEffort,
+          reasoningEffort: observedCodexEffort(currentModel, currentEffort ?? settingsEffort),
           tier: tierState,
           components: canonicalComponents(delta),
           quota: [],
@@ -963,7 +969,7 @@ export async function extractRolloutUsage(path, {
         observedAtMs,
         sourceOffset: lineEndOffset,
         model: currentModel,
-        reasoningEffort: currentEffort ?? settingsEffort,
+        reasoningEffort: observedCodexEffort(currentModel, currentEffort ?? settingsEffort),
         // The at-or-before gate applies to own-file declarations. An
         // inherited seed is by construction upstream of every turn in this
         // file (lineage order, not wall-clock order), so it applies from the
@@ -984,7 +990,7 @@ export async function extractRolloutUsage(path, {
     diagnostics,
     read,
     finalModel: currentModel,
-    finalEffort: currentEffort,
+    finalEffort: observedCodexEffort(currentModel, currentEffort),
     finalTier: tierState,
     finalTotals: previousTotals,
     finalCompactionPending: compactionPending,

@@ -3242,7 +3242,7 @@ function renderAdminAllowanceControls() {
 
 function adminAllowanceModelRequiresEvidence(modelId) {
   // Keep restricted configurations out of the comparison until a fit identifies them.
-  return modelId === "gpt-6.2-astra-law";
+  return modelId === "gpt-6.2-astra-law" || modelId === "gpt-6.3-astra-healthcare";
 }
 
 function appendModelAllowanceSummaries(container, preview) {

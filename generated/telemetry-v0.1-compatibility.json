@@ -13,7 +13,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "8979de15773f9f7cfdba747d8e9e430031cf19005786e520c7474f9b4cb51c29",
+    "sha256": "331f283103edc5c4b0bc355c8d9fdb7c447c18008facf73321fe0575a4dd0a73",
     "version": "telemetry-field-dictionary-v0.1"
   },
   "implementation": {
@@ -21,7 +21,7 @@
     "checkpointScanVersion": "codex-export-checkpoint-scan-v0.6",
     "exporterVersion": "0.3.0-draft.3",
     "packageName": "app-usagemonitor",
-    "packageVersion": "0.1.31",
+    "packageVersion": "0.1.32",
     "resourcePolicyVersion": "g1-r3-candidate-0.5"
   },
   "providerAdapters": {
@@ -72,8 +72,8 @@
     }
   },
   "registry": {
-    "sha256": "52dd0f4e9284ea8f9ea4586d9179edca3c2bb8d2d682027dcebdcb94d56cfd0e",
-    "version": "telemetry-v0.1-registry-2026-11-17.1"
+    "sha256": "753c6a0c5e645e8e91c167e7882f60a789374b825d53a1959339d4cf903065b8",
+    "version": "telemetry-v0.1-registry-2026-12-11.1"
   },
   "schemas": {
     "members": [
@@ -90,7 +90,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
         "name": "compatibility.schema.json",
-        "sha256": "7052d31b875551a28baaf43bc361616053035162a4f016be45d348f8045091ed"
+        "sha256": "9e753c3e72912c929a96f4525916e16ede32dcd9a00b6cd83fab0fed1f6173e7"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/privacy-receipt.schema.json",
@@ -105,10 +105,10 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/usage-event.schema.json",
         "name": "usage-event.schema.json",
-        "sha256": "c5f5e0d6e0c7ee0f29777d642ce363caa17bec68f579291801e5b9383f961b8e"
+        "sha256": "5b68558da85695469ae1029e5fbfc76ea47bcea0598e0652669e2b2417fc20aa"
       }
     ],
-    "setSha256": "bfc64cd4b151d2a45d9cacccc9641fb9892c883792b3db0d04a358008a531d1c"
+    "setSha256": "9fd162061ad722f598457a58fe059b1dab027a214a7b7e19d1da9d107a27e544"
   },
   "tupleVersion": "usage-export-compatibility-v0.1"
 }

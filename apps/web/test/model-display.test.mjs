@@ -7,6 +7,8 @@ import { translate, SUPPORTED_LOCALES } from "../public/localization.js";
 
 test("model names format Astra while preserving reviewed names and unknown identifiers", () => {
   for (const [id, label] of [
+    ["gpt-6.3-astra", "GPT-6.3 Astra"],
+    ["gpt-6.3-astra-healthcare", "GPT-6.3 Astra Healthcare"],
     ["gpt-6.2-astra", "GPT-6.2 Astra"],
     ["gpt-6.2-sol", "GPT-6.2 Sol"],
     ["gpt-6.2-astra-law", "GPT-6.2 Astra for Law"],
@@ -80,6 +82,7 @@ test("model table preserves unavailable, unreviewed, separate-allowance and pric
     const { render, body, t } = await modelTable(locale);
     const rows = [
       { model: "gpt-6-astra", pricingStatus: "priced", apiPriceEquivalentUsd: 5 },
+      { model: "gpt-6.3-astra-healthcare", pricingStatus: "known_unpriced", apiPriceEquivalentUsd: null },
       { model: "unknown", pricingStatus: "unrecognized", apiPriceEquivalentUsd: 0 },
       { model: "unreviewed", pricingStatus: "unrecognized", apiPriceEquivalentUsd: 0 },
       { model: "gpt-5.3-codex-spark", pricingStatus: "known_unpriced", allowanceTrack: "spark", apiPriceEquivalentUsd: 0 },
@@ -112,6 +115,9 @@ test("model table preserves unavailable, unreviewed, separate-allowance and pric
     assert.equal(contents(byName(t("accounting.model.unrecognized")).children[4]), t("accounting.model.notPricedUnknown"));
     assert.equal(contents(byName("GPT-5.3 Codex Spark").children[4]), t("accounting.model.separateAllowance"));
     assert.equal(contents(byName("Codex Auto Review").children[4]), t("accounting.model.noPublishedPrice"));
+    const healthcare = byName("GPT-6.3 Astra Healthcare");
+    assert.equal(contents(healthcare.children[4]), t("accounting.model.noPublishedPrice"));
+    assert.equal(contents(healthcare.children[5]), t("accounting.model.shareWithheld"));
     assert.equal(contents(byName("GPT-5.5").children[4]), "$0.00");
     for (const name of [t("accounting.model.identityUnavailable"), t("accounting.model.unrecognized"), "Codex Auto Review"]) {
       const icon = byName(name).children[0].children.find((child) => child.getAttribute("class") === "allowance-model-icon");
@@ -130,6 +136,7 @@ test("model table preserves unavailable, unreviewed, separate-allowance and pric
 test("shared model icons preserve established aliases without inventing unknown identities", () => {
   const documentRef = { createElementNS: (_namespace, tag) => element(tag) };
   for (const [id, theme] of [
+    ["gpt-6.3-astra", "astra"], ["gpt-6.3-astra-healthcare", "astra"],
     ["gpt-6.2-astra", "astra"], ["gpt-6.2-sol", "sol"], ["gpt-6.2-astra-law", "astra"],
     ["gpt-6-astra", "astra"], ["gpt-6.1-sol", "sol"], ["gpt-6-sol", "sol"],
     ["gpt-6-luna", "luna"], ["gpt-5.6-sol-wm", "sol"],

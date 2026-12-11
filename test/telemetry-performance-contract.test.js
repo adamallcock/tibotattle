@@ -6,6 +6,7 @@ import * as canonical from "../packages/telemetry-contract/index.js";
 import {
   PERFORMANCE_BUCKET_SCHEME_VERSION,
   PERFORMANCE_CONTRACT_STATE,
+  PERFORMANCE_FIELD_DICTIONARY_VERSION,
   PERFORMANCE_MEASUREMENT_VERSION,
   PERFORMANCE_RECORD_SCHEMA_VERSION,
   buildPerformanceHistogram,
@@ -16,6 +17,7 @@ import {
 import { telemetryPerformanceJsonSchemas } from "../packages/telemetry-contract/src/telemetry-performance-v1-schemas.js";
 import { parseTelemetryV12Record, telemetryV12RequiredConsent } from "../packages/telemetry-contract/index.js";
 import * as browser from "../apps/web/public/telemetry-shared.generated.js";
+import { projectTelemetryPerformanceDay } from "../src/contribution/performance-daily.js";
 
 const DAY = "2026-09-20";
 
@@ -224,6 +226,54 @@ test("GPT-6.2 schemas preserve the exact model IDs and observed Codex reasoning"
       assert.throws(() => browser.parseTelemetryPerformanceRecord(invalid));
       assert.equal(validate(invalid), false);
     }
+  }
+});
+
+test("GPT-6.3 performance keeps exact model IDs and the retained contribution dictionary", () => {
+  const schemas = telemetryPerformanceJsonSchemas();
+  const ajv = new Ajv({ strict: false });
+  ajv.addSchema(schemas["performance-histogram.schema.json"]);
+  const validate = ajv.compile(schemas["performance-record.schema.json"]);
+  const modelId = "gpt-6.3-astra";
+  const healthcareId = "gpt-6.3-astra-healthcare";
+  assert.equal(PERFORMANCE_FIELD_DICTIONARY_VERSION, "telemetry-performance-registry-2026-09-29.1");
+  for (const reasoningEffort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
+    for (const parser of [parseTelemetryPerformanceRecord, browser.parseTelemetryPerformanceRecord]) {
+      const performance = performanceRecord({ modelId, reasoningEffort });
+      assert.equal(parser(performance), performance);
+      assert.equal(validate(performance), true);
+    }
+    const usage = v12Usage({ modelId, reasoningEffort });
+    assert.equal(parseTelemetryV12Record("usage", usage), usage);
+  }
+  const persistentUsage = v12Usage({ modelId, reasoningEffort: "persistent" });
+  assert.equal(parseTelemetryV12Record("usage", persistentUsage), persistentUsage);
+  const at = Date.parse(`${DAY}T12:00:00Z`);
+  const projected = projectTelemetryPerformanceDay(
+    [{ at, model: modelId, effort: "persistent" }, { at, model: healthcareId, effort: null }],
+    { day: DAY, now: at, provider: "openai_codex" },
+  );
+  assert.deepEqual(projected.map(record => [record.modelId, record.reasoningEffort]), [
+    [modelId, "unknown"], [healthcareId, "unknown"],
+  ]);
+  for (const record of projected) {
+    assert.equal(parseTelemetryPerformanceRecord(record), record);
+    assert.equal(validate(record), true);
+  }
+
+  const healthcare = performanceRecord({ modelId: healthcareId, reasoningEffort: "unknown" });
+  assert.equal(parseTelemetryPerformanceRecord(healthcare), healthcare);
+  assert.equal(validate(healthcare), true);
+  for (const invalid of [
+    { ...healthcare, reasoningEffort: "persistent" },
+    performanceRecord({ modelId, reasoningEffort: "persistent" }),
+    { ...healthcare, modelId: `${healthcareId}-preview` },
+    { ...healthcare, provider: "anthropic_claude_code" },
+    { ...healthcare, prompt: "synthetic-private-canary" },
+  ]) {
+    expectInvalid(invalid, "GPT-6.3 performance boundary");
+    assert.throws(() => browser.parseTelemetryPerformanceRecord(invalid));
+    assert.equal(validate(invalid), false);
   }
 });
 

@@ -1086,10 +1086,11 @@ export async function ingestLocalUnifiedIndexIncrement({
       const runtimeQuarantine = typeof cursor.quarantine_code === "string";
       writer.copySourceDiagnostics(sourceKey, previousGenerationId);
       if (cursor.parser_version !== LOCAL_UNIFIED_INDEX_PARSER_VERSION
+          && cursor.parser_version !== "unified-rollout-typed-v22"
           && cursor.parser_version !== "unified-rollout-typed-v21") {
-        // v21 and v22 have the same typed-tool semantics. For other parser
+        // v21 through v23 have the same typed-tool semantics. For older
         // versions, retain usage and quota facts and mark the tool history
-        // gap. Any gap already recorded for v21 was copied above.
+        // gap. Any previously recorded gap was copied above.
         writer.writeSourceDiagnostics(sourceKey, {
           toolSourceHistoryUnavailable: 1,
         });
