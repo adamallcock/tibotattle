@@ -60,7 +60,7 @@ test("the bundled GCP adapter prices GPT-6.2 exact tiers, contexts and epochs", 
       pricingStatus: costNanousd === null ? "unpriced" : "fully_priced", modelId: row.modelId };
     assert.deepEqual(fast.module.priceChunkUsageRecord(JSON.stringify(row), row.eventTime), expected,
       "actual bound stored record adapter");
-    assert.equal(pricer(row).registrySha256, "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+    assert.equal(pricer(row).registrySha256, "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
   }
   for (const prices of modelPrices) {
     for (const [index, context] of [272_000, 272_001].entries()) {

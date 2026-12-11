@@ -8,6 +8,7 @@ import {
   ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION, LEGACY_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
 } from "../public/telemetry-shared.generated.js";
 import {
   AdminResponseError,
@@ -1718,27 +1719,31 @@ test("every admin preview basis reads the frozen September 29 model catalog with
 });
 
 
-test("current GPT-6.2 catalog and frozen predecessor headers keep their own coverage", () => {
+test("current GPT-6.3 catalog and frozen predecessor headers keep their own coverage", () => {
   const catalogs = [
-    [SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42), "reviewed-model-catalog-2026-09-23.1"],
-    [SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION],
-    [OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION],
-    [ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION],
+    [SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42), "reviewed-model-catalog-2026-09-23.1", 42],
+    [SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, 43],
+    [OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, 44],
+    [NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, 47],
+    [ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION, 49],
   ];
-  for (const [index, [models, version]] of catalogs.entries()) {
+  for (const [index, [models, version, modelCount]] of catalogs.entries()) {
     const input = createAdminPro20PromaxAllowancePreviewPayload();
     input.models.modelConfig = models;
     for (const day of input.models.days) day.catalogVersion = version;
     const before = JSON.stringify(input), projected = projectAdminAllowancePreview(input);
-    assert.equal(projected.models.modelConfig.length, [42, 43, 44, 47][index]);
+    assert.equal(projected.models.modelConfig.length, modelCount);
     assert.deepEqual(projected.models.modelConfig, models);
     assert.deepEqual(projected.days, input.days);
     assert.equal(projected.models.days[0].catalogVersion, version);
     const byModel = projected.models.days[0].byModel;
     assert.equal(byModel["gpt-6.1-terra"]?.participantCount ?? null, index >= 2 ? 0 : null);
-    assert.equal(byModel["gpt-6.2-astra"]?.participantCount ?? null, index === 3 ? 0 : null);
-    assert.equal(byModel["gpt-6.2-sol"]?.participantCount ?? null, index === 3 ? 0 : null);
-    assert.equal(byModel["gpt-6.2-astra-law"]?.participantCount ?? null, index === 3 ? 0 : null);
+    assert.equal(byModel["gpt-6.2-astra"]?.participantCount ?? null, index >= 3 ? 0 : null);
+    assert.equal(byModel["gpt-6.2-sol"]?.participantCount ?? null, index >= 3 ? 0 : null);
+    assert.equal(byModel["gpt-6.2-astra-law"]?.participantCount ?? null, index >= 3 ? 0 : null);
+    assert.equal(byModel["gpt-6.3-astra"]?.participantCount ?? null, index === 4 ? 0 : null);
+    assert.equal(byModel["gpt-6.3-astra-healthcare"]?.participantCount ?? null, index === 4 ? 0 : null);
+    assert.equal(byModel["gpt-6.3-astra-healthcare"]?.capacityUsd ?? null, null);
     for (const [, newerVersion] of catalogs.slice(index + 1)) {
       const crossed = structuredClone(input); crossed.models.days[0].catalogVersion = newerVersion;
       assert.throws(() => projectAdminAllowancePreview(crossed), { code: "ADMIN_ALLOWANCE_PREVIEW_INVALID" });

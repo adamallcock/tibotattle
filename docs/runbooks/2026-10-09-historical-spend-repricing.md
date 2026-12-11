@@ -142,6 +142,14 @@ up to 366 requested days, in batches of at most 32 candidates. It reads up to
 to detect overflow. Incomplete, unavailable or over-limit batch metadata
 withholds proof. The published amount and revision remain immutable.
 
+A newer reader can serve historical spend from a kernel 28 publication with
+its original v0.11 registry identity. It requires a completed run, the
+registered kernel fingerprint, the closed spend shape and the current
+exclusion digest. A saved kernel 28 equivalence also requires a matching
+publication head and saved source digest. A verified proof for the active
+kernel takes precedence. Preserving v0.11 spend leaves the price registry stamp,
+amount, coverage, revision and release date at their original values.
+
 Publication changes, contribution versions, input archives, equivalences and
 the completed-run receipt commit atomically. A successfully committed run UUID
 is immutable. Repeating execute with that same UUID, original bounds, target

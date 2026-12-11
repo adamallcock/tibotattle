@@ -38,6 +38,8 @@ function count(value: unknown, max = MAX_V11_DAILY_VALUES_RECORDS): asserts valu
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) fail();
 }
 function decimal(value: unknown): bigint {
+  // The canonical zero string is already a validated immutable decimal.
+  if (value === '0') return 0n;
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,24})$/.test(value)) fail();
   return BigInt(value);
 }

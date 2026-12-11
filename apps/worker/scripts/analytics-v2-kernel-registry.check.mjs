@@ -141,6 +141,11 @@ const REGISTRY_PINS = Object.freeze([
   // Kernel 27: the main-based client checkout with the GPT-6.2 vendor source.
   // This differs from the separately qualified live-line compute closure.
   "fbeceaad8a635073bae47f7910a03242f7f0a3bc9a1b6b35073a6638e3e5fd9b",
+  // Kernels 28 and 29: retained live lineage and its GPT-6.3 release.
+  "fde674719fa2eeb7dae540ebc44841ea2d3eb818a709ceef0da40961b7f3b04b",
+  "9e731cb3f9021656eeb9c400d6674643582fd216b5c975144096414e036da75c",
+  // Kernel 30: the main-branch closure uses the same GPT-6.3 vendor as kernel 29.
+  "2fc492b6055e0f8a9a56498228c0f320e8510beaaf851a16aac4f15e866d1f3a",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];

@@ -1,14 +1,14 @@
 // The one import surface for the production analytics kernels on the GCP line.
 //
-// Every other source file in this directory is a byte copy of commit 2175b2c6960a8ef71c74161c25a71de80460e612
-// (the reviewed GPT-6.2 pricing and historical-kernel compatibility source), written by scripts/vendor-analytics-kernels.mjs and
+// Every other source file in this directory is a byte copy of commit 16b0af591c888bd937d039e7441ba7e81bf80101
+// (the reviewed GPT-6.3 Astra pricing source on the preserved historical kernel graph), written by scripts/vendor-analytics-kernels.mjs and
 // verified by scripts/vendor-analytics-kernels.check.mjs against MANIFEST.json.
-// The only edits are six `export ` tokens and the reviewed, semantics-preserving
+// The only edits are eight `export ` tokens and the reviewed, semantics-preserving
 // source patches (SOURCE_PATCHES in the generator) that MANIFEST.json lists. The
 // apps/worker/src/*.d.ts files (MANIFEST.json typeStubs) are tsc declarations of
-// 2175b2c6960a8ef71c74161c25a71de80460e612 modules the copies import only for types; they keep tsc-checked
+// 16b0af591c888bd937d039e7441ba7e81bf80101 modules the copies import only for types; they keep tsc-checked
 // consumers compiling and are never loaded at runtime. The three
-// workspace packages are vendored at 2175b2c6960a8ef71c74161c25a71de80460e612 too: tsconfig.json `paths` (for
+// workspace packages are vendored at 16b0af591c888bd937d039e7441ba7e81bf80101 too: tsconfig.json `paths` (for
 // esbuild) and vitest.analytics-v2.config.mjs (for Vitest) resolve
 // @app-usagemonitor/* imports made inside this directory to those copies, so
 // the kernels never run against the GCP line's own packages.
@@ -65,8 +65,17 @@ export {
   createV11QuotaAcquisitionIdentity,
   finishV11UsageReduction,
   foldV11UsageModelReduction,
+  quotaContext,
+  usageEvent,
+  createV11UsageModelState,
+  reduceV11UsageModelEvent,
+  v11UsageModelHalf,
+  v11ModelCompositionFromModelHalf,
+  MAX_V11_USAGE_CHECKPOINT_BYTES,
 } from "./apps/worker/src/quota-analysis-v11";
-export type { UsageRow, V11UsageReductionCheckpoint } from "./apps/worker/src/quota-analysis-v11";
+export type { UsageRow, V11UsageReductionCheckpoint, V11UsageModelState } from "./apps/worker/src/quota-analysis-v11";
+export { MAX_WINDOWED_USAGE_ROWS } from "./apps/worker/src/quota-analysis-v1";
+export { MODEL_COMPOSITION_POLICY } from "@app-usagemonitor/quota-analysis";
 export {
   advanceV11QuotaAcquisition,
   createV11QuotaAcquisitionCheckpoint,

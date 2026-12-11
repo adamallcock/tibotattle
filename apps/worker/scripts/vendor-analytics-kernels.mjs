@@ -87,6 +87,7 @@ import {
 
 /** The default and original vendored revision (what runs without `--commit`). */
 export const SOURCE_COMMIT = "d43c8f92a059d9c577776f7eca8a331eb305b8a6";
+export const GPT63_SOURCE_COMMIT = "16b0af591c888bd937d039e7441ba7e81bf80101";
 export const GPT62_SOURCE_COMMIT = "2175b2c6960a8ef71c74161c25a71de80460e612";
 export const MANIFEST_SCHEMA = "analytics-kernel-vendor-manifest-v1";
 export const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -140,6 +141,17 @@ export const EXPORT_PATCHES = Object.freeze([
   { path: "apps/worker/src/quota-analysis-v1.ts", symbol: "buildPricingEvent", declaration: "function" },
 ].map((patch) => Object.freeze(patch)));
 
+const GPT63_EXPORT_PATCHES = Object.freeze([...EXPORT_PATCHES,
+  // Era-isolated GCP composition reuses the complete quota context and exact
+  // per-session attribution resolver; the legacy kernel itself is unchanged.
+  { path: "apps/worker/src/quota-analysis-v11.ts", symbol: "quotaContext", declaration: "async function" },
+  { path: "apps/worker/src/quota-analysis-v11.ts", symbol: "usageEvent", declaration: "async function" },
+].map((patch) => Object.freeze(patch)));
+
+function exportPatchesAt(commit) {
+  return commit === GPT63_SOURCE_COMMIT ? GPT63_EXPORT_PATCHES : EXPORT_PATCHES;
+}
+
 export class VendorError extends Error {
   constructor(code, detail) {
     super(detail ? `${code}: ${detail}` : code);
@@ -168,6 +180,7 @@ export function assertPatchSpecs(patches) {
   }
 }
 assertPatchSpecs(EXPORT_PATCHES);
+assertPatchSpecs(GPT63_EXPORT_PATCHES);
 
 /**
  * Reviewed source patches: the only edits to vendored bytes beyond the export
@@ -860,7 +873,30 @@ const REVIEWED_MODEL_CATALOGS = [
 const GPT62_SOURCE_PATCHES = Object.freeze(SOURCE_PATCHES.map((patch) =>
   patch === LEGACY_PREVIEW_PATCH ? GPT62_PREVIEW_PATCH : patch));
 
+// This source already validates the exact historical preview rosters.
+const GPT63_DECIMAL_ZERO_PATCH = {
+    id: "daily-values-decimal-zero",
+    path: "apps/worker/src/v11-daily-projection-values.ts",
+    // Exact primitive zero bypasses reparsing; every other value keeps the old path.
+    hunks: [{ find: `function decimal(value: unknown): bigint {
+  if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,24})$/.test(value)) fail();
+  return BigInt(value);
+}`,
+      replace: `function decimal(value: unknown): bigint {
+  // The canonical zero string is already a validated immutable decimal.
+  if (value === '0') return 0n;
+  if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,24})$/.test(value)) fail();
+  return BigInt(value);
+}` }],
+};
+const GPT63_SOURCE_PATCHES = Object.freeze(SOURCE_PATCHES.flatMap((patch) => {
+  if (patch === LEGACY_PREVIEW_PATCH) return [];
+  return patch.id === "daily-fold-trusted-state" && patch.path === GPT63_DECIMAL_ZERO_PATCH.path
+    ? [GPT63_DECIMAL_ZERO_PATCH, patch] : [patch];
+}));
+
 export function sourcePatchesAt(commit) {
+  if (commit === GPT63_SOURCE_COMMIT) return GPT63_SOURCE_PATCHES;
   return commit === GPT62_SOURCE_COMMIT ? GPT62_SOURCE_PATCHES : SOURCE_PATCHES;
 }
 
@@ -887,6 +923,7 @@ export function assertSourcePatchSpecs(patches) {
 }
 assertSourcePatchSpecs(SOURCE_PATCHES);
 assertSourcePatchSpecs(GPT62_SOURCE_PATCHES);
+assertSourcePatchSpecs(GPT63_SOURCE_PATCHES);
 
 const occurrences = (text, part) => text.split(part).length - 1;
 
@@ -1711,7 +1748,7 @@ export async function withSourceExtraction({ layout = DEFAULT_LAYOUT, authoredFr
     || path === WORKER_TYPES);
   const blobs = readBlobs(root, extractable.map((path) => tree.get(path).blob));
   const textAt = (path) => (tree.has(path) && blobs.has(tree.get(path).blob) ? blobs.get(tree.get(path).blob).toString("utf8") : undefined);
-  const exportPlan = await planExportPatches({ readText: textAt });
+  const exportPlan = await planExportPatches({ patches: exportPatchesAt(layout.commit), readText: textAt });
   const sourcePatches = sourcePatchesAt(layout.commit);
   for (const patch of sourcePatches) {
     if (!extractable.includes(patch.path)) throw new VendorError("SOURCE_PATCH_UNRESOLVED", `${patch.path} is not in ${layout.commit}`);
@@ -2157,14 +2194,15 @@ export async function reportAtCommit({ commit, reference, referenceDirectory } =
   const layout = vendorLayout({ commit });
   const root = repoRoot();
   assertSourceCommit(root, layout.commit);
-  const texts = new Map([...new Set(EXPORT_PATCHES.map((patch) => patch.path))].map((path) => [path, readTextAt(root, layout.commit, path)]));
-  const resolutions = resolveExportPatches(EXPORT_PATCHES, (path) => texts.get(path));
+  const patchesForCommit = exportPatchesAt(layout.commit);
+  const texts = new Map([...new Set(patchesForCommit.map((patch) => patch.path))].map((path) => [path, readTextAt(root, layout.commit, path)]));
+  const resolutions = resolveExportPatches(patchesForCommit, (path) => texts.get(path));
   const summary = {};
   for (const resolution of resolutions) summary[resolution.status] = (summary[resolution.status] ?? 0) + 1;
   let verification = { status: "skipped", detail: "a patch did not resolve" };
   if (resolutions.every((resolution) => PATCH_OK.has(resolution.status))) {
     try {
-      await planExportPatches({ readText: (path) => texts.get(path) });
+      await planExportPatches({ patches: patchesForCommit, readText: (path) => texts.get(path) });
       verification = { status: "passed" };
     } catch (error) {
       if (!(error instanceof VendorError)) throw error;

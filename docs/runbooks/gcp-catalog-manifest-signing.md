@@ -31,10 +31,10 @@ channels.
 | staging | current | `catalog-staging-2026a` | `c2481329…` |
 | staging | next | `catalog-staging-2026b` | `14d24304…` |
 
-Pinning loads nothing. Until a signed manifest is deliberately loaded into
-the store, every read serves the compiled baseline, stamped manifest version
-1, which is what is served at cutover (round 7). Cutover serves the baseline
-because no runtime code loads or reads the store: the one runtime importer
+The current analytics binding uses compiled pricing and stamps manifest version
+1. The signed cutover payload and its public roster remain frozen. The
+application can advance its compiled price registry independently of the signed
+manifest chain. Runtime code loads no signed successor. The one runtime importer
 of `postgres-catalog-store` takes only `compiledBaselineCatalogManifest`.
 An offline import ratchet in `scripts/catalog-manifest.check.mjs` keeps it
 that way. It fails if any runtime source under `apps/worker` imports
@@ -51,6 +51,14 @@ bound with milliseconds denotes one inclusive UTC instant. Preserve the exact
 strings from the compiled registry in both the card and its provenance. The
 GPT-6.2 Ultrafast launch card ends at `2027-03-01T07:59:59.999Z` and the
 list-price card starts at `2027-03-01T08:00:00.000Z`.
+
+The GPT-6.3 Astra compiled registry is `app-official-api-prices-v0.12` with
+SHA-256 `831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f`.
+Its Global cards begin on December 11, 2026 UTC and cover Standard, Fast
+(Priority) and Batch. The lower context band includes 272,000 input tokens.
+The higher band begins at 272,001. GPT-6.3 Astra Healthcare has a distinct
+reviewed identity and no price card. The prior GPT-6.2 launch-window boundaries
+and the version-1 canonical bytes are preserved.
 
 ## Custody
 

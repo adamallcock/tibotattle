@@ -408,6 +408,36 @@ describe("server pricing", () => {
     }
   });
 
+  it("prices only published GPT-6.3 Astra tiers and keeps Healthcare unpriced", () => {
+    const instant = "2026-12-11T00:00:00.000Z";
+    const baseline = validateIngestibleEvent(fixture({
+      modelId: "gpt-6.3-astra", eventTime: instant, reasoningEffort: "ultra",
+      billingSurface: "openai_api", speedMode: "standard", apiServiceTier: "standard",
+      totalInputContextTokens: 272_000,
+    }));
+    for (const [context, rates] of [[272_000, ["0.00416", "0.00208", "0.00832"]],
+      [272_001, ["0.00682", "0.00341", "0.01364"]]] as const) {
+      for (const [index, apiServiceTier] of (["standard", "batch", "priority"] as const).entries()) {
+        expect(priceTelemetryUsageEvent({ ...baseline, apiServiceTier, totalInputContextTokens: context }))
+          .toMatchObject({ exactCostUsd: rates[index], coverageStatus: "fully_priced" });
+      }
+      const fast = { ...baseline, billingSurface: "chatgpt_subscription", apiServiceTier: "unknown",
+        speedMode: "fast", totalInputContextTokens: context } as const;
+      expect(priceTelemetryUsageEvent(fast)).toMatchObject({ exactCostUsd: rates[2],
+        coverageStatus: "fully_priced", speedMultiplier: 2, tierBasis: "subscription_speed_priority_price_ratio" });
+    }
+    for (const apiServiceTier of ["flex", "ultrafast"] as const) {
+      expect(priceTelemetryUsageEvent({ ...baseline, apiServiceTier }))
+        .toMatchObject({ coverageStatus: "unpriced", selectedPriceCardIds: [] });
+    }
+    expect(priceTelemetryUsageEvent({ ...baseline, eventTime: "2026-12-10T23:59:59.999Z" }))
+      .toMatchObject({ coverageStatus: "unpriced", selectedPriceCardIds: [] });
+    const healthcare = validateIngestibleEvent({ ...baseline, modelId: "gpt-6.3-astra-healthcare",
+      reasoningEffort: "unknown" });
+    expect(priceTelemetryUsageEvent(healthcare)).toMatchObject({ exactCostUsd: "0",
+      coverageStatus: "unpriced", selectedPriceCardIds: [] });
+  });
+
   it("prices the exact GPT-6.2 Astra for Law identity only at the reviewed Standard rate", () => {
     const event = validateIngestibleEvent(fixture({ modelId: "gpt-6.2-astra-law", speedMode: "standard",
       eventTime: "2026-11-17T00:00:00.000Z", billingSurface: "openai_api", apiServiceTier: "standard" }));
@@ -511,6 +541,7 @@ describe("server pricing", () => {
     let checkedTerra = 0;
     let checkedGpt62Astra = 0;
     let checkedGpt62Sol = 0;
+    let checkedGpt63Astra = 0;
     for (const card of APP_OFFICIAL_PRICE_CARDS.filter(
       (entry) => entry.provider === "openai" && entry.service_tier === "priority",
     )) {
@@ -518,7 +549,10 @@ describe("server pricing", () => {
       const totalInputContextTokens = card.metadata?.total_input_context_band === "long"
         ? Number(card.components[0]?.conditions?.min_total_input_tokens) : 4_000;
       const tokens = Object.fromEntries(card.components
-        .filter((component) => component.usage_component.endsWith("_tokens"))
+        // The Worker usage envelope carries the generic cache-write count.
+        // The separate 12-hour quantity is covered in the accounting tests.
+        .filter(({ usage_component }) => usage_component.endsWith("_tokens")
+          && usage_component !== "input_cache_write_12h_tokens")
         .map((component) => [component.usage_component, 1_000]));
       for (const modelId of [card.model, ...(card.aliases ?? [])]) {
         const localEvent = { model: modelId, timestamp: eventTime, totalInputContextTokens, components: tokens };
@@ -549,14 +583,16 @@ describe("server pricing", () => {
         if (card.model === "gpt-6.1-terra") checkedTerra += 1;
         if (card.model === "gpt-6.2-astra") checkedGpt62Astra += 1;
         if (card.model === "gpt-6.2-sol") checkedGpt62Sol += 1;
+        if (card.model === "gpt-6.3-astra") checkedGpt63Astra += 1;
       }
     }
     expect(checkedAstra).toBe(2);
     expect(checkedTerra).toBe(2);
     expect(checkedGpt62Astra).toBe(2);
     expect(checkedGpt62Sol).toBe(2);
-    expect(checked - checkedAstra - checkedTerra - checkedGpt62Astra - checkedGpt62Sol).toBe(32);
-    expect(checked).toBe(40);
+    expect(checkedGpt63Astra).toBe(2);
+    expect(checked - checkedAstra - checkedTerra - checkedGpt62Astra - checkedGpt62Sol - checkedGpt63Astra).toBe(32);
+    expect(checked).toBe(42);
     const provenance: SpeedModeProvenance = "assumed_fast_scenario";
     expect(resolveEffectiveSpeedMode({ unresolvedScenario: "unresolved_as_fast" }).provenance).toBe(provenance);
   });
