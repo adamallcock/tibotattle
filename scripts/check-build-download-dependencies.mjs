@@ -13,6 +13,11 @@ export const REMOVED_PACKAGES = Object.freeze([
   "got", "cacheable-request", "http-cache-semantics", "global-agent", "roarr", "sprintf-js",
 ]);
 const forbidden = new Set(REMOVED_PACKAGES);
+export const REVIEWED_PATCHES = Object.freeze({
+  "@electron/asar@3.4.1": "config/patches/electron-asar@3.4.1.patch",
+  "app-builder-lib@26.15.7": "config/patches/app-builder-lib@26.15.7.patch",
+  "temp@0.9.4": "config/patches/temp@0.9.4.patch",
+});
 const getOverride = "app-builder-lib@26.15.7>@electron/get";
 const proxyOverride = "@electron/get@5.1.0>undici";
 const rootLockNames = /^(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?)$/;
@@ -21,15 +26,16 @@ function packageName(key) {
   return key.slice(0, key.indexOf("@", key.startsWith("@") ? 1 : 0));
 }
 
-export function checkDependencyInputs({ lock, workspace, manifest, patch }) {
+export function checkDependencyInputs({ lock, workspace, manifest, patches }) {
   assert.equal(manifest.devDependencies["electron-builder"], "26.15.7", "Stable builder pin changed");
   assert.equal(workspace.overrides[getOverride], "5.1.0", "Reviewed get override missing");
   assert.equal(workspace.overrides[proxyOverride], "7.30.1", "Reviewed proxy dependency pin missing");
   assert.deepEqual(lock.overrides, workspace.overrides, "Lock and workspace overrides differ");
-  assert.equal(workspace.patchedDependencies["app-builder-lib@26.15.7"], "config/patches/app-builder-lib@26.15.7.patch");
-  assert.deepEqual(Object.keys(lock.patchedDependencies), ["app-builder-lib@26.15.7"], "Unexpected dependency patch");
-  assert.deepEqual(Object.keys(workspace.patchedDependencies), ["app-builder-lib@26.15.7"], "Retired HTTP cache patch returned");
-  assert.equal(lock.patchedDependencies["app-builder-lib@26.15.7"], createHash("sha256").update(patch).digest("hex"), "Builder patch hash drift");
+  assert.deepEqual(workspace.patchedDependencies, REVIEWED_PATCHES, "Unexpected dependency patch path");
+  assert.deepEqual(Object.keys(lock.patchedDependencies).sort(), Object.keys(REVIEWED_PATCHES), "Unexpected dependency patch");
+  for (const name of Object.keys(REVIEWED_PATCHES)) {
+    assert.equal(lock.patchedDependencies[name], createHash("sha256").update(patches[name]).digest("hex"), `Patch hash drift: ${name}`);
+  }
   for (const section of [lock.packages, lock.snapshots]) {
     assert.ok(section && Object.keys(section).length > 0, "Missing recursive lock package inventory");
     for (const key of Object.keys(section)) {
@@ -46,11 +52,12 @@ export async function checkDependencyGraph(root = DEFAULT_ROOT) {
   const builderRequire = createRequire(rootRequire.resolve("electron-builder/package.json"));
   const appBuilderRequire = createRequire(builderRequire.resolve("app-builder-lib/package.json"));
   const yaml = appBuilderRequire("js-yaml");
+  const patches = await Promise.all(Object.entries(REVIEWED_PATCHES).map(async ([name, path]) => [name, await readFile(join(root, path))]));
   const lockedPackages = checkDependencyInputs({
     lock: yaml.load(await readFile(join(root, "pnpm-lock.yaml"), "utf8")),
     workspace: yaml.load(await readFile(join(root, "pnpm-workspace.yaml"), "utf8")),
     manifest: JSON.parse(await readFile(join(root, "package.json"), "utf8")),
-    patch: await readFile(join(root, "config/patches/app-builder-lib@26.15.7.patch")),
+    patches: Object.fromEntries(patches),
   });
   const nodeModules = join(root, "node_modules");
   assert.equal(await realpath(nodeModules), nodeModules, "Dependencies must be installed inside this checkout");
