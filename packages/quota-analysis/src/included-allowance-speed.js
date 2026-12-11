@@ -16,7 +16,7 @@ const LEGACY_WEIGHTS = Object.freeze({ standard: 1, fast: 2.5 });
 const LEGACY_ULTRAFAST_WEIGHT = Object.freeze({ ultrafast: 8 });
 
 export const CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY = Object.freeze({
-  version: "codex-included-allowance-speed-v0.2",
+  version: "codex-included-allowance-speed-v0.3",
   basis: "documented_included_allowance_relative_to_standard",
   unit: "dimensionless",
   // Review and launch dates are day-level evidence, not rollout instants.
@@ -26,7 +26,20 @@ export const CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY = Object.freeze({
     publisher: "openai",
     url: "https://learn.chatgpt.com/docs/pricing#speed-multipliers",
     launchDatesUrl: "https://learn.chatgpt.com/docs/changelog",
-    statement: "GPT-6.2 Astra and Sol use included allowance at 2x Standard for Fast and 6x for Ultrafast. The reviewed historical Fast weight is 2.5x, and GPT-6 Astra and GPT-6.1 Sol Ultrafast use 8x. Purchased credits and API prices use separate factors.",
+    statement: "GPT-6.3 Astra and GPT-6.2 Astra and Sol use included allowance at 2x their own Standard rate for Fast before plan-specific offers. GPT-6.2 Astra and Sol Ultrafast use 6x. The reviewed historical Fast weight is 2.5x, and GPT-6 Astra and GPT-6.1 Sol Ultrafast use 8x. Purchased credits and API prices use separate rates.",
+    businessFastPromotion: Object.freeze({
+      url: "https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits",
+      throughDate: "2026-12-31",
+      statement: "Business Standard and Premium seats use the Standard rate in Fast mode on supported models during the offer.",
+    }),
+    samePlanStandardComparison: Object.freeze({
+      url: "https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex",
+      reviewedFrom: "2026-12-11",
+      modelId: "gpt-6.3-astra",
+      referenceModelId: "gpt-6.2-astra",
+      approximateIncludedUsageMultiple: 3,
+      statement: "OpenAI reports about 3x the included usage at Standard on the same Plus or Pro plan or an eligible Business seat. Task counts vary. Purchased credits have the same Standard per-token rates for both models.",
+    }),
   }),
   rules: Object.freeze([
     Object.freeze({
@@ -53,6 +66,11 @@ export const CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY = Object.freeze({
       models: Object.freeze(["gpt-6.2-astra", "gpt-6.2-sol"]),
       reviewedFrom: "2026-11-17",
       weights: Object.freeze({ standard: 1, fast: 2, ultrafast: 6 }),
+    }),
+    Object.freeze({
+      models: Object.freeze(["gpt-6.3-astra"]),
+      reviewedFrom: "2026-12-11",
+      weights: Object.freeze({ standard: 1, fast: 2 }),
     }),
   ]),
   establishesModeAvailability: false,
@@ -82,9 +100,11 @@ function canonicalEventDay(value) {
 }
 
 /**
- * Return a documented included-allowance speed weight for an explicit
- * comparison basis. A ChatGPT subscription can also consume purchased
- * credits, so the billing surface alone never establishes that basis.
+ * Return a documented baseline speed weight relative to the same model's
+ * Standard mode for an explicit included-allowance comparison. The lookup
+ * excludes plan-specific promotions and cross-model usage comparisons.
+ * A ChatGPT subscription can also consume purchased credits, so the billing
+ * surface alone never establishes that basis.
  *
  * This lookup does not establish plan/account access to a mode. For example,
  * Astra Ultrafast availability depends on the plan or credit agreement. A
