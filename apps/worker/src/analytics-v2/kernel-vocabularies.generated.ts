@@ -10,7 +10,7 @@
 // Schema: analytics-kernel-vocabularies-v1.
 
 /** The production commit the vocabularies were derived from (MANIFEST.json sourceCommit). */
-export const KERNEL_VOCABULARIES_SOURCE_COMMIT = "2175b2c6960a8ef71c74161c25a71de80460e612" as const;
+export const KERNEL_VOCABULARIES_SOURCE_COMMIT = "16b0af591c888bd937d039e7441ba7e81bf80101" as const;
 
 /** Model history dates in the allowance preview: admin-community-allowance.ts ADMIN_COMMUNITY_ALLOWANCE_PREVIEW_DAYS. */
 export const KERNEL_MODEL_DATES = 70 as const;

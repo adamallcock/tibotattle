@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   projectAdminModelHistoryDay } from "@app-usagemonitor/telemetry-contract";
@@ -14,7 +15,8 @@ const catalogs = [
   { models: SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42), version: SEPTEMBER23, model: "gpt-6-astra" },
   { models: SEPTEMBER29_ADMIN_MODEL_CONFIG, version: SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, model: "gpt-6.1-sol" },
   { models: OCTOBER26_ADMIN_MODEL_CONFIG, version: OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, model: "gpt-6.1-terra" },
-  { models: ADMIN_MODEL_CONFIG, version: ADMIN_MODEL_HISTORY_CATALOG_VERSION, model: "gpt-6.2-astra" },
+  { models: NOVEMBER17_ADMIN_MODEL_CONFIG, version: NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, model: "gpt-6.2-astra" },
+  { models: ADMIN_MODEL_CONFIG, version: ADMIN_MODEL_HISTORY_CATALOG_VERSION, model: "gpt-6.3-astra" },
 ];
 function previewFor(index: number) {
   const catalog = catalogs[index]!;
@@ -28,14 +30,16 @@ function previewFor(index: number) {
 }
 
 describe("server and admin model catalog contracts", () => {
-  it("appends the three GPT-6.2 identities after the retained October roster", () => {
+  it("appends both GPT-6.3 identities after the retained November roster", () => {
     const preview = buildAdminCommunityAllowancePreview([], NOW);
-    expect(preview.models.modelConfig).toHaveLength(47);
+    expect(preview.models.modelConfig).toHaveLength(49);
     expect(preview.models.modelConfig.slice(0, 44)).toEqual(OCTOBER26_ADMIN_MODEL_CONFIG);
     expect(preview.models.modelConfig.slice(44)).toEqual([
       { modelId: "gpt-6.2-astra", label: "GPT-6.2 Astra", allowanceTrack: "primary", pricingStatus: "published" },
       { modelId: "gpt-6.2-sol", label: "GPT-6.2 Sol", allowanceTrack: "primary", pricingStatus: "published" },
       { modelId: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", allowanceTrack: "primary", pricingStatus: "published" },
+      { modelId: "gpt-6.3-astra", label: "GPT-6.3 Astra", allowanceTrack: "primary", pricingStatus: "published" },
+      { modelId: "gpt-6.3-astra-healthcare", label: "GPT-6.3 Astra Healthcare", allowanceTrack: "primary", pricingStatus: "unpriced" },
     ]);
     expect(buildCurrentPublicModelMetadata().map(model => model.id)).toEqual([
       "gpt-6.2-astra", "gpt-6.2-sol",
@@ -44,7 +48,7 @@ describe("server and admin model catalog contracts", () => {
     ]);
   });
 
-  it("reads all four exact headers without changing stored values, dates or historical coverage", async () => {
+  it("reads all five exact headers without changing stored values, dates or historical coverage", async () => {
     for (const [index, catalog] of catalogs.entries()) {
       const preview = previewFor(index), before = JSON.stringify(preview);
       expect(validCachedAdminCommunityAllowancePreview(preview, preview.generatedAt, NOW)).toBe(true);

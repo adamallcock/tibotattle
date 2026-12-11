@@ -212,16 +212,16 @@ describe("computeAnalyticsV2 (A-2)", () => {
     const september29Response = structuredClone(response);
     for (const day of september29Response.days) {
       const spend = day.payload.apiEquivalentSpend as Record<string, unknown>;
-      expect(spend.registrySha256).toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+      expect(spend.registrySha256).toBe("831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
       spend.registrySha256 = "d57a7443bb43a756f1458872897dfcfcafdde0893433fc83b1036d58184de78d";
     }
     expect(sha(JSON.stringify(september29Response))).toBe("51a7d0cb490c82b92e88783d5d14ea01bbe6a44dd636522ce40e4b3cce2e3a9a");
-    expect(preview.models.modelConfig).toHaveLength(47);
+    expect(preview.models.modelConfig).toHaveLength(49);
     expect(preview.models.modelConfig.slice(44).map(({ modelId }) => modelId))
-      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]);
+      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]);
     expect(preview.models.modelConfig[43]!.modelId).toBe("gpt-6.1-terra");
-    expect(preview.models.days.every(day => day.catalogVersion === "reviewed-model-catalog-2026-11-17.1"
-      && day.values.every(([modelId]) => !["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"].includes(modelId)))).toBe(true);
+    expect(preview.models.days.every(day => day.catalogVersion === "reviewed-model-catalog-2026-12-11.1"
+      && day.values.every(([modelId]) => !["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"].includes(modelId)))).toBe(true);
     const september29Preview = { ...preview, models: { ...preview.models,
       modelConfig: preview.models.modelConfig.slice(0, 43),
       days: preview.models.days.map(day => ({ ...day, catalogVersion: "reviewed-model-catalog-2026-09-29.1" })),

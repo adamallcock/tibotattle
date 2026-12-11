@@ -13,7 +13,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "3d8b454d3d270102e4519ef53ab7826168648d3df35fbc5f195a167ce12018df",
+    "sha256": "95c6e6efab8a8ba6f73ff43e6c0366fca807c3a644cdc81d09dca099af471069",
     "version": "telemetry-field-dictionary-v0.1"
   },
   "implementation": {
@@ -72,7 +72,7 @@
     }
   },
   "registry": {
-    "sha256": "52dd0f4e9284ea8f9ea4586d9179edca3c2bb8d2d682027dcebdcb94d56cfd0e",
+    "sha256": "6e1c7d17c837b2b533b0374466b816ce74570115dbf4e757f5090ea4f396898f",
     "version": "telemetry-v0.1-registry-2026-11-17.1"
   },
   "schemas": {
@@ -105,10 +105,10 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/usage-event.schema.json",
         "name": "usage-event.schema.json",
-        "sha256": "c5f5e0d6e0c7ee0f29777d642ce363caa17bec68f579291801e5b9383f961b8e"
+        "sha256": "5b68558da85695469ae1029e5fbfc76ea47bcea0598e0652669e2b2417fc20aa"
       }
     ],
-    "setSha256": "1abc6a2220493abb284b504c6857a1133ee789c5943fce7031a4586361653ac6"
+    "setSha256": "5d4b3714298a0d971785606b6ee040fcfd9ae9e895e532e591934c49284213ce"
   },
   "tupleVersion": "usage-export-compatibility-v0.1"
 }

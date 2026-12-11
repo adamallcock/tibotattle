@@ -321,10 +321,12 @@ async function refused(context, principal, manifest, expectedPhase) {
   assert.deepEqual(await snapshot(context), before, "refusal rolls back links, head, predecessor consumption and journal");
 }
 
-test("classification corrections activate atomically across session days and preserve original evidence", {
+test("Astra 6.3 classification corrections activate atomically across session days and preserve original evidence", {
   skip: !PG_TEST_SOCKET, timeout: 120_000,
 }, async () => {
-  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(MODEL));
+  const astra = "gpt-6.3-astra", healthcare = "gpt-6.3-astra-healthcare";
+  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(astra));
+  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(healthcare));
   assert.equal(usage().accountPlanAttribution.planType, "promax");
   await withSchema(async context => {
     const participant = await seedParticipant(context, "owner");
@@ -333,7 +335,7 @@ test("classification corrections activate atomically across session days and pre
     const originalSession = session(); const originalUsage = usage();
     // The session's first-event day is earlier than the usage record day.
     const sessionDay = await stage(context, principal, DAY_ONE, "session", originalSession);
-    const usageDay = await stage(context, principal, DAY_TWO, "usage", originalUsage);
+    const usageDay = await stage(context, principal, DAY_TWO, "usage", originalUsage, { parserVersion: "codex-parser-v22" });
     const initialManifest = await prepared(context, principal, [sessionDay, usageDay]);
     const initial = await context.domain.activate(principal, initialManifest);
     assert.equal(initial.replay, false);
@@ -347,7 +349,7 @@ test("classification corrections activate atomically across session days and pre
     // Device B supplies the same occurrence and clock with known labels while
     // A's unknown evidence is current. B may not classify A's occurrence.
     const foreignSession = await stage(context, otherDevice, DAY_ONE, "session", session("openai_codex"));
-    const foreignUsage = await stage(context, otherDevice, DAY_TWO, "usage", usage({ provider: "openai_codex", modelId: MODEL }));
+    const foreignUsage = await stage(context, otherDevice, DAY_TWO, "usage", usage({ provider: "openai_codex", modelId: astra }));
     await refused(context, otherDevice, await prepared(context, otherDevice, [foreignSession, foreignUsage]));
 
     // Known session staged first is harmless; publication before the later
@@ -383,10 +385,10 @@ test("classification corrections activate atomically across session days and pre
     const allOriginals = await immutableOriginals(context, allOriginalDays);
     const extraKnown = await stage(context, principal, DAY_THREE, "usage", usage({
       eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`,
-      provider: "openai_codex", modelId: MODEL,
-    }));
-    const knownUsage = usage({ provider: "openai_codex", modelId: MODEL });
-    const knownUsageDay = await stage(context, principal, DAY_TWO, "usage", knownUsage);
+      provider: "openai_codex", modelId: healthcare,
+    }), { parserVersion: "codex-parser-v23" });
+    const knownUsage = usage({ provider: "openai_codex", modelId: astra });
+    const knownUsageDay = await stage(context, principal, DAY_TWO, "usage", knownUsage, { parserVersion: "codex-parser-v23" });
     const finalManifest = await prepared(context, principal, [knownSessionDay, knownUsageDay, extraKnown]);
     const final = await context.domain.activate(principal, finalManifest);
     assert.equal(final.replay, false);
@@ -409,7 +411,7 @@ test("classification corrections activate atomically across session days and pre
       eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`,
     })));
     assert.equal(combinedLink.after_record_json, canonicalTelemetryV12Json(usage({
-      eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`, provider: "openai_codex", modelId: MODEL,
+      eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`, provider: "openai_codex", modelId: healthcare,
     })));
     for (const row of accepted) {
       assert.equal(row.before_digest, sha256Hex(row.before_record_json));
@@ -422,7 +424,8 @@ test("classification corrections activate atomically across session days and pre
     }
     const finalEvidence = await evidence(context, participant);
     const selected = JSON.parse(only(finalEvidence.usage, DAY_TWO).recordJson);
-    assert.equal(selected.modelId, MODEL); assert.equal(selected.provider, "openai_codex");
+    assert.equal(selected.modelId, astra); assert.equal(selected.provider, "openai_codex");
+    assert.equal(JSON.parse(only(finalEvidence.usage, DAY_THREE).recordJson).modelId, healthcare);
     assert.deepEqual(selected.components, originalUsage.components);
     assert.equal(selected.totalInputContextTokens, originalUsage.totalInputContextTokens);
     assert.equal(JSON.parse(only(finalEvidence.session, DAY_ONE).recordJson).provider, "openai_codex");

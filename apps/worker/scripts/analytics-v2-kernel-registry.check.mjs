@@ -142,6 +142,8 @@ const REGISTRY_PINS = Object.freeze([
   "fbeceaad8a635073bae47f7910a03242f7f0a3bc9a1b6b35073a6638e3e5fd9b",
   // Kernel 28: the live line aligns compiled Worker prices with the existing v0.11 vendor cards.
   "fde674719fa2eeb7dae540ebc44841ea2d3eb818a709ceef0da40961b7f3b04b",
+  // Kernel 29: additive GPT-6.3 Astra pricing, model identities, and retained roster.
+  "9e731cb3f9021656eeb9c400d6674643582fd216b5c975144096414e036da75c",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];
