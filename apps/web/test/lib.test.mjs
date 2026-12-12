@@ -10013,6 +10013,27 @@ test("GPT-6.2 accounting preserves distinct models and both event-time Ultrafast
   assert.match(result.accounting.fastMode.metricExplainer, /published API rates for the exact model, context, and date/u);
 });
 
+test("GPT-6.3 keeps the Fast API comparison and leaves Healthcare and Ultrafast unpriced", () => {
+  const model = "gpt-6.3-astra";
+  const healthcare = "gpt-6.3-astra-healthcare";
+  const result = normalizeDashboardPayload({ mode: "real_local_evidence", accounting: {
+    modelUsage: [
+      { model, allowanceTrack: "primary", pricingStatus: "priced", events: 1, totalTokens: 120,
+        apiPriceEquivalentUsd: 1 },
+      { model: healthcare, allowanceTrack: "primary", pricingStatus: "known_unpriced", events: 1,
+        totalTokens: 120, apiPriceEquivalentUsd: null },
+    ],
+    speedWeighting: { fast: { [model]: { events: 1, apiPriceEquivalentUsd: 1 } } },
+    fastMode: { appliedMultipliers: { [model]: 2, [healthcare]: 2, [`ultrafast:${model}`]: 6 } },
+  } });
+  assert.deepEqual(result.accounting.modelUsage.map(row => [row.model, row.pricingStatus, row.apiPriceEquivalentUsd]),
+    [[model, "priced", 1], [healthcare, "known_unpriced", null]]);
+  assert.deepEqual(result.accounting.speedWeighting.fast[model], { events: 1, apiPriceEquivalentUsd: 1 });
+  assert.equal(result.accounting.fastMode.multipliers[model], 2);
+  assert.equal(Object.hasOwn(result.accounting.fastMode.ultrafastMultipliers, model), false);
+  assert.deepEqual(result.accounting.fastMode.appliedMultipliers, { [model]: 2 });
+});
+
 test("local model usage retains mixed primary and separate auto-review rows and the raw API quote", () => {
   const common = {
     model: "codex-auto-review", pricingStatus: "priced", events: 1, totalTokens: 120,

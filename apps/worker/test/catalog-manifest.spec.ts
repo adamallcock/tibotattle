@@ -96,13 +96,16 @@ describe("baseline projection (manifest version 1)", () => {
   it("preserves the immutable cutover file and exact current Worker and vendored cards", async () => {
     const fromPackages = compiledBaselineCatalogManifest();
     expect(canonicalCatalogPayloadText(fromPackages)).toBe(JSON.stringify(committedBaseline));
-    expect(vendoredRegistry.APP_PRICE_REGISTRY_MANIFEST.version).toBe("app-official-api-prices-v0.11");
+    expect(vendoredRegistry.APP_PRICE_REGISTRY_MANIFEST.version).toBe("app-official-api-prices-v0.12");
     expect(vendoredRegistry.APP_PRICE_REGISTRY_MANIFEST.sha256)
-      .toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+      .toBe("831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
     expect(await webCryptoSha256Hex(JSON.stringify(vendoredRegistry.APP_OFFICIAL_PRICE_CARDS)))
       .toBe(vendoredRegistry.APP_PRICE_REGISTRY_MANIFEST.sha256);
     expect(JSON.stringify(vendoredRegistry.APP_OFFICIAL_PRICE_CARDS)).toBe(JSON.stringify(APP_OFFICIAL_PRICE_CARDS));
-    const retainedCards = APP_OFFICIAL_PRICE_CARDS.filter((card) =>
+    const gpt62Cards = APP_OFFICIAL_PRICE_CARDS.filter((card) => card.model !== "gpt-6.3-astra");
+    expect(await webCryptoSha256Hex(JSON.stringify(gpt62Cards)))
+      .toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+    const retainedCards = gpt62Cards.filter((card) =>
       (card.metadata?.provenance as { observed_at?: string }).observed_at !== "2026-11-21T14:12:40Z");
     expect(await webCryptoSha256Hex(JSON.stringify(retainedCards)))
       .toBe("206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab");
@@ -113,14 +116,14 @@ describe("baseline projection (manifest version 1)", () => {
     expect(await webCryptoSha256Hex(JSON.stringify(committedBaseline))).toBe(CATALOG_BASELINE_DIGEST);
   });
 
-  it("reproduces the historical v0.8 registry SHA alongside current v0.11", async () => {
+  it("reproduces the historical v0.8 registry SHA alongside current v0.12", async () => {
     const manifest = await validateCatalogManifest(clone(committedBaseline), webCryptoSha256Hex);
     expect(manifest.compat.registrySha256).toBe("48119389ecbcaced58837bc24fa852c3c4a99835289b417e69f34fb0166a63b9");
     expect(await webCryptoSha256Hex(JSON.stringify(activeCatalogPriceCards(manifest))))
       .toBe(manifest.compat.registrySha256);
     expect(manifest.compat.registryVersion).toBe("app-official-api-prices-v0.8");
-    expect(APP_PRICE_REGISTRY_MANIFEST.version).toBe("app-official-api-prices-v0.11");
-    expect(APP_PRICE_REGISTRY_MANIFEST.sha256).toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+    expect(APP_PRICE_REGISTRY_MANIFEST.version).toBe("app-official-api-prices-v0.12");
+    expect(APP_PRICE_REGISTRY_MANIFEST.sha256).toBe("831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
     expect(APP_PRICE_REGISTRY_MANIFEST.sha256).not.toBe(manifest.compat.registrySha256);
     assertCatalogCompiledAssertions(manifest, COMPILED_CATALOG_INPUTS);
   });
@@ -142,8 +145,14 @@ describe("baseline projection (manifest version 1)", () => {
     expect(current.compat.registrySha256).toBe(APP_PRICE_REGISTRY_MANIFEST.sha256);
     expect(current.models.some((model) => model.id === "gpt-6.1-sol")).toBe(true);
     expect(current.models.some((model) => model.id === "gpt-6.1-terra")).toBe(true);
-    expect(current.models.slice(-3).map(({ id }) => id))
-      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]);
+    expect(current.models.slice(-5).map(({ id }) => id))
+      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]);
+    expect(current.models.at(-1)).toMatchObject({ pricingStatus: "unpriced", priceModelId: null });
+    const astraCards = current.priceCards.filter((card) => card.model === "gpt-6.3-astra");
+    expect(astraCards).toHaveLength(6);
+    expect([...new Set(astraCards.map(({ service_tier }) => service_tier))].sort())
+      .toEqual(["batch", "priority", "standard"]);
+    expect(current.priceCards.some((card) => card.model === "gpt-6.3-astra-healthcare")).toBe(false);
     expect(current.plans.some((plan) => plan.id === "promax")).toBe(true);
     const signer = await syntheticSigner();
     const { envelopeText } = await signer.sign(current);
@@ -153,6 +162,12 @@ describe("baseline projection (manifest version 1)", () => {
     const manifestCards = activeCatalogPriceCards(verified.manifest) as unknown as readonly AccountingPriceCard[];
     expect(manifestCards).not.toBe(APP_OFFICIAL_PRICE_CARDS);
     expect(JSON.stringify(manifestCards)).toBe(JSON.stringify(APP_OFFICIAL_PRICE_CARDS));
+    expect(manifestCards.filter(({ model }) => model === "gpt-6.3-astra").map((card) => [card.service_tier, card.components.find(
+      ({ usage_component }) => usage_component === "input_cache_write_12h_tokens",
+    )?.price.amount])).toEqual([
+      ["standard", "20"], ["standard", "40"], ["batch", "10"], ["batch", "20"],
+      ["priority", "40"], ["priority", "80"],
+    ]);
 
     const context = { priceEpochBasis: "event_time_when_registry_has_effective_evidence" } as const;
     for (const [pricedAt, totalUsd] of [["2027-03-01T07:59:59.999Z", "0.000006"],

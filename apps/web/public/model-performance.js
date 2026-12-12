@@ -29,6 +29,7 @@ const preloadRetryDelay = attempt => Math.min(30_000, 5_000 * 2 ** attempt);
 const SPEED_METHOD = "speed";
 const SPEED_MODES = ["standard", "fast", "ultrafast"];
 const MODEL_NAMES = Object.freeze({
+  "gpt-6.3-astra": "GPT-6.3 Astra", "gpt-6.3-astra-healthcare": "GPT-6.3 Astra Healthcare",
   "gpt-6.2-astra": "GPT-6.2 Astra", "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-6.2-astra-law": "GPT-6.2 Astra for Law",
   "gpt-6-astra": "Astra", "gpt-6.1-sol": "GPT-6.1 Sol",

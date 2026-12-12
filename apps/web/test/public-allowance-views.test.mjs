@@ -81,7 +81,7 @@ test("each plan's own-week chart gets a rounded positive floor", () => {
 
 test("public model order is exact across cards, legend and same-day inspection", () => {
   const data = series();
-  const preferred = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna",
+  const preferred = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna",
     "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna"];
   const ids = ["gpt-5.4", ...preferred.toReversed()];
   data.breakdowns.modelConfig = ids.map(modelId => ({ modelId, label: modelId }));
@@ -92,7 +92,7 @@ test("public model order is exact across cards, legend and same-day inspection",
   assert.deepEqual(model.latestSummaries.map(item => item.seriesKey), preferred);
   assert.deepEqual(model.dots.filter(dot => dot.day === "2026-09-05").map(dot => dot.seriesKey), preferred);
   assert.deepEqual(model.legendSeries.map(item => item.theme),
-    ["astra", "sol", "astra", "sol", "sol", "luna", "terra", "terra", "sol", "luna"]);
+    ["astra", "astra", "sol", "astra", "sol", "sol", "luna", "terra", "terra", "sol", "luna"]);
   assert.deepEqual(data.breakdowns.modelConfig.map(item => item.modelId), ids, "catalog is never reordered in place");
 });
 
@@ -194,11 +194,14 @@ test("the closed public wire survives normalization into all three chart views",
   // New release-line models keep roster slots but remain held back until
   // a served publication carries an estimate or valid current metadata.
   assert.deepEqual(normalized.breakdowns.modelConfig.map(model => model.modelId),
-    ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna",
+    ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna",
       "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna"]);
   assert.deepEqual(normalized.breakdowns.modelConfig.filter(model => !model.pinned).map(model => model.modelId),
-    ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]);
+    ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]);
   assert.ok(normalized.breakdowns.modelConfig.every(model => model.modelId !== "gpt-5.3-codex-spark"));
+  assert.equal(publicAllowanceModels().known.has("gpt-6.3-astra-healthcare"), false);
+  const modelChart = buildCommunityAllowanceChartModel(normalized, { view: "models" });
+  assert.ok(!modelChart.legendSeries.some(model => model.key === "gpt-6.3-astra"));
   for (const view of ["aggregate", "plans", "models"]) {
     assert.ok(buildCommunityAllowanceChartModel(normalized, { view }).dots.length > 0);
   }

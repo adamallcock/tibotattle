@@ -2,15 +2,29 @@ export type IsoInstant = string;
 export type OpaqueId = string;
 
 export const CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY: Readonly<{
-  version: "codex-included-allowance-speed-v0.2";
+  version: "codex-included-allowance-speed-v0.3";
   basis: "documented_included_allowance_relative_to_standard";
   unit: "dimensionless";
   reviewedFrom: "2026-09-29";
   historicalApplicability: "unavailable_before_reviewed_from";
-  source: Readonly<{ publisher: "openai"; url: string; launchDatesUrl: string; statement: string }>;
+  source: Readonly<{
+    publisher: "openai";
+    url: string;
+    launchDatesUrl: string;
+    statement: string;
+    businessFastPromotion: Readonly<{ url: string; throughDate: string; statement: string }>;
+    samePlanStandardComparison: Readonly<{
+      url: string;
+      reviewedFrom: string;
+      modelId: string;
+      referenceModelId: string;
+      approximateIncludedUsageMultiple: number;
+      statement: string;
+    }>;
+  }>;
   rules: readonly Readonly<{
     models: readonly string[];
-    reviewedFrom: "2026-09-29" | "2026-10-08" | "2026-10-26" | "2026-11-17";
+    reviewedFrom: "2026-09-29" | "2026-10-08" | "2026-10-26" | "2026-11-17" | "2026-12-11";
     weights: Readonly<{ standard?: 1; fast?: 2 | 2.5; ultrafast?: 6 | 8 }>;
   }>[];
   establishesModeAvailability: false;

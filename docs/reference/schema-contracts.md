@@ -117,12 +117,23 @@ GPT-6.2 Astra for Law records usage under its exact ID when observed. OpenAI
 requires Trusted Access approval for this configuration and lists Standard mode
 at launch. See the [Enterprise rate card](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing).
 
-The v1.1 and v1.2 usage records already accept these IDs under their bounded
-token grammar. The existing legacy and performance model allowlists append the
-three exact identities. Contribution gates and consent retain their existing
+The export registry `telemetry-v0.1-registry-2026-12-11.1` appends
+`gpt-6.3-astra` and `gpt-6.3-astra-healthcare` to the legacy and performance
+model allowlists. The Healthcare ID has its own catalog entry with pricing
+unavailable. See the [OpenAI model card](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and [OpenAI SDK model registration](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64).
+Codex maps base Astra's Ultra request to `xhigh` with delegation. Its observed
+Persistent setting has no fixed request effort. Local index, timing, cache
+comparisons and bounded v1.1/v1.2 usage preserve that setting. The optional
+performance upload keeps the existing dictionary and projects it as `unknown`.
+See the [Codex model catalog change](https://github.com/openai/codex/commit/219674a394f68f29af6b2a10225c5bd176c9b74c).
+
+The v1.1 and v1.2 usage records already accept new exact model IDs under their
+bounded token grammar. Contribution gates and consent retain their existing
 versions. Reparse retained source to recover an identity an older extractor
-normalized to unknown. Admin history preserves the October 26 catalog's 44
-model configuration and tuple coverage alongside the November 17 catalog.
+normalized to unknown. Admin history preserves the October 26 catalog's
+44-model roster and November 17 catalog's 47-model roster with their original
+tuple coverage.
 
 ### Performance speed vocabulary and retained authorization
 

@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   addUsdStrings,
+  costWarningCodes,
+  priceCodexUsageEvent,
   priceUsageEvent,
 } from "../packages/accounting/index.js";
 import { aggregateCostResults } from "../packages/accounting/src/cost-ledger.js";
@@ -94,6 +96,86 @@ test("prices every OpenAI token component and preserves exact decimals plus reas
   assert.equal(reasoning.metadata.priced_as_component, "output_text_tokens");
   assert.equal(reasoning.metadata.fallback_reason, "no_separate_reasoning_price");
   assert.equal(typeof result.totalUsd, "string");
+});
+
+const ASTRA_63_EVENT = {
+  model: "gpt-6.3-astra",
+  timestamp: "2026-12-11T00:00:00.000Z",
+  totalInputContextTokens: 272_000,
+  components: {
+    inputUncachedTokens: 150_000,
+    inputCacheReadTokens: 100_000,
+    inputCacheWriteTokens: 20_000,
+    inputCacheWrite12hTokens: 2_000,
+    outputTextTokens: 10_000,
+    outputReasoningTokens: 5_000,
+  },
+};
+
+test("Astra 6.3 prices exact cache-write quantities and both sides of its full-request boundary", () => {
+  const cases = [
+    ["standard", "2.08", "3.860016"],
+    ["batch", "1.04", "1.930008"],
+    ["fast", "4.16", "7.720032"],
+    ["priority", "4.16", "7.720032"],
+  ];
+  for (const [apiServiceTier, short, long] of cases) {
+    const shortResult = priceCodexUsageEvent(ASTRA_63_EVENT, { apiServiceTier });
+    assert.equal(shortResult.totalUsd, short);
+    assert.equal(shortResult.coverageStatus, "fully_priced");
+    assert.equal(shortResult.coverageCounts.pricedComponents, 6);
+    assert.match(shortResult.selectedPriceCardId, /:short-from-2026-12-11:/u);
+
+    const longResult = priceCodexUsageEvent({
+      ...ASTRA_63_EVENT,
+      totalInputContextTokens: 272_001,
+      components: { ...ASTRA_63_EVENT.components, inputUncachedTokens: 150_001 },
+    }, { apiServiceTier });
+    assert.equal(longResult.totalUsd, long);
+    assert.equal(longResult.coverageStatus, "fully_priced");
+    assert.match(longResult.selectedPriceCardId, /:long-from-2026-12-11:/u);
+  }
+
+  const dualAlias = priceCodexUsageEvent({
+    ...ASTRA_63_EVENT,
+    components: { ...ASTRA_63_EVENT.components, input_cache_write_12h_tokens: 2_000 },
+  });
+  assert.equal(dualAlias.totalUsd, "2.08");
+  assert.equal(dualAlias.components.find((entry) => entry.name === "input_cache_write_12h_tokens").costUsd, "0.04");
+
+  // A provider may count an input differently for billing and for its context window.
+  const billedInput = priceCodexUsageEvent({
+    ...ASTRA_63_EVENT,
+    components: { inputUncachedTokens: 273_000 },
+  });
+  assert.equal(billedInput.totalUsd, "2.184");
+  assert.match(billedInput.selectedPriceCardId, /:short-from-2026-12-11:/u);
+});
+
+test("Astra 6.3 price selection keeps unsupported tiers, pre-launch events and Healthcare unpriced", () => {
+  for (const apiServiceTier of ["flex", "ultrafast"]) {
+    const result = priceCodexUsageEvent(ASTRA_63_EVENT, { apiServiceTier });
+    assert.equal(result.coverageStatus, "unpriced");
+    assert.ok(costWarningCodes(result).includes("service_tier_exact_card_missing"));
+  }
+  const prior = priceCodexUsageEvent({ ...ASTRA_63_EVENT, timestamp: "2026-12-10T23:59:59.999Z" });
+  assert.equal(prior.coverageStatus, "unpriced");
+  assert.ok(costWarningCodes(prior).includes("historical_price_missing"));
+
+  const healthcare = priceCodexUsageEvent({ ...ASTRA_63_EVENT, model: "gpt-6.3-astra-healthcare" });
+  assert.equal(healthcare.coverageStatus, "unpriced");
+  assert.ok(costWarningCodes(healthcare).includes("unknown_model"));
+  for (const priceEpochBasis of ["event_time", "current_price_sensitivity"]) {
+    const zeroUsage = {
+      ...ASTRA_63_EVENT,
+      totalInputContextTokens: 0,
+      components: { inputUncachedTokens: 0, outputTextTokens: 0 },
+    };
+    assert.equal(priceCodexUsageEvent(zeroUsage, { priceEpochBasis }).coverageStatus, "fully_priced");
+    const unpricedZero = priceCodexUsageEvent({ ...zeroUsage, model: "gpt-6.3-astra-healthcare" }, { priceEpochBasis });
+    assert.equal(unpricedZero.coverageStatus, "unpriced");
+    assert.ok(costWarningCodes(unpricedZero).includes("unknown_model"));
+  }
 });
 
 test("maps Anthropic combined output to ordinary output without inventing a text/reasoning split", () => {

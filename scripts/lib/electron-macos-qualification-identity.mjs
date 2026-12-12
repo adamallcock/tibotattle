@@ -26,6 +26,11 @@ const fail = reason => { throw Object.assign(new Error('MACOS_QUALIFICATION_IDEN
 // https://github.com/adamallcock/tibotattle/releases/download/v0.1.30/release-manifest.json
 // The v5 installed receipts for runs 44948563976 and 44948682354 verified the
 // signed 0.1.30 bundles and bind their ASAR digests to those exact DMGs.
+// v7 admits only published 0.1.31 -> 0.1.32. Its predecessor manifest SHA-256 is
+// b3cbec0c09dcb1920022f801dfb27d5d0b24f163489666433f844a983a6ee402:
+// https://github.com/adamallcock/tibotattle/releases/download/v0.1.31/release-manifest.json
+// The v6 installed receipts for runs 45927636861 and 45927662967 verified the
+// signed 0.1.31 bundles and bind their ASAR digests to those exact DMGs.
 // 0.1.26 DMGs/source are pinned by the immutable published manifest:
 // https://github.com/adamallcock/tibotattle/releases/download/v0.1.26/release-manifest.json
 // SHA-256 be65a83f8c1f060b7c5cf6141b6332c02df730dc1a2aac696442e4e433c123cc.
@@ -88,6 +93,19 @@ const PRODUCTION_UPDATE_PREDECESSORS = Object.freeze({
     asarSha256: Object.freeze({
       'darwin-arm64': 'b8c0653faa15eeaa82f6bb9c9906b9823e627456cb6de4673d2dc320da923647',
       'darwin-x64': '16500b99ee4fe665cc7a972d8ef3de5ee4d7a3beeacf81f92063cdbc0f14f028',
+    }),
+  }),
+  'tibotattle-production-electron-update-intake-v7': Object.freeze({
+    version: '0.1.31', sourceRevision: 'a8a650092ca371db9df54279b86c34b947636909',
+    buildNumber: '2026112701', bundleVersion: '1039', successorVersion: '0.1.32',
+    successorBuildNumber: '2026121101',
+    dmgSha256: Object.freeze({
+      'darwin-arm64': '3df9846309d1cbb775d05e3b3cb7621544be60c05fcb7c7b8d4190f193c25322',
+      'darwin-x64': '1492b6bdc4b867d52fe54675b93179e0129681ed434f95530859009c4d5ee8a8',
+    }),
+    asarSha256: Object.freeze({
+      'darwin-arm64': '1d099315ffc01c9d162020337fb42861a4552b302ce115ab26de03076c7d8df5',
+      'darwin-x64': 'ce1d0b7ffd8f0cf42707adfbf0e4c073058bcb1adcbc7219b83109992dfc13ab',
     }),
   }),
 });

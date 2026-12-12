@@ -190,10 +190,12 @@ describe("GCP current Pro 20x B' projection with retained Pro 10x and legacy pro
     expect(legacy.breakdowns.modelConfig).toEqual(metadata);
   });
 
-  it("labels Astra for Law only when the published projection contains its exact tuple", () => {
-    const modelId = "gpt-6.2-astra-law";
-    const day = "2026-11-17", otherDay = "2026-11-16";
-    const nowMs = Date.parse("2026-11-18T12:00:00.000Z");
+  it.each([
+    { modelId: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", index: 10 },
+    { modelId: "gpt-6.3-astra", label: "GPT-6.3 Astra", index: 0 },
+  ])("labels $modelId only when the published projection contains its exact tuple", ({ modelId, label, index }) => {
+    const day = "2026-12-11", otherDay = "2026-12-10";
+    const nowMs = Date.parse("2026-12-12T12:00:00.000Z");
     const base = composition("pro");
     const raw = { ...base, composition: { ...base.composition, latestQuotaObservedAt: `${day}T12:00:00.000Z` } };
     raw.composition.fit.capacityUsdByModel = { [modelId]: 123.45 };
@@ -206,7 +208,7 @@ describe("GCP current Pro 20x B' projection with retained Pro 10x and legacy pro
     const cache = { generated_at: preview.generatedAt, payload_json: JSON.stringify(preview) };
     const served = projectPublicAllowanceGraphForGcp(cache, { nowMs, publishedDays: [day] }, metadata)!.breakdowns;
     expect(served.days[0]!.models).toEqual([[modelId, 123.45, 1]]);
-    expect(served.modelConfig.at(-1)).toEqual({ id: modelId, label: "GPT-6.2 Astra for Law", family: "astra", order: 10 });
+    expect(served.modelConfig[index]).toEqual({ id: modelId, label, family: "astra", order: index });
     const filtered = projectPublicAllowanceGraphForGcp(cache, { nowMs, publishedDays: [otherDay] }, metadata)!.breakdowns;
     expect(filtered.days).toHaveLength(1);
     expect(filtered.days[0]!.models).toEqual([]);

@@ -83,7 +83,16 @@ describe('bounded pure v11 daily projection values',()=>{
     expect(forward.cells.at(-1)!.modelId).toBe('model-0199');expect(forward.counts.usage).toBe(800);
     expect(forward.tokens.inputUncachedTokens.knownSum).toBe('319600');
     expect(forward.tokens.inputCacheReadTokens.unavailable).toBe(400);
-    expect(forward.pricing.unpriced).toBe(799);expect(forward.pricing.fullyPriced).toBe(1);expect(forward.omitted.usageEvents).toBeGreaterThan(0);
+    // Every synthetic model lacks a price card. The zero-token event still
+    // contributes an occurrence, with zero known spend and unavailable coverage.
+    const allZeroUnknown = final(fold(initial(day), [usage(0, { modelId: 'model-0398', components: zeroComponents })]));
+    expect(allZeroUnknown.knownCostNanousd).toBeNull();
+    expect(allZeroUnknown.coverage).toBe('unavailable');
+    expect(forward.pricing).toEqual({knownNanousd:'0',fullyPriced:0,partiallyPriced:0,unpriced:800});
+    expect(forward.omitted.usageEvents).toBe(400);
+    expect(forward.omitted.pricing).toEqual({knownNanousd:'0',fullyPriced:0,partiallyPriced:0,unpriced:400});
+    expect(forward.omitted.tokens.inputUncachedTokens).toEqual({knownSum:'120000',unavailable:0});
+    expect(forward.omitted.tokens.inputCacheReadTokens).toEqual({knownSum:'0',unavailable:200});
     validate(JSON.parse(JSON.stringify(forward)));
     const corrupt=structuredClone(forward);corrupt.omitted.tokens.inputCacheReadTokens.unavailable++;
     expect(()=>validate(corrupt)).toThrow();

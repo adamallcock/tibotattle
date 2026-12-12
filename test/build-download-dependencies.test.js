@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { readFile, mkdtemp, stat, writeFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkDependencyGraph, checkDependencyInputs, checkLocal, REMOVED_PACKAGES } from "../scripts/check-build-download-dependencies.mjs";
+import { checkDependencyGraph, checkDependencyInputs, checkLocal, REMOVED_PACKAGES, REVIEWED_PATCHES } from "../scripts/check-build-download-dependencies.mjs";
 
 const rootRequire = createRequire(import.meta.url);
 const builderRequire = createRequire(rootRequire.resolve("electron-builder/package.json"));
 const appBuilderRequire = createRequire(builderRequire.resolve("app-builder-lib/package.json"));
 const yaml = appBuilderRequire("js-yaml");
 async function inputs() {
+  const patches = await Promise.all(Object.entries(REVIEWED_PATCHES).map(async ([name, path]) => [name, await readFile(new URL(`../${path}`, import.meta.url))]));
   return {
     lock: yaml.load(await readFile(new URL("../pnpm-lock.yaml", import.meta.url), "utf8")),
     workspace: yaml.load(await readFile(new URL("../pnpm-workspace.yaml", import.meta.url), "utf8")),
     manifest: JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")),
-    patch: await readFile(new URL("../config/patches/app-builder-lib@26.15.7.patch", import.meta.url)),
+    patches: Object.fromEntries(patches),
   };
 }
 
@@ -25,6 +26,23 @@ test("recursive committed and installed inventories exclude every retired depend
   assert.ok(result.installedPackages > 0);
   assert.deepEqual(result.removedPackages, ["got", "cacheable-request", "http-cache-semantics", "global-agent", "roarr", "sprintf-js"]);
   await checkLocal();
+});
+
+test("Squirrel's tracked temporary directories clean up literal paths", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "tibotattle-squirrel-temp-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const squirrelRequire = createRequire(appBuilderRequire.resolve("electron-builder-squirrel-windows/package.json"));
+  const installerRequire = createRequire(squirrelRequire.resolve("electron-winstaller/package.json"));
+  const temp = installerRequire("temp").track();
+  for (const mode of ["async", "sync"]) {
+    const directory = temp.mkdirSync({ dir: root, prefix: "literal[dir]" });
+    const missing = temp.mkdirSync({ dir: root, prefix: "already-removed-" });
+    await writeFile(join(directory, "member.txt"), "synthetic temporary data");
+    await rm(missing, { recursive: true });
+    const counts = mode === "async" ? await temp.cleanup() : temp.cleanupSync();
+    assert.deepEqual(counts, { files: 0, dirs: 2 });
+    await assert.rejects(stat(directory), { code: "ENOENT" });
+  }
 });
 
 test("any version of a retired package in either recursive lock section is rejected", async () => {
@@ -45,7 +63,7 @@ test("missing inventories, downloader drift, mismatched locks and patch drift fa
     value => { value.manifest.devDependencies["electron-builder"] = "27.0.0-alpha.10"; },
     value => { delete value.workspace.overrides["app-builder-lib@26.15.7>@electron/get"]; },
     value => { value.lock.overrides["@electron/get@5.1.0>undici"] = "7.24.4"; },
-    value => { value.patch = Buffer.from("different patch"); },
+    ...Object.keys(REVIEWED_PATCHES).map(name => value => { value.patches[name] = Buffer.from("different patch"); }),
     value => { value.workspace.patchedDependencies["http-cache-semantics@4.2.0"] = "retired.patch"; },
   ]) {
     const input = await inputs(); mutate(input);

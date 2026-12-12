@@ -82,6 +82,21 @@ export const OCTOBER26_ADMIN_MODEL_CONFIG = Object.freeze([
 ]);
 const adminHistoryOctober26Ids = Object.freeze([...adminHistorySeptember29Ids, "gpt-6.1-terra"]);
 
+export const NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION = "reviewed-model-catalog-2026-11-17.1";
+export const NOVEMBER17_ADMIN_MODEL_CONFIG = Object.freeze([
+  ...OCTOBER26_ADMIN_MODEL_CONFIG,
+  ...[
+    ["gpt-6.2-astra", "GPT-6.2 Astra"],
+    ["gpt-6.2-sol", "GPT-6.2 Sol"],
+    ["gpt-6.2-astra-law", "GPT-6.2 Astra for Law"],
+  ].map(([modelId, label]) => Object.freeze({
+    modelId, label, allowanceTrack: "primary", pricingStatus: "published",
+  })),
+]);
+const adminHistoryNovember17Ids = Object.freeze(NOVEMBER17_ADMIN_MODEL_CONFIG
+  .filter((model) => model.allowanceTrack === "primary")
+  .map((model) => model.modelId));
+
 const adminHistoryLegacyIds = Object.freeze([
   "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
 ]);
@@ -118,12 +133,18 @@ const adminHistoryOlderIds = Object.freeze([
 ]);
 const adminHistoryModelIds = new Map([
   [ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryCurrentIds],
+  [NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryNovember17Ids],
   [OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryOctober26Ids],
   [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistorySeptember29Ids],
   [adminHistorySeptember23Version, adminHistorySeptember23Ids],
   [PREVIOUS_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryPreviousIds],
   [OLDER_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryOlderIds],
   [LEGACY_ADMIN_MODEL_HISTORY_CATALOG_VERSION, adminHistoryLegacyIds],
+]);
+const adminHistoryFrozenConfigs = new Map([
+  [NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, NOVEMBER17_ADMIN_MODEL_CONFIG],
+  [OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, OCTOBER26_ADMIN_MODEL_CONFIG],
+  [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, SEPTEMBER29_ADMIN_MODEL_CONFIG],
 ]);
 const adminHistoryCountKeys = Object.freeze([
   "fittedParticipantCount", "unstableParticipantCount", "staleParticipantCount",
@@ -219,10 +240,7 @@ export function expandAdminModelHistoryDay(value) {
   const identified = new Map(day.values.map(([id, capacityUsd, participantCount]) => [
     id, Object.freeze({ capacityUsd, participantCount }),
   ]));
-  const modelConfig = day.catalogVersion === SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION
-    ? SEPTEMBER29_ADMIN_MODEL_CONFIG
-    : day.catalogVersion === OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION
-      ? OCTOBER26_ADMIN_MODEL_CONFIG : ADMIN_MODEL_CONFIG;
+  const modelConfig = adminHistoryFrozenConfigs.get(day.catalogVersion) ?? ADMIN_MODEL_CONFIG;
   const byModel = Object.freeze(Object.fromEntries(modelConfig.map(({ modelId }) => [
     modelId,
     identified.get(modelId) ?? Object.freeze({

@@ -14,7 +14,7 @@ const BASE = Object.freeze({
 
 test("documented included weights have a reviewed source and preserve distinct API money ratios", () => {
   const policy = CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY;
-  assert.equal(policy.version, "codex-included-allowance-speed-v0.2");
+  assert.equal(policy.version, "codex-included-allowance-speed-v0.3");
   assert.equal(policy.reviewedFrom, "2026-09-29");
   assert.equal(policy.source.url, "https://learn.chatgpt.com/docs/pricing#speed-multipliers");
   assert.equal(policy.source.launchDatesUrl, "https://learn.chatgpt.com/docs/changelog");
@@ -24,7 +24,10 @@ test("documented included weights have a reviewed source and preserve distinct A
   assert.equal(policy.infersConsumptionBasis, false);
   assert.equal(policy.changesCalibrationBasis, false);
   const ruleValues = policy.rules.flatMap((rule) => [rule, rule.models, rule.weights]);
-  for (const value of [policy, policy.source, policy.rules, ...ruleValues]) {
+  for (const value of [
+    policy, policy.source, policy.source.businessFastPromotion, policy.source.samePlanStandardComparison,
+    policy.rules, ...ruleValues,
+  ]) {
     assert.equal(Object.isFrozen(value), true);
   }
   for (const [mode, apiRatio, includedWeight] of [["standard", 1, 1], ["fast", 2, 2.5], ["ultrafast", 6, 8]]) {
@@ -83,10 +86,51 @@ test("GPT-6.2 included weights are model-specific and independent of the paid Ul
   }
 });
 
+test("GPT-6.3 Astra has dated same-model Standard and Fast weights and no Ultrafast weight", () => {
+  const comparison = { ...BASE, modelId: "gpt-6.3-astra", eventTime: "2026-12-11T00:00:00.000Z" };
+  for (const [mode, weight] of [["standard", 1], ["fast", 2]]) {
+    const onLaunch = includedAllowanceSpeedWeight({ ...comparison, mode });
+    assert.equal(onLaunch.status, "documented");
+    assert.equal(onLaunch.weight, weight);
+    const beforeLaunch = includedAllowanceSpeedWeight({
+      ...comparison, mode, eventTime: "2026-12-10T23:59:59.999Z",
+    });
+    assert.equal(beforeLaunch.reasonCode, "before_reviewed_policy");
+    assert.equal(beforeLaunch.reviewedFrom, "2026-12-11");
+    assert.equal(beforeLaunch.weight, null);
+  }
+  const ultrafast = includedAllowanceSpeedWeight(comparison);
+  assert.equal(ultrafast.reasonCode, "model_speed_not_supported");
+  assert.equal(ultrafast.weight, null);
+  assert.equal(includedAllowanceSpeedWeight({
+    ...comparison, mode: "fast", consumptionBasis: "unknown",
+  }).reasonCode, "consumption_basis_unavailable");
+  assert.equal(includedAllowanceSpeedWeight({
+    ...comparison, mode: "fast", consumptionBasis: "purchased_credits",
+  }).reasonCode, "separate_credit_or_api_basis");
+});
+
+test("published plan context does not become a per-turn multiplier", () => {
+  const { samePlanStandardComparison, businessFastPromotion } = CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY.source;
+  assert.equal(samePlanStandardComparison.url, "https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex");
+  assert.equal(samePlanStandardComparison.modelId, "gpt-6.3-astra");
+  assert.equal(samePlanStandardComparison.referenceModelId, "gpt-6.2-astra");
+  assert.equal(samePlanStandardComparison.approximateIncludedUsageMultiple, 3);
+  assert.match(samePlanStandardComparison.statement, /same Plus or Pro plan or an eligible Business seat/u);
+  assert.match(samePlanStandardComparison.statement, /same Standard per-token rates/u);
+  assert.equal(businessFastPromotion.throughDate, "2026-12-31");
+  assert.match(businessFastPromotion.statement, /Business Standard and Premium seats use the Standard rate/u);
+  for (const modelId of [samePlanStandardComparison.modelId, samePlanStandardComparison.referenceModelId]) {
+    const input = { ...BASE, modelId, eventTime: "2026-12-11T12:00:00.000Z" };
+    assert.equal(includedAllowanceSpeedWeight({ ...input, mode: "standard" }).weight, 1);
+    assert.equal(includedAllowanceSpeedWeight({ ...input, mode: "fast" }).weight, 2);
+  }
+});
+
 test("included speed rules use a closed exact model list", () => {
   // API Priority capability is not evidence of current Codex mode availability.
   assert.equal(speedModeApiMultiplier("gpt-4.1", "fast"), 1.75);
-  for (const modelId of ["gpt-4.1", "gpt-5", "gpt-5-mini", "gpt-5.5-codex", "gpt-6.1-sol-preview", "gpt-6.2-sol-preview", "GPT-6-ASTRA", "unknown", null]) {
+  for (const modelId of ["gpt-4.1", "gpt-5", "gpt-5-mini", "gpt-5.5-codex", "gpt-6.1-sol-preview", "gpt-6.2-sol-preview", "gpt-6.3-astra-preview", "GPT-6-ASTRA", "unknown", null]) {
     assert.equal(includedAllowanceSpeedWeight({ ...BASE, modelId, mode: "fast" }).reasonCode, "model_not_reviewed");
   }
   for (const mode of ["standard", "fast", "ultrafast"]) {

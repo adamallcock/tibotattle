@@ -37,6 +37,20 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+## [0.1.32](./release-notes/0.1.32.md) - 2026-12-12
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.32) ·
+[changes since 0.1.31](https://github.com/adamallcock/tibotattle/compare/v0.1.31...v0.1.32)
+
+- Recognize GPT-6.3 Astra and GPT-6.3 Astra Healthcare as separate models in
+  local Codex usage, Model performance and exports.
+- Estimate GPT-6.3 Astra API-equivalent spend using supported event-date rates
+  and account for the documented Standard and Fast included-allowance weights
+  separately.
+- Recover the new model identities from retained Codex logs with **Update
+  local usage**, preserving the usage totals.
+
 ## [0.1.31](./release-notes/0.1.31.md) - 2026-11-27
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.31) ·

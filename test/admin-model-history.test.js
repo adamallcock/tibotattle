@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
   ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
   LEGACY_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
@@ -302,10 +303,10 @@ test("September 29 admin history freezes its 43-model roster before the Terra ca
 test("October 26 admin history preserves the 44-model Terra publication before GPT-6.2", () => {
   assert.equal(OCTOBER26_ADMIN_MODEL_CONFIG.length, 44);
   assert.equal(OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, "reviewed-model-catalog-2026-10-26.1");
-  assert.deepEqual(OCTOBER26_ADMIN_MODEL_CONFIG, ADMIN_MODEL_CONFIG.slice(0, -3));
+  assert.deepEqual(OCTOBER26_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_CONFIG.slice(0, -3));
   assert.deepEqual(browser.OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_CONFIG);
-  assert.equal(ADMIN_MODEL_CONFIG.length, 47);
-  assert.equal(ADMIN_MODEL_HISTORY_CATALOG_VERSION, "reviewed-model-catalog-2026-11-17.1");
+  assert.equal(NOVEMBER17_ADMIN_MODEL_CONFIG.length, 47);
+  assert.equal(NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, "reviewed-model-catalog-2026-11-17.1");
   const october = { ...current(), catalogVersion: OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
     values: [["gpt-6.1-terra", 500, 1]] };
   const old = expandAdminModelHistoryDay(october);
@@ -313,7 +314,8 @@ test("October 26 admin history preserves the 44-model Terra publication before G
   assert.deepEqual(old.byModel["gpt-6.1-terra"], { capacityUsd: 500, participantCount: 1 });
   assert.deepEqual(old.byModel["gpt-6.1-sol"], { capacityUsd: null, participantCount: 0 });
   assert.deepEqual(browser.expandAdminModelHistoryDay(october), old);
-  const fresh = { ...current(), values: [["gpt-6.2-astra", 600, 2], ["gpt-6.2-sol", 800, 1], ["gpt-6.2-astra-law", 400, 1]] };
+  const fresh = { ...current(), catalogVersion: NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+    values: [["gpt-6.2-astra", 600, 2], ["gpt-6.2-sol", 800, 1], ["gpt-6.2-astra-law", 400, 1]] };
   const expanded = expandAdminModelHistoryDay(fresh);
   assert.deepEqual(expanded.byModel["gpt-6.2-astra"], { capacityUsd: 600, participantCount: 2 });
   assert.deepEqual(expanded.byModel["gpt-6.2-sol"], { capacityUsd: 800, participantCount: 1 });
@@ -322,5 +324,27 @@ test("October 26 admin history preserves the 44-model Terra publication before G
   for (const value of fresh.values) {
     assert.equal(projectAdminModelHistoryDay({ ...october, values: [value] }), null);
     assert.equal(browser.projectAdminModelHistoryDay({ ...october, values: [value] }), null);
+  }
+});
+
+test("November 17 admin history preserves 47 models alongside GPT-6.3 Astra", () => {
+  const oldDay = {
+    ...current(), catalogVersion: NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+    values: [["gpt-6.2-astra", 600, 2]],
+  };
+  const newDay = { ...current(), day: "2026-12-11", values: [["gpt-6.3-astra", 900, 2]] };
+  assert.equal(ADMIN_MODEL_CONFIG.length, 49);
+  assert.equal(ADMIN_MODEL_HISTORY_CATALOG_VERSION, "reviewed-model-catalog-2026-12-11.1");
+  assert.deepEqual(NOVEMBER17_ADMIN_MODEL_CONFIG, ADMIN_MODEL_CONFIG.slice(0, -2));
+  assert.deepEqual(browser.NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_CONFIG);
+  for (const api of [{ expandAdminModelHistoryDay, projectAdminModelHistoryDay }, browser]) {
+    const previous = api.expandAdminModelHistoryDay(oldDay);
+    assert.deepEqual(Object.keys(previous.byModel), NOVEMBER17_ADMIN_MODEL_CONFIG.map(model => model.modelId));
+    assert.deepEqual(previous.byModel["gpt-6.2-astra"], { capacityUsd: 600, participantCount: 2 });
+    for (const modelId of ["gpt-6.3-astra", "gpt-6.3-astra-healthcare"]) {
+      assert.equal(api.projectAdminModelHistoryDay({ ...oldDay, values: [[modelId, 900, 2]] }), null);
+    }
+    assert.deepEqual(api.expandAdminModelHistoryDay(newDay).byModel["gpt-6.3-astra"],
+      { capacityUsd: 900, participantCount: 2 });
   }
 });

@@ -107,14 +107,13 @@ import { compiledBaselineCatalogManifest } from "../postgres-catalog-store";
 import { ANALYTICS_V2_SINGLETON_ID, ANALYTICS_V2_TABLES, type OriginRouteModule } from "./contract";
 import { analyticsV2BaselineRunStamp, analyticsV2BundledKernelIdentity,
   analyticsV2KernelRegistry, resolveAnalyticsV2Kernel, type AnalyticsV2RunStamp } from "./kernel";
-import {
-  analyticsV2RepriceTarget,
-  readAnalyticsV2RepriceMetadata,
-  validAnalyticsV2RepriceStoredReceipt,
-} from "./reprice-read";
+import { analyticsV2RepriceTarget, readAnalyticsV2RepriceMetadata, validAnalyticsV2RepriceStoredReceipt } from "./reprice-read";
 import { ANALYTICS_V2_REPRICE_LIMITS, ANALYTICS_V2_REPRICE_TABLES } from "./reprice";
 import { readAnalyticsV2ExclusionsFromClient } from "./owners";
-import { isKernel10PublishedDailyPayload } from "./published-spend-compatibility";
+import {
+  isHistoricalPublishedSpend, isKernel10PublishedDailyPayload, isKernel28PublishedDailyPayload,
+  KERNEL28_SPEND_IDENTITY, type HistoricalSpendIdentity,
+} from "./published-spend-compatibility";
 import {
   INTERIM_PUBLIC_READ_ROW_ID,
   INTERIM_PUBLIC_READ_TABLE,
@@ -195,13 +194,13 @@ interface StoredDailyRow {
   readonly payload_sha256: unknown;
 }
 
-type SpendEquivalence = { readonly registrySha256: string; readonly pricingMethodVersion: string };
 type SpendProofHead = { readonly day: string; readonly revision: number; readonly payloadSha256: string };
+type SpendProofTarget = ReturnType<typeof analyticsV2RepriceTarget>;
 
 interface StoredRead {
   readonly rows: readonly StoredDailyRow[];
   readonly historicalSpendDays: ReadonlySet<string>;
-  readonly spendEquivalences: ReadonlyMap<string, SpendEquivalence>;
+  readonly spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>;
   /** The preview's jsonb text, null when absent, or undefined when its read failed. */
   readonly previewText: string | null | undefined;
   /** The cache windows, or null when their read failed. */
@@ -260,9 +259,8 @@ function table(schema: string, name: string): string {
 
 /** A public read validates saved metadata for completed proofs without loading their inputs. */
 async function readDailySpendEquivalences(client: PostgresClient, schema: string, stamp: AnalyticsV2RunStamp,
-  heads: readonly SpendProofHead[]): Promise<ReadonlyMap<string, SpendEquivalence>> {
-  const output = new Map<string, SpendEquivalence>();
-  const target = analyticsV2RepriceTarget(stamp);
+  target: SpendProofTarget, heads: readonly SpendProofHead[]): Promise<ReadonlyMap<string, HistoricalSpendIdentity>> {
+  const output = new Map<string, HistoricalSpendIdentity>();
   const { rows: proofs } = await client.query<{
     day: string; revision: number; payload_sha256: string; source_sha256: string;
     exclusions_sha256: string; receipt: unknown; plan_sha256: string;
@@ -319,6 +317,51 @@ async function readDailySpendEquivalences(client: PostgresClient, schema: string
         && proof.source_sha256 === metadata.sourceSha256.get(head.day)
         && proof.exclusions_sha256 === metadata.exclusionsSha256)) {
       output.set(head.day, { registrySha256: target.registrySha256, pricingMethodVersion: target.pricingMethodVersion });
+    }
+  }
+  return output;
+}
+
+async function readHistoricalSpendDays(
+  client: PostgresClient, schema: string, daily: readonly StoredDailyRow[],
+): Promise<ReadonlySet<string>> {
+  const matchingDays = new Map<number, string[]>();
+  for (const row of daily) {
+    if (typeof row.day !== "string" || typeof row.payload_text !== "string") continue;
+    let payload: unknown;
+    try { payload = JSON.parse(row.payload_text); } catch { continue; }
+    const kernelId = isKernel10PublishedDailyPayload(payload) ? 10
+      : isKernel28PublishedDailyPayload(payload) ? 28 : null;
+    if (kernelId === null) continue;
+    const days = matchingDays.get(kernelId) ?? [];
+    days.push(row.day);
+    matchingDays.set(kernelId, days);
+  }
+  const output = new Set<string>();
+  if (matchingDays.size === 0) return output;
+  const exclusions = await readAnalyticsV2ExclusionsFromClient(client, schema);
+  const registry = analyticsV2KernelRegistry();
+  for (const [kernelId, days] of matchingDays) {
+    const kernel = registry[kernelId - 1];
+    if (!kernel || kernel.kernelId !== kernelId
+      || (kernelId === 28 && kernel.priceRegistrySha256 !== KERNEL28_SPEND_IDENTITY.registrySha256)) continue;
+    const heads = await client.query<{ day: string; exclusions_sha256: unknown }>(
+      `SELECT to_char(p.day, 'YYYY-MM-DD') AS day, r.exclusions_sha256::text AS exclusions_sha256
+         FROM ${table(schema, ANALYTICS_V2_TABLES.publishedDaily)} p
+         JOIN ${table(schema, ANALYTICS_V2_TABLES.runs)} r ON r.run_id = p.run_id
+         JOIN ${table(schema, ANALYTICS_V2_TABLES.kernels)} k ON k.kernel_id = p.kernel_id
+        WHERE p.day = ANY($1::date[]) AND p.kernel_id = $2 AND p.manifest_version = 1
+          AND r.state = 'complete' AND r.kernel_id = p.kernel_id AND r.manifest_version = p.manifest_version
+          AND k.production_commit = $3 AND k.vendor_manifest_sha256 = $4
+          AND k.compute_closure_sha256 = $5 AND k.price_registry_sha256 = $6
+          AND k.price_registry_version = $7 AND k.method_version = $8
+        ORDER BY p.day LIMIT $9`,
+      [days, kernelId, kernel.productionCommit, kernel.vendorManifestSha256, kernel.computeClosureSha256,
+        kernel.priceRegistrySha256, kernel.priceRegistryVersion, kernel.methodVersion,
+        ANALYTICS_V2_COMMUNITY_DAILY_MAX_RANGE_DAYS + 1]);
+    if (heads.rows.length > ANALYTICS_V2_COMMUNITY_DAILY_MAX_RANGE_DAYS) throw new Error("historical spend shape");
+    for (const row of heads.rows) {
+      if (row.exclusions_sha256 === exclusions.sha256) output.add(row.day);
     }
   }
   return output;
@@ -435,40 +478,19 @@ async function readStored(
     });
     const cacheWindows = await optionalRead(client, "analytics_v2_cache_read",
       () => readAnalyticsV2CacheWindowRows(client, schema, nowMs));
-    // Only the pinned historical shape needs this optional proof. A failure
-    // withholds that old block without changing the strict current-price path.
-    const historicalDays = daily.rows.filter(row => {
-      try { return typeof row.payload_text === "string" && isKernel10PublishedDailyPayload(JSON.parse(row.payload_text)); }
-      catch { return false; }
-    }).map(row => row.day);
-    const historicalSpendDays = historicalDays.length === 0 ? undefined
-      : await optionalRead(client, "analytics_v2_historical_spend", async () => {
-        const kernel = analyticsV2KernelRegistry()[9]!;
-        const heads = await client.query<{ day: string; exclusions_sha256: unknown }>(
-          `SELECT to_char(p.day, 'YYYY-MM-DD') AS day, r.exclusions_sha256::text AS exclusions_sha256
-             FROM ${table(schema, ANALYTICS_V2_TABLES.publishedDaily)} p
-             JOIN ${table(schema, ANALYTICS_V2_TABLES.runs)} r ON r.run_id = p.run_id
-             JOIN ${table(schema, ANALYTICS_V2_TABLES.kernels)} k ON k.kernel_id = p.kernel_id
-            WHERE p.day = ANY($1::date[]) AND p.kernel_id = 10 AND p.manifest_version = 1
-              AND r.state = 'complete' AND r.kernel_id = 10 AND r.manifest_version = 1
-              AND k.production_commit = $2 AND k.vendor_manifest_sha256 = $3
-              AND k.compute_closure_sha256 = $4 AND k.price_registry_sha256 = $5
-              AND k.price_registry_version = $6 AND k.method_version = $7
-            ORDER BY p.day LIMIT $8`,
-          [historicalDays, kernel.productionCommit, kernel.vendorManifestSha256, kernel.computeClosureSha256,
-            kernel.priceRegistrySha256, kernel.priceRegistryVersion, kernel.methodVersion,
-            ANALYTICS_V2_COMMUNITY_DAILY_MAX_RANGE_DAYS + 1]);
-        if (heads.rows.length > ANALYTICS_V2_COMMUNITY_DAILY_MAX_RANGE_DAYS) throw new Error("historical spend shape");
-        const exclusions = await readAnalyticsV2ExclusionsFromClient(client, schema);
-        return new Set(heads.rows.filter(row => row.exclusions_sha256 === exclusions.sha256).map(row => row.day));
-      });
-    // Stamp-only equivalence is optional. It never rewrites a publication and
-    // is accepted only for this bundle's registered target in this same snapshot.
+    const historicalSpendDays = await optionalRead(client, "analytics_v2_historical_spend",
+      () => readHistoricalSpendDays(client, schema, daily.rows));
+    // Retain completed kernel 28 proofs under their original pricing identity.
+    // A current proof takes priority, and neither proof can change stored data.
     const spendEquivalences = await optionalRead(client, "analytics_v2_spend_equivalence", async () => {
-      const output = new Map<string, SpendEquivalence>();
+      const output = new Map<string, HistoricalSpendIdentity>();
       const identity = analyticsV2BundledKernelIdentity();
       if (identity === null) return output;
       const stamp = analyticsV2BaselineRunStamp(resolveAnalyticsV2Kernel(identity), identity.computeSha256 ?? null);
+      const target = analyticsV2RepriceTarget(stamp);
+      const retainedKernel = analyticsV2KernelRegistry()[27];
+      const retainedTarget = target.kernelId > 28 && retainedKernel?.priceRegistrySha256 === KERNEL28_SPEND_IDENTITY.registrySha256
+        ? { kernelId: 28, manifestVersion: 1, ...KERNEL28_SPEND_IDENTITY } : null;
       const heads = daily.rows.flatMap(row => {
         if (typeof row.day !== "string" || typeof row.revision !== "string"
           || !DECIMAL_REVISION.test(row.revision) || !Number.isSafeInteger(Number(row.revision))
@@ -482,9 +504,15 @@ async function readStored(
         } catch { return []; }
       });
       for (let start = 0; start < heads.length; start += ANALYTICS_V2_REPRICE_LIMITS.days) {
-        const proof = await readDailySpendEquivalences(client, schema, stamp,
-          heads.slice(start, start + ANALYTICS_V2_REPRICE_LIMITS.days));
+        const batch = heads.slice(start, start + ANALYTICS_V2_REPRICE_LIMITS.days);
+        const proof = await readDailySpendEquivalences(client, schema, stamp, target, batch);
         for (const [day, equivalent] of proof) output.set(day, equivalent);
+        if (retainedTarget) {
+          const remaining = batch.filter(({ day }) => !output.has(day) && !historicalSpendDays?.has(day));
+          if (remaining.length === 0) continue;
+          const prior = await readDailySpendEquivalences(client, schema, stamp, retainedTarget, remaining);
+          for (const [day, equivalent] of prior) output.set(day, equivalent);
+        }
       }
       return output;
     });
@@ -600,30 +628,29 @@ function composedCacheRetention(windows: readonly AnalyticsV2CacheWindowRows[] |
 
 /** Remove private fields; retain current spend or independently proven historical spend. */
 function publicDayPayload(day: PublishedDay, historicalSpendDays: ReadonlySet<string>,
-  spendEquivalences: ReadonlyMap<string, SpendEquivalence>): void {
+  spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>): void {
   if (typeof day.payload !== "object" || day.payload === null || Array.isArray(day.payload)) return;
   const publicPayload = { ...day.payload as Record<string, unknown> };
   // The old diagnostic shape remains private. Only the separate validated
   // allowanceBreakdowns contract exposes plan/model dollar estimates.
   delete publicPayload.capacityByPlanType;
-  let spend = publicPayload.apiEquivalentSpend;
+  const spend = publicPayload.apiEquivalentSpend;
   const totals = publicPayload.totals;
+  const usageEvents = totals && typeof totals === "object" && !Array.isArray(totals)
+    ? (totals as Record<string, unknown>).usageEvents : undefined;
   const equivalent = spendEquivalences.get(day.day);
   if (equivalent && spend && typeof spend === "object" && !Array.isArray(spend)) {
     const candidate = { ...spend as Record<string, unknown>, ...equivalent };
-    if (isCurrentCommunityDailySpend(candidate) && totals && typeof totals === "object"
-      && !Array.isArray(totals) && (totals as Record<string, unknown>).usageEvents === candidate.usageEvents) {
+    if (isHistoricalPublishedSpend(candidate, usageEvents, equivalent)) {
       // Only the two identity stamps change. Amounts, coverage, non-spend
       // content and the original revision/date are preserved byte-for-byte.
-      spend = candidate;
       publicPayload.apiEquivalentSpend = candidate;
-    }
-  }
-  if (!isCurrentCommunityDailySpend(spend) || !totals || typeof totals !== "object"
-      || Array.isArray(totals) || (totals as Record<string, unknown>).usageEvents !== spend.usageEvents) {
-    if (!historicalSpendDays.has(day.day) || !isKernel10PublishedDailyPayload(day.payload)) {
+    } else if (!historicalSpendDays.has(day.day)) {
       delete publicPayload.apiEquivalentSpend;
     }
+  } else if ((!isCurrentCommunityDailySpend(spend) || usageEvents !== spend.usageEvents)
+    && !historicalSpendDays.has(day.day)) {
+    delete publicPayload.apiEquivalentSpend;
   }
   // Typed storage carries no current daily allowance publication, so the
   // per-day allowance block is never public (production dailyAllowanceReady

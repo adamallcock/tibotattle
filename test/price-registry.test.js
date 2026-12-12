@@ -26,7 +26,11 @@ const NOVEMBER21_SOURCE_VERSIONS = {
   openaiGpt62Law: "openai-gpt62-law-api-pricing-reviewed-2026-11-21",
   openaiSol61UltrafastLaunch: "openai-sol61-ultrafast-launch-api-pricing-reviewed-2026-11-21",
 };
-const PREVIOUS_PRICE_CARDS = APP_OFFICIAL_PRICE_CARDS.filter((card) => (
+const ASTRA63_SOURCE_VERSION = "openai-gpt63-astra-api-pricing-reviewed-2026-12-11";
+const NOVEMBER21_PRICE_CARDS = APP_OFFICIAL_PRICE_CARDS.filter((card) => (
+  card.source.version !== ASTRA63_SOURCE_VERSION
+));
+const PREVIOUS_PRICE_CARDS = NOVEMBER21_PRICE_CARDS.filter((card) => (
   !Object.values(NOVEMBER21_SOURCE_VERSIONS).includes(card.source.version)
 ));
 
@@ -59,14 +63,14 @@ function price({ provider, model, tier = "standard", pricedAt = "2026-07-26", co
 
 test("registry validates and preserves exact decimal strings and provenance", () => {
   assert.equal(validateOfficialPriceRegistry(), APP_OFFICIAL_PRICE_CARDS);
-  assert.equal(OPENAI_OFFICIAL_PRICE_CARDS.length, 201);
+  assert.equal(OPENAI_OFFICIAL_PRICE_CARDS.length, 207);
   assert.equal(ANTHROPIC_OFFICIAL_PRICE_CARDS.length, 17);
   const batch54 = OPENAI_OFFICIAL_PRICE_CARDS.find((card) => card.model === "gpt-5.4" && card.service_tier === "batch");
   assert.equal(batch54.components.find((item) => item.usage_component === "input_cache_read_tokens").price.amount, "0.13");
   assert.match(batch54.metadata.provenance.evidence_sha256, /^[a-f0-9]{64}$/);
   assert.match(APP_PRICE_REGISTRY_SHA256, /^[a-f0-9]{64}$/);
   assert.equal(APP_PRICE_REGISTRY_MANIFEST.sha256, APP_PRICE_REGISTRY_SHA256);
-  assert.equal(APP_PRICE_REGISTRY_MANIFEST.sources.length, 10);
+  assert.equal(APP_PRICE_REGISTRY_MANIFEST.sources.length, 11);
   assert.equal(batch54.metadata.provenance.vendor_effective_from, null);
   assert.equal(OPENAI_PRICE_EVIDENCE_START_DATE, "2026-07-26");
   assert.equal(batch54.effective.from, undefined);
@@ -95,6 +99,41 @@ test("registry validates and preserves exact decimal strings and provenance", ()
     ].includes(card.model))),
     "0a5879e981f20f1d244ef193427cf198199bd5e7fd407eca4c0ae48f11d717ac",
   );
+});
+
+test("Astra 6.3 adds six global API cards with independent source provenance", () => {
+  const expected = {
+    standard: { short: ["8", "0.4", "10", "20", "40"], long: ["16", "0.8", "20", "40", "60"] },
+    batch: { short: ["4", "0.2", "5", "10", "20"], long: ["8", "0.4", "10", "20", "30"] },
+    priority: { short: ["16", "0.8", "20", "40", "80"], long: ["32", "1.6", "40", "80", "120"] },
+  };
+  const tokenComponents = [
+    "input_uncached_tokens", "input_cache_read_tokens", "input_cache_write_tokens",
+    "input_cache_write_12h_tokens", "output_text_tokens",
+  ];
+  const evidence = APP_PRICE_REGISTRY_MANIFEST.sources.find((entry) => entry.evidenceVersion === ASTRA63_SOURCE_VERSION);
+  assert.equal(sha256Json(NORMALIZED_PRICE_EVIDENCE_ROWS.openaiGpt63Astra), evidence.evidenceSha256);
+  assert.equal(sha256Json(NOVEMBER21_PRICE_CARDS), "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+
+  const cards = OPENAI_OFFICIAL_PRICE_CARDS.filter((card) => card.model === "gpt-6.3-astra");
+  assert.equal(cards.length, 6);
+  for (const [tier, bands] of Object.entries(expected)) {
+    for (const [band, amounts] of Object.entries(bands)) {
+      const card = cards.find((entry) => entry.service_tier === tier && entry.metadata.total_input_context_band === band);
+      assert.equal(card.region, "global");
+      assert.deepEqual(card.effective, { from: "2026-12-11" });
+      assert.equal(card.source.version, ASTRA63_SOURCE_VERSION);
+      assert.equal(card.metadata.provenance.evidence_sha256, evidence.evidenceSha256);
+      const components = card.components.filter((entry) => entry.unit === "token");
+      assert.deepEqual(components.map((entry) => entry.usage_component), tokenComponents);
+      assert.deepEqual(components.map((entry) => entry.price.amount), amounts);
+      for (const entry of components) {
+        assert.deepEqual(entry.conditions, band === "short"
+          ? { max_total_input_tokens: "272000" } : { min_total_input_tokens: "272001" });
+      }
+    }
+  }
+  assert.equal(OPENAI_OFFICIAL_PRICE_CARDS.some((card) => card.model === "gpt-6.3-astra-healthcare"), false);
 });
 
 test("the four latest Anthropic cards retain exact rates, validity and independent provenance", () => {

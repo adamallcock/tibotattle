@@ -151,13 +151,15 @@ test('parser upgrade reclassifies initial settings without changing retained tim
   } finally { current.close(); }
 });
 
-async function assertTimingModelUpgradeReplay(t, { model, previousVersion }) {
+async function assertTimingModelUpgradeReplay(t, { model, previousVersion, newEffort = null }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-model-replay-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const presentFile = join(root, 'present.jsonl'), absentFile = join(root, 'absent.jsonl');
   const directory = join(root, 'timing');
   const present = fixture();
-  present.find(row => row.type === 'turn_context').payload.model = model;
+  const context = present.find(row => row.type === 'turn_context').payload;
+  context.model = model;
+  if (newEffort !== null) context.effort = newEffort;
   const absent = JSON.parse(JSON.stringify(present)
     .replaceAll('synthetic-session', 'synthetic-absent-session')
     .replaceAll('synthetic-turn', 'synthetic-absent-turn')
@@ -174,13 +176,14 @@ async function assertTimingModelUpgradeReplay(t, { model, previousVersion }) {
   // Seed the previous parser's unrecognized model and unavailable full-turn
   // duration without retaining an obsolete copy of that parser.
   old.db.exec('UPDATE turn SET model=NULL,turn_duration=NULL');
+  if (newEffort !== null) old.db.exec("UPDATE turn SET effort=NULL");
   const before = readTimingRows(old, { withRevision: true });
   const beforeRaw = old.db.prepare('SELECT * FROM turn ORDER BY at').all();
   assert.equal(beforeRaw.length, 2);
   assert.ok(before.sources.every(source => source.parserVersion === previousVersion));
   old.close();
   await rm(absentFile);
-  assert.equal(INFERENCE_TIMING_PARSER_VERSION, 22);
+  assert.equal(INFERENCE_TIMING_PARSER_VERSION, 23);
   let current = await openTimingStore(directory, { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
   try {
     assert.deepEqual(readTimingRows(current, { withRevision: true }), before, 'opening does not relabel retained facts');
@@ -193,7 +196,9 @@ async function assertTimingModelUpgradeReplay(t, { model, previousVersion }) {
     current = await openTimingStore(directory, { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
     assert.equal((await ingestTimingFile(current, presentFile)).replayed, true);
     const afterRaw = current.db.prepare('SELECT * FROM turn ORDER BY at').all();
-    assert.deepEqual({ ...afterRaw[0] }, { ...beforeRaw[0], model, turn_duration: 1000 });
+    assert.deepEqual({ ...afterRaw[0] }, {
+      ...beforeRaw[0], model, turn_duration: 1000, effort: newEffort ?? beforeRaw[0].effort,
+    });
     assert.deepEqual(afterRaw[1], beforeRaw[1], 'missing source keeps its original unknown identity and timing');
     assert.equal(afterRaw[0].speed_mode, 'unknown');
     assert.equal(afterRaw[0].speed_mode_source, 'unobserved');
@@ -211,6 +216,8 @@ for (const fixture of [
   { model: 'gpt-6.2-astra', previousVersion: 21 },
   { model: 'gpt-6.2-sol', previousVersion: 21 },
   { model: 'gpt-6.2-astra-law', previousVersion: 21 },
+  { model: 'gpt-6.3-astra', previousVersion: 22, newEffort: 'persistent' },
+  { model: 'gpt-6.3-astra-healthcare', previousVersion: 22 },
 ]) {
   test(`timing replays present ${fixture.model} without changing absent v${fixture.previousVersion} facts`,
     t => assertTimingModelUpgradeReplay(t, fixture));

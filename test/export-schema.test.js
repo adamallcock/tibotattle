@@ -206,7 +206,10 @@ test("arbitrary source-like fields cannot pass the strict usage schema", () => {
 
 test("reviewed registries and schemas expose the same closed model, limit, and diagnostic vocabularies", () => {
   const registry = exportRegistrySnapshot();
-  const appendedCodexModelIds = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"];
+  const appendedCodexModelIds = [
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law",
+    "gpt-6.3-astra", "gpt-6.3-astra-healthcare",
+  ];
   assert.deepEqual(
     exportSchemas.usageEvent.properties.modelId.enum,
     // New export identities append to the combined vocabulary so existing
@@ -230,7 +233,10 @@ test("reviewed registries and schemas expose the same closed model, limit, and d
 });
 
 test("new reviewed Codex identities pass every recognized export schema branch", () => {
-  for (const modelId of ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]) {
+  for (const modelId of [
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law",
+    "gpt-6.3-astra", "gpt-6.3-astra-healthcare",
+  ]) {
     const candidate = { ...usageEvent(), modelId };
     assert.equal(validateExportRecord("usageEvent", candidate).valid, true, modelId);
     assert.equal(validateExportRecord("usageEvent", { ...candidate, provider: "anthropic_claude_code" }).valid, false);

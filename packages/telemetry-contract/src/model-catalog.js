@@ -3,7 +3,7 @@
 // The published identities match the accounting package's reviewed text-model
 // cards; synthetic provider-tool cards are deliberately excluded. Explicit
 // aliases retain their own identity even when a caller shares a price card.
-export const REVIEWED_MODEL_CATALOG_VERSION = "reviewed-model-catalog-2026-11-17.1";
+export const REVIEWED_MODEL_CATALOG_VERSION = "reviewed-model-catalog-2026-12-11.1";
 
 const reviewedOpenAiModelRows = [
   ["codex-auto-review", "Codex Auto-review", "assumed_alias", "gpt-5.4"],
@@ -96,6 +96,15 @@ export const REVIEWED_MODEL_CATALOG = Object.freeze([
     id: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", provider: "openai_codex",
     allowanceTrack: "primary", pricingStatus: "published", priceModelId: "gpt-6.2-astra-law",
   }),
+  Object.freeze({
+    id: "gpt-6.3-astra", label: "GPT-6.3 Astra", provider: "openai_codex",
+    allowanceTrack: "primary", pricingStatus: "published", priceModelId: "gpt-6.3-astra",
+  }),
+  // OpenAI's Responses SDK lists this as a distinct model ID.
+  Object.freeze({
+    id: "gpt-6.3-astra-healthcare", label: "GPT-6.3 Astra Healthcare", provider: "openai_codex",
+    allowanceTrack: "primary", pricingStatus: "unpriced", priceModelId: null,
+  }),
 ]);
 
 export const REVIEWED_CODEX_MODEL_IDS = Object.freeze(
@@ -117,9 +126,12 @@ export function reviewedModelIdentity(value) {
 // multi_agent_reasoning_effort. Keep the configured effort separate from
 // request and effective effort. These mappings are reviewed for exact IDs.
 // Upstream model catalogs: openai/codex 5cc1c94b8e3226c5a343b2f4fe77bf0585234f50
-// and rust-v0.170.0, codex-rs/models-manager/models.json.
-const codexUltraXhighModelIds = new Set(["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
-const codexUnreviewedUltraModelIds = new Set(["gpt-6.1-astra", "gpt-6.1-terra", "gpt-6.2-astra-law"]);
+// rust-v0.170.0 and 219674a394f68f29af6b2a10225c5bd176c9b74c,
+// codex-rs/models-manager/models.json.
+const codexUltraXhighModelIds = new Set(["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
+const codexUnreviewedUltraModelIds = new Set([
+  "gpt-6.1-astra", "gpt-6.1-terra", "gpt-6.2-astra-law", "gpt-6.3-astra-healthcare",
+]);
 
 export function codexRequestReasoningEffort(modelId, effort) {
   if (!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "unknown"].includes(effort)) return null;
@@ -134,6 +146,11 @@ export function codexRequestReasoningEffort(modelId, effort) {
 // For the reviewed xhigh mappings, preserve Ultra's delegation configuration
 // for continuity comparisons.
 export function codexCacheReasoningConfiguration(modelId, effort) {
+  // Persistent is a Codex setting. The Responses API omits fixed effort for
+  // persistent reasoning, so this has no matching request effort.
+  if (effort === "persistent" && reviewedModelIdentity(modelId)?.id === "gpt-6.3-astra") {
+    return "persistent";
+  }
   const requested = codexRequestReasoningEffort(modelId, effort);
   return requested !== null && effort === "ultra"
       && codexUltraXhighModelIds.has(reviewedModelIdentity(modelId)?.id)

@@ -17,6 +17,7 @@ import {
   fastModeQuotaMultiplier,
   inferFastModeFromCalibrationWindows,
   resolveEffectiveSpeedMode,
+  speedModeApiMultiplier,
   summarizeQuotaWeightedAccounting,
 } from "@app-usagemonitor/accounting";
 import {
@@ -70,6 +71,7 @@ test("published Priority (Fast) API price ratios are derived, sourced, and dated
     "gpt-6.1-terra": 2,
     "gpt-6.2-astra": 2,
     "gpt-6.2-sol": 2,
+    "gpt-6.3-astra": 2,
   });
   assert.equal(Object.isFrozen(FAST_MODE_QUOTA_MULTIPLIERS), true);
   // The map is derived from the price registry and re-deriving it is exact.
@@ -93,7 +95,7 @@ test("published Priority (Fast) API price ratios are derived, sourced, and dated
     /not uniform/,
   );
   assert.equal(FAST_MODE_MULTIPLIER_SOURCE.publisher, "openai");
-  assert.equal(FAST_MODE_MULTIPLIER_SOURCE.recordedAt, "2026-11-21");
+  assert.equal(FAST_MODE_MULTIPLIER_SOURCE.recordedAt, "2026-12-11");
   assert.equal(
     FAST_MODE_MULTIPLIER_SOURCE.basis,
     "published_api_speed_price_ratio_relative_to_standard",
@@ -123,6 +125,27 @@ test("published Priority (Fast) API price ratios are derived, sourced, and dated
   });
   assert.match(FAST_MODE_MULTIPLIER_SOURCE.statement, /exact registered model, context, and effective prices/u);
   assert.match(FAST_MODE_MULTIPLIER_SOURCE.statement, /restricted to Standard has no premium estimate/u);
+});
+
+test("GPT-6.3 Astra Fast uses the dated API ratio across both context bands", () => {
+  const model = "gpt-6.3-astra";
+  const eventTime = "2026-12-11T00:00:00.000Z";
+  for (const totalInputContextTokens of [272_000, 272_001]) {
+    const evidence = { eventTime, totalInputContextTokens };
+    assert.equal(fastModeModelFamily(model, evidence), model);
+    assert.equal(fastModeQuotaMultiplier(model, evidence), 2);
+    assert.deepEqual(quotaWeightedApiPriceEquivalent({
+      ...evidence, apiPriceEquivalentUsd: 4, model, mode: "fast",
+    }), { usd: 8, multiplier: 2, status: "fast_weighted" });
+    assert.equal(speedModeApiMultiplier(model, "ultrafast", evidence), null);
+    assert.deepEqual(quotaWeightedApiPriceEquivalent({
+      ...evidence, apiPriceEquivalentUsd: 4, model, mode: "ultrafast",
+    }), { usd: null, multiplier: null, status: "ultrafast_price_unavailable" });
+  }
+  assert.equal(fastModeQuotaMultiplier(model, { eventTime }), null);
+  assert.equal(fastModeQuotaMultiplier(model, {
+    eventTime: "2026-12-10T23:59:59.999Z", totalInputContextTokens: 272_000,
+  }), null);
 });
 
 test("model families match exactly and unsupported models stay an explicit null", () => {

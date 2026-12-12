@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { productionElectronCandidatePlan } from '../scripts/package-electron-production.mjs';
 import { LINUX_FINAL_SCHEMA, LINUX_FINAL_SCHEMA_V2, LINUX_FINAL_SCHEMA_V3, LINUX_FINAL_SCHEMA_V4, LINUX_FINAL_SCHEMA_V5,
-  LINUX_FINAL_PREDECESSOR, LINUX_FINAL_PREDECESSOR_V2, LINUX_FINAL_PREDECESSOR_V3, LINUX_FINAL_PREDECESSOR_V4,
+  LINUX_FINAL_SCHEMA_V6, LINUX_FINAL_PREDECESSOR, LINUX_FINAL_PREDECESSOR_V2, LINUX_FINAL_PREDECESSOR_V3,
+  LINUX_FINAL_PREDECESSOR_V4, LINUX_FINAL_PREDECESSOR_V5,
   resolveLinuxFinalPredecessor, validateLinuxFinalIntake, parseLinuxFinalIntake, validateLinuxFinalPackageRun,
   validateLinuxFinalPackageReceipt, validateLinuxFinalPair, linuxFinalArtifactName } from '../scripts/lib/linux-final-artifact-intake.mjs';
 import { selectLinuxFinalFuseMount, linuxFinalSandboxStatus, linuxFinalFeedRequestPath, assertLinuxFinalProcessTreeGone, assertLinuxFinalChecksumRejection,
@@ -164,6 +165,36 @@ test('031 intake v5 binds immutable 030 AppImage evidence and rejects 030 lifecy
     images: { ...next.pair.images, next: prior.pair.images.next } }, runner));
   assert.equal(resolveLinuxFinalPredecessor(prior.intake), LINUX_FINAL_PREDECESSOR_V3);
   validateLinuxFinalPair(prior.pair, runner);
+});
+
+test('032 intake v6 binds the immutable 031 AppImage and rejects older package and predecessor data', async () => {
+  const manifestBytes = await readFile(new URL('./fixtures/releases/v0.1.31/release-manifest.json', import.meta.url));
+  const predecessor = LINUX_FINAL_PREDECESSOR_V5;
+  assert.equal(hash(manifestBytes), predecessor.manifestSha256);
+  const manifest = JSON.parse(manifestBytes);
+  const artifact = manifest.artifacts.find(row => row.platform === 'linux' && row.architecture === 'x64' && row.format === 'appimage');
+  assert.equal(manifest.commit, predecessor.sourceRevision);
+  assert.equal(artifact.source.commit, predecessor.sourceRevision);
+  assert.deepEqual([artifact.fileName, artifact.version, artifact.sha256, artifact.bytes],
+    [predecessor.file, predecessor.version, predecessor.sha256, predecessor.bytes]);
+
+  const next = fixture({ schemaVersion: LINUX_FINAL_SCHEMA_V6, version: '0.1.32', buildNumber: '2026121101' });
+  const prior = fixture({ schemaVersion: LINUX_FINAL_SCHEMA_V5, version: '0.1.31', buildNumber: '2026112701' });
+  assert.equal(validateLinuxFinalIntake(next.intake), next.intake);
+  assert.equal(resolveLinuxFinalPredecessor(next.intake), predecessor);
+  assert.equal(validateLinuxFinalPackageReceipt(next.receipt, next.intake, next.sourceBytes), next.receipt);
+  assert.equal(validateLinuxFinalPair(next.pair, runner), next.pair);
+  for (const patch of [{ schemaVersion: LINUX_FINAL_SCHEMA_V5 }, { version: '0.1.31' },
+    { buildNumber: '2026112701' }, { buildNumber: '2026121102' }, { buildNumber: 2026121101 },
+    { sourceCandidate: prior.intake.sourceCandidate }]) {
+    assert.throws(() => validateLinuxFinalIntake({ ...next.intake, ...patch }));
+  }
+  assert.throws(() => validateLinuxFinalPackageReceipt(prior.receipt, next.intake, prior.sourceBytes));
+  assert.throws(() => validateLinuxFinalPair({ ...next.pair, predecessorManifestSha256: prior.pair.predecessorManifestSha256 }, runner));
+  assert.throws(() => validateLinuxFinalPair({ ...next.pair,
+    images: { ...next.pair.images, current: prior.pair.images.current } }, runner));
+  assert.equal(resolveLinuxFinalPredecessor(prior.intake), LINUX_FINAL_PREDECESSOR_V4);
+  assert.equal(validateLinuxFinalPair(prior.pair, runner), prior.pair);
 });
 
 test('only the exact successful same-repository manual packaging workflow is admitted', () => {

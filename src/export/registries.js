@@ -3,12 +3,12 @@ import {
   REVIEWED_CLAUDE_MODEL_IDS,
 } from "@app-usagemonitor/telemetry-contract";
 
-export const TELEMETRY_V01_REGISTRY_VERSION = "telemetry-v0.1-registry-2026-11-17.1";
-export const TELEMETRY_V01_REVIEWED_AT = "2026-11-17";
+export const TELEMETRY_V01_REGISTRY_VERSION = "telemetry-v0.1-registry-2026-12-11.1";
+export const TELEMETRY_V01_REVIEWED_AT = "2026-12-11";
 
 export const OPENAI_CODEX_MODEL_IDS = REVIEWED_CODEX_MODEL_IDS;
 
-// Codex-emitted model identities that are reviewed and safe to display but
+// Model identities in the Codex registry that are reviewed and safe to display but
 // that OpenAI publishes no API price card for. They are deliberately kept
 // distinct from arbitrary unknown labels: a reader must be able to tell
 // "we know what this is and chose not to invent a price" apart from
@@ -26,6 +26,8 @@ export const OPENAI_CODEX_UNPRICED_MODEL_IDS = Object.freeze([
   "gpt-5.3-codex-spark",
   // Reviewed as a forecast identity, with no published API price card.
   "gpt-6.1-astra",
+  // Distinct Responses SDK identity with no reviewed price.
+  "gpt-6.3-astra-healthcare",
 ]);
 
 export const OPENAI_CODEX_SPARK_MODEL_ID = "gpt-5.3-codex-spark";

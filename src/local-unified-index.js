@@ -156,7 +156,9 @@ export const LEGACY_LOCAL_UNIFIED_INDEX_SCHEMA_VERSION =
 // v22 (2026-11-17): recognize exact GPT-6.2 Astra, Sol and Astra for Law declarations.
 // Reparse present sources while retaining token counts, occurrence IDs and
 // the original classifications and provenance of absent sources.
-export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v22";
+// v23 (2026-12-11): recognize exact GPT-6.3 Astra and Healthcare declarations
+// and preserve Astra's observed Persistent setting. Reparse present sources.
+export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v23";
 export const LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION =
   "codex-immutable-rollout-v1";
 
@@ -167,21 +169,21 @@ export const LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION =
 // degraded row is recorded. Kept in lockstep with the main constant: salvaged
 // rows run the same delta derivation.
 export const LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION =
-  "unified-rollout-typed-v22-partial";
+  "unified-rollout-typed-v23-partial";
 
 // Per-row provenance variants retain the inherited-model assumption without
-// changing the physical schema. Ingest cursors keep the base v22 stamp.
+// changing the physical schema. Ingest cursors keep the base v23 stamp.
 export const LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION =
-  "unified-rollout-typed-v22-parent-model";
+  "unified-rollout-typed-v23-parent-model";
 export const LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARTIAL_PARSER_VERSION =
-  "unified-rollout-typed-v22-parent-model-partial";
+  "unified-rollout-typed-v23-parent-model-partial";
 
 // Cache continuity and dormant successor preparation both accept these exact
-// row-level provenance variants. Keep the reviewed v15-v21 families readable after a
-// v22 reparse; future parser labels remain unsupported until their semantics
+// row-level provenance variants. Keep the reviewed v15-v22 families readable after a
+// v23 reparse; future parser labels remain unsupported until their semantics
 // are reviewed explicitly.
 const QUALIFIED_LOCAL_PARSER_VERSIONS = new Set([
-  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21"].flatMap((version) =>
+  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22"].flatMap((version) =>
     [version, `${version}-partial`, `${version}-parent-model`, `${version}-parent-model-partial`]),
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
   LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION,
@@ -288,6 +290,7 @@ export const REASONING_EFFORTS = Object.freeze([
   "max",
   "ultra",
   "unknown",
+  "persistent",
 ]);
 export const OUTCOMES = Object.freeze([
   "completed",

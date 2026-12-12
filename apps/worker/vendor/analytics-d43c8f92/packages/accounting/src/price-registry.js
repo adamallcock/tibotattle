@@ -1,5 +1,6 @@
 // Reviewed provider price evidence shared by local and edge accounting adapters.
-export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-11-21T14:12:40Z";
+export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-12-11T20:07:45Z";
+const NOVEMBER21_PRICE_REGISTRY_OBSERVED_AT = "2026-11-21T14:12:40Z";
 // First official-page review. This is the review boundary, not a lower bound
 // on the reviewed model rates: recognized OpenAI/Codex events before this date
 // remain priceable unless a card has an explicit vendor-effective boundary.
@@ -10,7 +11,7 @@ export const OPENAI_PRICE_EVIDENCE_START_DATE = OPENAI_FIRST_OBSERVED_DATE;
 // lower bound on the reviewed model rates.
 const ANTHROPIC_OBSERVED_AT = "2026-07-25T14:18:33Z";
 const PER_MILLION = "1000000";
-export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.11";
+export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.12";
 
 export const OFFICIAL_PRICE_SOURCE_URLS = Object.freeze({
   openai: "https://developers.openai.com/api/docs/pricing",
@@ -124,7 +125,7 @@ const SOURCE_DEFINITIONS = Object.freeze({
     provider: "openai",
     name: "openai-official-gpt62-api-pricing",
     url: OFFICIAL_PRICE_SOURCE_URLS.openai,
-    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    observedAt: NOVEMBER21_PRICE_REGISTRY_OBSERVED_AT,
     evidenceVersion: "openai-gpt62-api-pricing-reviewed-2026-11-21",
     evidenceUrls: Object.freeze([
       OFFICIAL_PRICE_SOURCE_URLS.openai,
@@ -137,7 +138,7 @@ const SOURCE_DEFINITIONS = Object.freeze({
     provider: "openai",
     name: "openai-official-sol61-ultrafast-launch-api-pricing",
     url: OFFICIAL_PRICE_SOURCE_URLS.openai,
-    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    observedAt: NOVEMBER21_PRICE_REGISTRY_OBSERVED_AT,
     evidenceVersion: "openai-sol61-ultrafast-launch-api-pricing-reviewed-2026-11-21",
     evidenceUrls: Object.freeze([
       OFFICIAL_PRICE_SOURCE_URLS.openai,
@@ -149,11 +150,23 @@ const SOURCE_DEFINITIONS = Object.freeze({
     provider: "openai",
     name: "openai-official-gpt62-law-api-pricing",
     url: OFFICIAL_PRICE_SOURCE_URLS.openai,
-    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    observedAt: NOVEMBER21_PRICE_REGISTRY_OBSERVED_AT,
     evidenceVersion: "openai-gpt62-law-api-pricing-reviewed-2026-11-21",
     evidenceUrls: Object.freeze([
       "https://developers.openai.com/api/docs/pricing#legal-model-configurations",
       "https://openai.com/index/astra-law-6-2/",
+    ]),
+  }),
+  openaiGpt63Astra: Object.freeze({
+    provider: "openai",
+    name: "openai-official-gpt63-astra-api-pricing",
+    url: OFFICIAL_PRICE_SOURCE_URLS.openai,
+    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    evidenceVersion: "openai-gpt63-astra-api-pricing-reviewed-2026-12-11",
+    evidenceUrls: Object.freeze([
+      OFFICIAL_PRICE_SOURCE_URLS.openai,
+      "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "https://developers.openai.com/api/docs/changelog",
     ]),
   }),
 });
@@ -265,6 +278,17 @@ const OPENAI_GPT62_PERIODS = Object.freeze({
 const OPENAI_GPT62_LAW_ROWS = Object.freeze([
   ["gpt-6.2-astra-law", "standard", "8", "0.4", "10", "40", "short", "gpt62-law-reviewed-promo"],
   ["gpt-6.2-astra-law", "standard", "16", "0.8", "20", "60", "long", "gpt62-law-reviewed-promo"],
+]);
+
+// Global prices. The last column is the separate 12-hour cache-write rate.
+// Flex and Ultrafast are unsupported for this model.
+const OPENAI_GPT63_ASTRA_ROWS = Object.freeze([
+  ["gpt-6.3-astra", "standard", "8", "0.4", "10", "40", "short", "from-2026-12-11", "20"],
+  ["gpt-6.3-astra", "standard", "16", "0.8", "20", "60", "long", "from-2026-12-11", "40"],
+  ["gpt-6.3-astra", "batch", "4", "0.2", "5", "20", "short", "from-2026-12-11", "10"],
+  ["gpt-6.3-astra", "batch", "8", "0.4", "10", "30", "long", "from-2026-12-11", "20"],
+  ["gpt-6.3-astra", "priority", "16", "0.8", "20", "80", "short", "from-2026-12-11", "40"],
+  ["gpt-6.3-astra", "priority", "32", "1.6", "40", "120", "long", "from-2026-12-11", "80"],
 ]);
 
 // OpenAI added this API tier on October 8, after the model itself launched.
@@ -517,12 +541,14 @@ export const NORMALIZED_PRICE_EVIDENCE_ROWS = deepFreeze({
   }],
   openaiSol61UltrafastLaunch: [OPENAI_SOL61_ULTRAFAST_LAUNCH_ROWS],
   openaiGpt62Law: [OPENAI_GPT62_LAW_ROWS, OPENAI_GPT62_PERIODS["gpt62-law-reviewed-promo"]],
+  openaiGpt63Astra: [OPENAI_GPT63_ASTRA_ROWS],
 });
 
 // These hashes are generated from the normalized reviewed rows during an
 // evidence refresh and checked independently in Node-side registry tests. They
 // are constants here so the production registry has no Node crypto dependency.
 const EVIDENCE_HASHES = Object.freeze({
+  openaiGpt63Astra: "1b566257923f38c6356cd2de9e17f30d822838fadd2b33711853e65adf54e888",
   openaiGpt62: "4d1952e9a19e41f7b9d10c7f34de1d7bf6083214398eebd28279bde1e403f5b0",
   openaiSol61UltrafastLaunch: "0312d9eaa05e4867fcd179975ef01b58d06c36b55dd1eaf28e8081eb7aeef0de",
   openaiGpt62Law: "41b0f25ddacfbf51b1ffb4067b831ef205d2b31984edad1f6cd2ccd5ebf4a320",
@@ -662,10 +688,13 @@ const OPENAI_ALIAS_ASSUMPTIONS = Object.freeze({
 function hasStrictAbove272KBoundary(model) {
   return model === "gpt-6-astra" || model === "gpt-6-sol" || model === "gpt-6-luna"
     || model === "gpt-6.1-sol" || model === "gpt-6.1-terra"
-    || model === "gpt-6.2-astra" || model === "gpt-6.2-sol" || model === "gpt-6.2-astra-law";
+    || model === "gpt-6.2-astra" || model === "gpt-6.2-sol" || model === "gpt-6.2-astra-law"
+    || model === "gpt-6.3-astra";
 }
 
-function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextBand = null, period = null]) {
+function openAiCard([
+  model, tier, input, cacheRead, cacheWrite, output, contextBand = null, period = null, cacheWrite12h = null,
+]) {
   const isAstra = model === "gpt-6-astra";
   const isSolLuna = model === "gpt-6-sol" || model === "gpt-6-luna";
   const isSol61 = model === "gpt-6.1-sol";
@@ -673,7 +702,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
   const isGpt62 = model === "gpt-6.2-astra" || model === "gpt-6.2-sol";
   const isGpt62Law = model === "gpt-6.2-astra-law";
   const strictAbove272K = hasStrictAbove272KBoundary(model);
-  const sourceKey = isGpt62Law ? "openaiGpt62Law"
+  const isGpt63Astra = model === "gpt-6.3-astra";
+  const sourceKey = isGpt63Astra ? "openaiGpt63Astra"
+    : isGpt62Law ? "openaiGpt62Law"
     : isGpt62 ? "openaiGpt62"
     : isSol61 && tier === "ultrafast" ? "openaiSol61UltrafastLaunch"
     : isTerra61 ? "openaiTerra61" : isSol61 || (isAstra && tier === "ultrafast")
@@ -700,6 +731,7 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
       component("input_uncached_tokens", input, contextConditions),
       component("input_cache_read_tokens", cacheRead, contextConditions),
       component("input_cache_write_tokens", cacheWrite, contextConditions),
+      component("input_cache_write_12h_tokens", cacheWrite12h, contextConditions),
       component("output_text_tokens", output, contextConditions),
       providerUnitComponent("web_search_units", "10", "search", "1000", contextConditions),
       providerUnitComponent("file_search_units", "2.5", "call", "1000", contextConditions),
@@ -717,7 +749,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
         ),
       } : {}),
       ...(contextBand ? {
-        coverage_note: isTerra61
+        coverage_note: isGpt63Astra
+          ? "GPT-6.3 Astra long-context rates apply to the full request above 272,000 context input tokens. This global card uses the 30-minute cache-write rate for the existing cache-write component and the 12-hour rate for explicitly split 12-hour cache writes."
+          : isTerra61
           ? "GPT-6.1 Terra short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request. Cache-write pricing assumes the existing 30-minute OpenAI component; 12-hour retention and regional processing are not represented."
           : isGpt62Law
           ? "GPT-6.2 Astra for Law Standard promotional prices are documented at least through December 31, 2026. This card uses the 30-minute cache-write rate; long-context prices apply to the full request above 272,000 input tokens."
@@ -841,7 +875,7 @@ export const OPENAI_OFFICIAL_PRICE_CARDS = deepFreeze([
   ...OPENAI_ROWS, ...OPENAI_ASTRA_ROWS, ...OPENAI_SOL_LUNA_ROWS,
   ...OPENAI_SOL61_ULTRAFAST_ROWS, ...OPENAI_TERRA61_ROWS,
   ...OPENAI_GPT62_ROWS, ...OPENAI_SOL61_ULTRAFAST_LAUNCH_ROWS,
-  ...OPENAI_GPT62_LAW_ROWS,
+  ...OPENAI_GPT62_LAW_ROWS, ...OPENAI_GPT63_ASTRA_ROWS,
 ].map(openAiCard));
 export const ANTHROPIC_OFFICIAL_PRICE_CARDS = deepFreeze([
   ...ANTHROPIC_ROWS.map((row) => anthropicCard(row)),
@@ -858,7 +892,7 @@ export const APP_OFFICIAL_PRICE_CARDS = deepFreeze([
 ]);
 
 export const APP_PRICE_REGISTRY_SHA256 =
-  "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77";
+  "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f";
 
 export const APP_PRICE_REGISTRY_MANIFEST = deepFreeze({
   version: APP_PRICE_REGISTRY_VERSION,

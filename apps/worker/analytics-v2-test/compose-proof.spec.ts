@@ -276,7 +276,7 @@ describe("one-process composition over the reviewed vendored kernels", () => {
     for (const day of octoberResponse.days) {
       const spend = day.payload.apiEquivalentSpend as Record<string, unknown>;
       expect(spend.pricingMethodVersion).toBe("server-api-price-equivalent-v0.6");
-      expect(spend.registrySha256).toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+      expect(spend.registrySha256).toBe("831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
       spend.registrySha256 = "206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab";
     }
     expect(digest(octoberResponse)).toBe("16ae12463cca066348fddeb897fb3526f5f98e6ed88cdffeeaec29edfe93928e");
@@ -298,13 +298,13 @@ describe("one-process composition over the reviewed vendored kernels", () => {
     expect(digest(historicalIdentity)).toBe(HISTORICAL_RESPONSE_SHA256);
     // Restore each exact predecessor header/catalog stamp separately. The
     // complete old pins retain every estimate, count, date and plan unit.
-    expect(preview.models.modelConfig).toHaveLength(47);
+    expect(preview.models.modelConfig).toHaveLength(49);
     expect(preview.models.modelConfig[42]!.modelId).toBe("gpt-6.1-sol");
     expect(preview.models.modelConfig[43]!.modelId).toBe("gpt-6.1-terra");
     expect(preview.models.modelConfig.slice(44).map(({ modelId }) => modelId))
-      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"]);
-    const addedModels = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"];
-    expect(preview.models.days.every((day) => day.catalogVersion === "reviewed-model-catalog-2026-11-17.1"
+      .toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]);
+    const addedModels = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"];
+    expect(preview.models.days.every((day) => day.catalogVersion === "reviewed-model-catalog-2026-12-11.1"
       && day.values.every(([modelId]) => !addedModels.includes(modelId)))).toBe(true);
     const octoberCatalog = { ...preview, models: { ...preview.models,
       modelConfig: preview.models.modelConfig.slice(0, 44),

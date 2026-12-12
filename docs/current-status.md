@@ -16,6 +16,19 @@ was the latest GitHub release at independent readback.
 [Release notes](../release-notes/0.1.31.md) ·
 [Platform qualification](./reference/platform-support.md#0131-artifact-qualification)
 
+## 0.1.32 source candidate
+
+The December 11, 2026 candidate adds GPT-6.3 Astra and GPT-6.3 Astra Healthcare
+recognition to local Codex usage, Model performance and exports. It adds
+event-date API-equivalent pricing and Standard/Fast included-allowance
+comparison for GPT-6.3 Astra. **Update local usage** can recover both exact
+model identities when the source logs are still available.
+[Candidate notes](../release-notes/0.1.32.md)
+
+The candidate uses provenance build `2026121101` and macOS bundle version
+`1040`. Signed artifacts, installed qualification and publication are
+pending for this candidate.
+
 ## 0.1.31 release record
 
 After an interrupted incremental local history refresh, **Update local usage**

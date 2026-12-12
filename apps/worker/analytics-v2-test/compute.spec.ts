@@ -213,7 +213,7 @@ describe("computeAnalyticsV2 (A-2)", () => {
     for (const day of octoberResponse.days) {
       const spend = day.payload.apiEquivalentSpend as Record<string, unknown>;
       expect(spend.pricingMethodVersion).toBe("server-api-price-equivalent-v0.6");
-      expect(spend.registrySha256).toBe("eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+      expect(spend.registrySha256).toBe("831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
       spend.registrySha256 = "206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab";
     }
     expect(sha(JSON.stringify(octoberResponse))).toBe("3e88e6570ec207cf6f87648a4601a12804b4fb45fcdeb857e41f92c0ccd2119b");
@@ -223,16 +223,18 @@ describe("computeAnalyticsV2 (A-2)", () => {
       spend.registrySha256 = "d57a7443bb43a756f1458872897dfcfcafdde0893433fc83b1036d58184de78d";
     }
     expect(sha(JSON.stringify(predecessorResponse))).toBe("51a7d0cb490c82b92e88783d5d14ea01bbe6a44dd636522ce40e4b3cce2e3a9a");
-    expect(preview.models.modelConfig).toHaveLength(47);
+    expect(preview.models.modelConfig).toHaveLength(49);
     expect(preview.models.modelConfig[42]!.modelId).toBe("gpt-6.1-sol");
     expect(preview.models.modelConfig[43]!.modelId).toBe("gpt-6.1-terra");
     expect(preview.models.modelConfig.slice(44)).toEqual([
       { modelId: "gpt-6.2-astra", label: "GPT-6.2 Astra", allowanceTrack: "primary", pricingStatus: "published" },
       { modelId: "gpt-6.2-sol", label: "GPT-6.2 Sol", allowanceTrack: "primary", pricingStatus: "published" },
       { modelId: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", allowanceTrack: "primary", pricingStatus: "published" },
+      { modelId: "gpt-6.3-astra", label: "GPT-6.3 Astra", allowanceTrack: "primary", pricingStatus: "published" },
+      { modelId: "gpt-6.3-astra-healthcare", label: "GPT-6.3 Astra Healthcare", allowanceTrack: "primary", pricingStatus: "unpriced" },
     ]);
-    expect(preview.models.days.every((day) => day.catalogVersion === "reviewed-model-catalog-2026-11-17.1"
-      && day.values.every(([modelId]) => !["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law"].includes(modelId)))).toBe(true);
+    expect(preview.models.days.every((day) => day.catalogVersion === "reviewed-model-catalog-2026-12-11.1"
+      && day.values.every(([modelId]) => !["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-law", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"].includes(modelId)))).toBe(true);
     const predecessorPreview = { ...preview, models: { ...preview.models,
       modelConfig: preview.models.modelConfig.slice(0, 43),
       days: preview.models.days.map((day) => ({ ...day, catalogVersion: "reviewed-model-catalog-2026-09-29.1" })),

@@ -543,13 +543,12 @@ test("the Cloud Run check sets no PostgreSQL TCP or retired daily-activation var
     "the Cloud Run check runs no retired daily publication job or check");
 });
 
-test("the PostgreSQL image is PostgreSQL 17 pinned by digest", async () => {
+test("the official PostgreSQL image is pinned by digest with no mutable tag", async () => {
   const source = await readFile(join(REPOSITORY_ROOT, CONTAINER_SCRIPT), "utf8");
   const declarations = [...source.matchAll(/^export const POSTGRES_IMAGE =\s*"([^"]+)";$/gmu)];
   assert.equal(declarations.length, 1);
-  const image = /^postgres:(\d+)\.(\d+)-bookworm@sha256:([0-9a-f]{64})$/u.exec(declarations[0][1]);
-  assert.ok(image, "the image carries an exact digest");
-  assert.equal(image[1], "17");
+  assert.match(declarations[0][1], /^postgres@sha256:[0-9a-f]{64}$/u,
+    "the official image reference carries only the repository and exact digest");
   assert.match(source, /PGDG postgresql-17 apt package/u, "the fallback is documented");
   assert.doesNotMatch(source, /:\/var\/run\/postgresql`/u);
 });

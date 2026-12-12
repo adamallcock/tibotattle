@@ -139,3 +139,12 @@ following published 0.1.30 bundle `1038`. The separate provenance build is
 `2026112701`. On November 26, 2026, the public GitHub repository had no
 `v0.1.31` tag and the source plan had no earlier `1039` entry. The signed,
 installed, updater and published artifacts each require their own evidence.
+
+## 2026-12-11 amendment for the 0.1.32 candidate
+
+Allocate stable macOS bundle version `1040` to both 0.1.32 architectures,
+following the published 0.1.31 bundle `1039`. The separate candidate provenance
+build is `2026121101`. On December 11, 2026, read-only checks found no GitHub
+`v0.1.32` tag or public release and no previous allocation of `1040`.
+The allocation enables packaging. Signing, installed qualification, updater
+delivery and publication each require evidence for the exact candidate bytes.

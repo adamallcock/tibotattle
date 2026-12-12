@@ -16,13 +16,14 @@ export class CurrentPublicModelMetadataError extends Error {
 
 // Current presentation is independently bound to the current preview catalog.
 // Manifest 1 and the retained v1.3 presentation remain immutable.
-export const CURRENT_PUBLIC_MODEL_METADATA_CATALOG_VERSION = "reviewed-model-catalog-2026-11-17.1" as const;
+export const CURRENT_PUBLIC_MODEL_METADATA_CATALOG_VERSION = "reviewed-model-catalog-2026-12-11.1" as const;
 const CURRENT_PUBLIC_MODELS = Object.freeze([
   ["gpt-6.2-astra", "astra"], ["gpt-6.2-sol", "sol"],
   ["gpt-6-astra", "astra"], ["gpt-6.1-sol", "sol"], ["gpt-6-sol", "sol"],
   ["gpt-6-luna", "luna"], ["gpt-6.1-terra", "terra"], ["gpt-5.6-terra", "terra"],
   ["gpt-5.6-sol", "sol"], ["gpt-5.6-luna", "luna"],
 ] as const);
+const ASTRA_63_MODEL = ["gpt-6.3-astra", "astra"] as const;
 const LAW_MODEL = ["gpt-6.2-astra-law", "astra"] as const;
 
 /** Labels and primary/published identity come from the same catalog as the
@@ -34,9 +35,12 @@ export function buildCurrentPublicModelMetadata(
   if (String(ADMIN_MODEL_HISTORY_CATALOG_VERSION) !== CURRENT_PUBLIC_MODEL_METADATA_CATALOG_VERSION) {
     throw new CurrentPublicModelMetadataError();
   }
-  // The gated Law offering gets a label only for an already-public estimate.
-  const models = publishedDays.some(({ models }) => models.some(([id]) => id === LAW_MODEL[0]))
-    ? [...CURRENT_PUBLIC_MODELS, LAW_MODEL] : CURRENT_PUBLIC_MODELS;
+  const present = new Set(publishedDays.flatMap(({ models }) => models.map(([id]) => id)));
+  const models = [
+    ...(present.has(ASTRA_63_MODEL[0]) ? [ASTRA_63_MODEL] : []),
+    ...CURRENT_PUBLIC_MODELS,
+    ...(present.has(LAW_MODEL[0]) ? [LAW_MODEL] : []),
+  ];
   const entries = models.map(([id, family], order) => {
     const matches = ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG.filter((model) => model.modelId === id);
     const model = matches[0];

@@ -2,6 +2,8 @@
 const DAY = 86_400_000;
 const SPEED_MODES = ['standard', 'fast', 'ultrafast'];
 const LABELS = new Map([
+  ['gpt-6.3-astra', 'GPT-6.3 Astra'],
+  ['gpt-6.3-astra-healthcare', 'GPT-6.3 Astra Healthcare'],
   ['gpt-6.2-astra', 'GPT-6.2 Astra'], ['gpt-6.2-sol', 'GPT-6.2 Sol'],
   ['gpt-6.2-astra-law', 'GPT-6.2 Astra for Law'],
   ['gpt-6.1-sol', 'GPT-6.1 Sol'],

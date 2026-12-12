@@ -1,6 +1,6 @@
 {
   "schemaVersion": "analytics-kernel-vendor-manifest-v1",
-  "sourceCommit": "2175b2c6960a8ef71c74161c25a71de80460e612",
+  "sourceCommit": "b7e64b65304dbd66c81aaaa313a35ac4a6154835",
   "generator": "apps/worker/scripts/vendor-analytics-kernels.mjs",
   "check": "apps/worker/scripts/vendor-analytics-kernels.check.mjs",
   "authoredFiles": [
@@ -67,15 +67,21 @@
       "line": 735,
       "symbol": "buildPricingEvent",
       "original": "function buildPricingEvent("
+    },
+    {
+      "path": "apps/worker/src/quota-analysis-v11.ts",
+      "line": 464,
+      "symbol": "quotaContext",
+      "original": "async function quotaContext("
+    },
+    {
+      "path": "apps/worker/src/quota-analysis-v11.ts",
+      "line": 1249,
+      "symbol": "usageEvent",
+      "original": "async function usageEvent("
     }
   ],
   "sourcePatches": [
-    {
-      "path": "apps/worker/src/admin-community-allowance.ts",
-      "id": "gpt62-historical-preview-catalog-compatibility",
-      "hunks": 6,
-      "sha256": "619436b159915a8dee445cd68037c13f518682eeeefb1cd46b8c68b1317c42cc"
-    },
     {
       "path": "apps/worker/src/telemetry-usage-reconciliation.ts",
       "id": "internal-analytics-json-replay",
@@ -108,6 +114,12 @@
     },
     {
       "path": "apps/worker/src/v11-daily-projection-values.ts",
+      "id": "daily-values-decimal-zero",
+      "hunks": 1,
+      "sha256": "2ba788600c5542ea98d6b82be764cac8ef3eef7ad7ffae5f03e4d7abda3ab533"
+    },
+    {
+      "path": "apps/worker/src/v11-daily-projection-values.ts",
       "id": "daily-fold-trusted-state",
       "hunks": 5,
       "sha256": "50451d4c3f13fb38e6a007c1f2fb6a5b1b365256c188c321109fc2ccfb5c4441"
@@ -125,10 +137,10 @@
     "web": 2,
     "parity": 6,
     "package": 40,
-    "exportPatched": 6,
-    "exportPatchedFiles": 3,
+    "exportPatched": 8,
+    "exportPatchedFiles": 4,
     "sourcePatched": 8,
-    "sourcePatchedFiles": 6,
+    "sourcePatchedFiles": 5,
     "typeStubs": 3,
     "parityTests": 10
   },
@@ -142,8 +154,8 @@
     },
     {
       "path": "apps/web/public/model-catalog.generated.js",
-      "blob": "ddc50f2becde137d2f8a252653bcc88afac2e9ea",
-      "sha256": "0229d655d6f54b8204ef13bd2877a4502edb05b6cdb47ffac071a99e60dedfcf",
+      "blob": "854685871f2999c8b911afd58d6857014020b646",
+      "sha256": "6261f0c426c80d801fdac4557eb6c72c2e57f7bd1de2ebec5d6822e700b10d55",
       "patch": "none",
       "reach": "web"
     },
@@ -156,9 +168,9 @@
     },
     {
       "path": "apps/worker/src/admin-community-allowance.ts",
-      "blob": "c836c294112eda15e11bb9f9a81f24bbafcb135c",
-      "sha256": "98750c80d716ec50764128371896c50e9f236e544ab45063acc520585cbd55cf",
-      "patch": "source",
+      "blob": "29c1743f09a4ccd3d351e4dd529047ff7408ff85",
+      "sha256": "a34d8329b0236675905fba7aae7f6bf948818d3d36147972f0e0b7fd514a264f",
+      "patch": "none",
       "reach": "kernel"
     },
     {
@@ -402,8 +414,8 @@
     {
       "path": "apps/worker/src/quota-analysis-v11.ts",
       "blob": "a7da16db679a2b309b36121b4bda3239113f8e4c",
-      "sha256": "ef7e782ae824d9ecda74183f33d95abd4d20e249905a4070ce8ba09b670356ad",
-      "patch": "source",
+      "sha256": "a0fe12293c9196ff6c816047c1b62069e90c013a04334dba781810869a0e8ba0",
+      "patch": "export+source",
       "reach": "kernel"
     },
     {
@@ -759,7 +771,7 @@
     {
       "path": "apps/worker/src/v11-daily-projection-values.ts",
       "blob": "d8630374eebdbc5615c964cce3deb61a1ac9755d",
-      "sha256": "4c12cfa2378b522d5832fb24d6b9b0b45c6cbcaebe0c34ff371e8a4c4fcec16e",
+      "sha256": "479fde54936cb0cd4adc0b5efce76d017f59558447ca35d40b3d1bcb26438656",
       "patch": "source",
       "reach": "kernel"
     },
@@ -779,8 +791,8 @@
     },
     {
       "path": "packages/accounting/index.d.ts",
-      "blob": "05cbb019a37c32bbdfbbc38b1d37e32c6fbf88fa",
-      "sha256": "8e2e1c8dabdc03e2b733b0377b0024c3eda4f891182ed72ca700db950fcc487f",
+      "blob": "4861f7b7bba219ec49544a807074f16b23adb147",
+      "sha256": "f4e65519ef95d3b744aa587952590244aa64c2b1345d8325a6fef9f2cd2ef674",
       "patch": "none",
       "reach": "package"
     },
@@ -800,8 +812,8 @@
     },
     {
       "path": "packages/accounting/src/cost-ledger.js",
-      "blob": "c759112bcdb5820d526c51655803fcf154432631",
-      "sha256": "2bd0d0a57b3be84e8816ce255d02f80b8d40725c363a44e37cb5adef924faf0a",
+      "blob": "1870c836ddce9e02b811f5c0a5dc8a899518a691",
+      "sha256": "48cfef1d6730867fee86adedee14aab2ca4599aae52d139e2e420ccaa0cbf1a2",
       "patch": "none",
       "reach": "package"
     },
@@ -814,8 +826,8 @@
     },
     {
       "path": "packages/accounting/src/price-registry.js",
-      "blob": "e1dbce82e80d8b496927398fcaf8156d1506025d",
-      "sha256": "16e7e3f41767403be6ce4869f6bcaf598c0f6611ec4cc6870052008d1673a399",
+      "blob": "a74e4cf663f1cb4400dea70fe1612feb38b9e15d",
+      "sha256": "434befd4e05911cdf16e3ba24a2186360f0dafe14324da2db6da10cdd3627a89",
       "patch": "none",
       "reach": "package"
     },
@@ -905,15 +917,15 @@
     },
     {
       "path": "packages/telemetry-contract/index.d.ts",
-      "blob": "8dcf7c7433f5953d9b1db7d4020b016004260562",
-      "sha256": "42b84781f14f002bc27b545f7d9dda1731f00a6df30a9f0500e438157439d091",
+      "blob": "4bfe72cb6a4f7bb1bb2c754d9f219c0b94f5a939",
+      "sha256": "b8bbccc5a217b3c9df2ef07618e1cab64c06f44b2586ec75684c1a0de7d4fc32",
       "patch": "none",
       "reach": "package"
     },
     {
       "path": "packages/telemetry-contract/index.js",
-      "blob": "d85d6b49d97ee4bb04b6d7ef86fd84c143e3bca2",
-      "sha256": "ff10cd71349f01898816ef115b475a4f7f60e00834df7ace6cf45fa4c71375f9",
+      "blob": "b4e6d378f58cbeb86d358fffbdcb26f6b3638e84",
+      "sha256": "c0e9f85a7e2bed432a8e6033e577ff9c468e437b1f3d3e00640993fe5cff6b03",
       "patch": "none",
       "reach": "package"
     },
@@ -926,8 +938,8 @@
     },
     {
       "path": "packages/telemetry-contract/src/admin-model-history.js",
-      "blob": "048e7add3bed0eda9d1f6da75958d7a6345fe8a9",
-      "sha256": "a44a15562c7bee2f5cbed3e50e5005623ef571dd3ab6c8fba7be8d29b3fcf064",
+      "blob": "1056fd65821a5a36c6b86a85686beefc9de3fb9c",
+      "sha256": "c192aee5fcec92339b92d5471fa1c0099ce901e41ff6b4914cd02d3f4ceb925e",
       "patch": "none",
       "reach": "package"
     },
@@ -961,8 +973,8 @@
     },
     {
       "path": "packages/telemetry-contract/src/model-catalog.js",
-      "blob": "270c0f5adea92c6c69e7c12687862515e14b91a0",
-      "sha256": "c642961489119263b53095ccd5b8d414a9e9c1118d635d2dd2050d68427565f5",
+      "blob": "2c6632985669c66d124533a0994d54734f94b020",
+      "sha256": "930ba2f785f9fafcf68fcdb29bff20c29d5908611830608295f819c1686670ad",
       "patch": "none",
       "reach": "package"
     },
@@ -1121,7 +1133,7 @@
     {
       "path": "analytics-v2-test/kernel-parity/v11-daily-projection-values.spec.ts",
       "source": "apps/worker/test/v11-daily-projection-values.spec.ts",
-      "blob": "3f4436faeb7b01ba9721a6473886fc025c116e21",
+      "blob": "d4d9a9aa9428287faaf6b1f24d51ed9afb7f9bfc",
       "rewrite": {
         "from": "../src/",
         "to": "../../vendor/analytics-d43c8f92/apps/worker/src/"

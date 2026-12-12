@@ -1206,3 +1206,16 @@ test('UTC-only v5 snapshots are preserved but never relabeled as local measureme
   } finally { await controller.close(); }
   assert.equal(await readFile(fixture.file, 'utf8'), saved);
 });
+
+test('GPT-6.3 Astra timing keeps Healthcare and base populations distinct', () => {
+  const snapshot = modelPerformanceProjection([
+    row({ model: 'gpt-6.3-astra', sample_tokens: 300 }),
+    row({ model: 'gpt-6.3-astra-healthcare', sample_tokens: 400 }),
+    row({ model: 'gpt-6.3-astra-healthcare-preview', sample_tokens: 99999 }),
+  ], { now: NOW });
+  assert.equal(isModelPerformanceSnapshot(snapshot), true);
+  assert.deepEqual(snapshot.models.map(model => [model.id, model.label, model.speed[0].points[0].median]), [
+    ['gpt-6.3-astra', 'GPT-6.3 Astra', 300],
+    ['gpt-6.3-astra-healthcare', 'GPT-6.3 Astra Healthcare', 400],
+  ]);
+});

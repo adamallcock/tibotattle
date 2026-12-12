@@ -335,7 +335,7 @@ test("the signed baseline and the exact-window successor load idempotently and r
   assert.equal((await readPricing(schema)).manifestDigest, receipt.digest);
   const active = await readPricing(schema, Date.parse(successor.activateAt));
   assert.equal(active.manifestDigest, successorReceipt.digest);
-  assert.equal(active.registryVersion, "app-official-api-prices-v0.11");
+  assert.equal(active.registryVersion, "app-official-api-prices-v0.12");
   assert.equal(JSON.stringify(active.priceCards), JSON.stringify(APP_OFFICIAL_PRICE_CARDS));
   for (const [pricedAt, expected] of [["2027-03-01T07:59:59.999Z", "0.000006"],
     ["2027-03-01T08:00:00.000Z", "0.000012"]]) {

@@ -85,8 +85,8 @@ test("the immutable d43c8f92 baseline stays distinct from current compiled input
   const parsed = JSON.parse(committed);
   assert.equal(parsed.compat.registryVersion, "app-official-api-prices-v0.8");
   assert.equal(await webCryptoSha256Hex(JSON.stringify(parsed.priceCards)), receipt.registrySha256);
-  assert.equal(VENDORED_COMPILED_INPUTS.registryVersion, "app-official-api-prices-v0.11");
-  assert.equal(VENDORED_COMPILED_INPUTS.registrySha256, "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77");
+  assert.equal(VENDORED_COMPILED_INPUTS.registryVersion, "app-official-api-prices-v0.12");
+  assert.equal(VENDORED_COMPILED_INPUTS.registrySha256, "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f");
   assert.notEqual(VENDORED_COMPILED_INPUTS.registrySha256, receipt.registrySha256);
 });
 
