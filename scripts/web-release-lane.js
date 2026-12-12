@@ -63,6 +63,7 @@ const MODEL_CATALOG_MIRROR_PATHS = Object.freeze([
 ]);
 const COORDINATED_PUBLIC_CATALOG_CONTROL_PATHS = new Set([
   COORDINATED_PUBLIC_CATALOG_PATH,
+  "apps/web/test/telemetry-shared-parity.test.mjs",
   "scripts/generate-telemetry-browser-mirror.js",
 ]);
 const TELEMETRY_CANONICAL_SOURCE_PREFIX = "packages/telemetry-contract/src/";

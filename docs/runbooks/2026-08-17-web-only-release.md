@@ -175,7 +175,13 @@ published `version`, the manifest's full `sourceCommit`, and the exact
 resulting public mirror with the descriptor. The generator compares the
 projection to the checked-in mirror at the tag and refuses a missing or moved
 tag. Keep the Git source pin in the descriptor and the release receipt. The
-served manifest still contains only public source file hashes.
+served manifest still contains only public source file hashes. Keep the
+allowance reader's publication gates aligned with the tagged model release.
+Use the existing public allowance view and its tests when those gates
+change. The coordinated scope also admits
+`apps/web/test/telemetry-shared-parity.test.mjs` to check the served vocabulary
+against the tagged product catalog and the shared app mirror against the
+edge line's telemetry package.
 
 Prepare from the exact deployed edge commit with
 `product:web-release:prepare -- --coordinated-model-release --base <edge-source> --`

@@ -9,6 +9,7 @@ import { COMMUNITY_ALLOWANCE_BREAKDOWN_SCHEMA_VERSIONS, COMMUNITY_DAILY_CACHE_SC
   projectCommunityDailyPayloadForCache, PUBLIC_ALLOWANCE_MODEL_CONFIG, publicAllowanceModels } from "../public/community-data.js";
 import { translate, translatePlural } from "../public/localization.js";
 import { createLastKnownGoodStore } from "../public/last-known-good.js";
+import { REVIEWED_MODEL_CATALOG } from "../public/model-catalog.generated.js";
 import { publicAllowanceFixture, SERVER_V15_COMMUNITY_DAILY, serverV15CommunityDailyBody } from "./fixtures/public-allowance.js";
 
 // Synthetic presentation data only; never served by a production client.
@@ -81,8 +82,9 @@ test("each plan's own-week chart gets a rounded positive floor", () => {
 
 test("public model order is exact across cards, legend and same-day inspection", () => {
   const data = series();
-  const preferred = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna",
-    "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna"];
+  const preferred = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra",
+    "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-terra",
+    "gpt-5.6-sol", "gpt-5.6-luna"];
   const ids = ["gpt-5.4", ...preferred.toReversed()];
   data.breakdowns.modelConfig = ids.map(modelId => ({ modelId, label: modelId }));
   data.breakdowns.days.at(-1).models = [...ids, "gpt-5.5"].map(id => [id, 1500, 1]);
@@ -92,7 +94,7 @@ test("public model order is exact across cards, legend and same-day inspection",
   assert.deepEqual(model.latestSummaries.map(item => item.seriesKey), preferred);
   assert.deepEqual(model.dots.filter(dot => dot.day === "2026-09-05").map(dot => dot.seriesKey), preferred);
   assert.deepEqual(model.legendSeries.map(item => item.theme),
-    ["astra", "sol", "sol", "luna", "terra", "terra", "sol", "luna"]);
+    ["astra", "astra", "sol", "astra", "sol", "sol", "luna", "terra", "terra", "sol", "luna"]);
   assert.deepEqual(data.breakdowns.modelConfig.map(item => item.modelId), ids, "catalog is never reordered in place");
 });
 
@@ -189,9 +191,13 @@ test("the closed public wire survives normalization into all three chart views",
   // New release-line models keep roster slots but remain held back until
   // a served publication carries an estimate or valid current metadata.
   assert.deepEqual(normalized.breakdowns.modelConfig.map(model => model.modelId),
-    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna"]);
+    ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol",
+      "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna"]);
   assert.deepEqual(normalized.breakdowns.modelConfig.filter(model => !model.pinned).map(model => model.modelId),
-    ["gpt-6.1-sol", "gpt-6.1-terra"]);
+    ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]);
+  assert.equal(publicAllowanceModels().known.has("gpt-6.3-astra-healthcare"), false);
+  const modelChart = buildCommunityAllowanceChartModel(normalized, { view: "models" });
+  assert.ok(!modelChart.legendSeries.some(model => model.key === "gpt-6.3-astra"));
   assert.ok(normalized.breakdowns.modelConfig.every(model => model.modelId !== "gpt-5.3-codex-spark"));
   for (const view of ["aggregate", "plans", "models"]) {
     assert.ok(buildCommunityAllowanceChartModel(normalized, { view }).dots.length > 0);
@@ -914,22 +920,44 @@ test("a later catalog's primary model is charted without a page edit, while hidd
   // identity. Every fixture row uses the reviewed content-free shape.
   const row = (id, label, provider = "openai_codex", allowanceTrack = "primary") => ({ id, label, provider, allowanceTrack });
   const { charted, known } = publicAllowanceModels([
-    row("gpt-5.5", "GPT-5.5"),
-    row("gpt-6-astra", "GPT-6 Astra (catalog label)"),
-    row("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ...REVIEWED_MODEL_CATALOG.map(model => model.id === "gpt-6-astra"
+      ? { ...model, label: "GPT-6 Astra (catalog label)" }
+      : model),
     row("gpt-7-nova", "GPT-7 Nova"),
     row("gpt-7-spark", "GPT-7 Spark", "openai_codex", "spark"),
     row("claude-opus-9", "Claude Opus 9", "anthropic_claude_code"),
   ]);
   assert.deepEqual(charted.map(model => model.modelId),
     [...PUBLIC_ALLOWANCE_MODEL_CONFIG.map(model => model.modelId), "gpt-7-nova"]);
-  assert.equal(charted[0].label, "GPT-6 Astra", "the roster keeps its own label");
+  assert.equal(charted.find(model => model.modelId === "gpt-6-astra").label,
+    "GPT-6 Astra", "the roster keeps its own label");
   assert.deepEqual(charted.at(-1), { modelId: "gpt-7-nova", label: "GPT-7 Nova" }, "charted, but not pinned");
   assert.ok(known.has("gpt-5.5"), "a hidden model's tuples stay valid on the wire");
   assert.equal(charted.some(model => model.modelId === "gpt-5.5"), false);
   for (const id of ["gpt-7-spark", "claude-opus-9"]) assert.equal(known.has(id), false, id);
 });
 
+
+test("Astra 6.3 and the restricted configurations follow current public allowance evidence", () => {
+  const astra = { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", family: "astra", order: 6 };
+  const legal = { id: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", family: "astra", order: 7 };
+  const healthcare = { id: "gpt-6.3-astra-healthcare", label: "GPT-6.3 Astra Healthcare", family: "astra", order: 8 };
+  const chart = payload => {
+    const normalized = normalizeCommunityDailySeries(payload, { nowMs: NOW });
+    return buildCommunityAllowanceChartModel(normalized, { view: "models" });
+  };
+  const missing = addTuples(addTuples(v13Fixture(), astra.id, 1), legal.id, 1);
+  assert.ok(chart(missing).cardSeries.every(model => ![astra.id, legal.id].includes(model.key)));
+  const emptyLegal = addTuples(v13Fixture([...SIX_MODEL_BLOCK, astra, legal]), astra.id, 1);
+  assert.ok(chart(emptyLegal).legendSeries.some(model => model.key === astra.id));
+  assert.ok(chart(emptyLegal).cardSeries.every(model => model.key !== legal.id));
+  const observedLegal = addTuples(emptyLegal, legal.id, 1);
+  assert.ok(chart(observedLegal).dots.some(dot => dot.seriesKey === legal.id));
+  const unpriced = v13Fixture([...SIX_MODEL_BLOCK, healthcare]);
+  assert.equal(normalizeCommunityDailySeries(unpriced, { nowMs: NOW }).breakdowns.modelMetadata, "rejected");
+  assert.ok(chart(unpriced).cardSeries.every(model => model.key !== healthcare.id));
+  assert.equal(normalizeCommunityDailySeries(addTuples(unpriced, healthcare.id, 1), { nowMs: NOW }).breakdowns, null);
+});
 
 function v14Fixture(block = SIX_MODEL_BLOCK) {
   const payload = v13Fixture(block);

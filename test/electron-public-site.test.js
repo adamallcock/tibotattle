@@ -104,8 +104,12 @@ test('the coordinated site uses the exact tagged catalog and ordinary releases k
   const publicMirror = join(root, MODEL_CATALOG_BROWSER_MIRROR_PATH);
   const sourceDirectory = join(root, 'packages/telemetry-contract/src');
   const publicDirectory = join(root, 'apps/web/public');
+  const testDirectory = join(root, 'apps/web/test');
+  const coordinatedTests = ['public-allowance-views.test.mjs', 'telemetry-shared-parity.test.mjs'];
   await Promise.all([mkdir(sourceDirectory, { recursive: true }), mkdir(publicDirectory, { recursive: true }),
-    mkdir(join(root, 'config')), mkdir(join(root, '.release-build/public-release-site'), { recursive: true })]);
+    mkdir(testDirectory, { recursive: true }), mkdir(join(root, 'config')),
+    mkdir(join(root, '.release-build/public-release-site'), { recursive: true })]);
+  await Promise.all(coordinatedTests.map(name => writeFile(join(testDirectory, name), '// baseline fixture\n')));
   await writeFile(join(root, '.gitignore'), '.release-build/\n');
   const docs = join(publicDirectory, 'docs.html');
   await writeFile(docs, '<h1>Release guide</h1>\n');
@@ -133,10 +137,25 @@ test('the coordinated site uses the exact tagged catalog and ordinary releases k
   }) + '\n');
   await writeFile(publicMirror, mirror);
   assert.ok(mirror.includes('GPT-6.3 Astra'));
+  await Promise.all(coordinatedTests.map(name => writeFile(join(testDirectory, name), '// updated fixture\n')));
   run('add', '.');
   run('commit', '-qm', 'Site advances the tagged public model vocabulary');
   assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit }), /unsupported path/u);
   const scope = inspectWebReleaseScope({ repositoryRoot: root, baseCommit, coordinatedModelRelease: true });
+  for (const name of coordinatedTests) {
+    assert.ok(scope.changes.some(change => change.path === `apps/web/test/${name}`));
+  }
+  await writeFile(join(testDirectory, 'telemetry-shared-parity.test.mjs'), '// ordinary release fixture\n');
+  run('commit', '-qam', 'Ordinary release cannot admit parity changes');
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit: scope.sourceCommit }),
+    /unsupported path: apps\/web\/test\/telemetry-shared-parity.test.mjs/u);
+  run('switch', '--detach', '-q', scope.sourceCommit);
+  await writeFile(join(testDirectory, 'unrelated.test.mjs'), '// unrelated test fixture\n');
+  run('add', '.');
+  run('commit', '-qm', 'Coordinated release cannot admit unrelated browser tests');
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit, coordinatedModelRelease: true }),
+    /unsupported path: apps\/web\/test\/unrelated.test.mjs/u);
+  run('switch', '--detach', '-q', scope.sourceCommit);
   const release = await readPublishedElectronSiteRelease({
     ...product.options,
     verifyPublishedInstaller: async ({ expectedBytes, expectedSha256 }) =>
