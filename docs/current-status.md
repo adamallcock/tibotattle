@@ -1,33 +1,59 @@
 ---
 title: Current product and release status
-date: 2026-11-27
+date: 2026-12-12
 type: status
 status: current
-source_commit: a8a650092ca371db9df54279b86c34b947636909
-observation_date: 2026-11-27
+source_commit: fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5
+observation_date: 2026-12-12
 ---
 
 # Current product and release status
 
-TiboTattle 0.1.31 was published on November 27, 2026 at **02:10:14 UTC**
+TiboTattle 0.1.32 was published on December 12, 2026 at **01:01:18 UTC**
 for macOS Apple silicon, macOS Intel, Windows x64 and Linux x86_64. It
 was the latest GitHub release at independent readback.
-[Published release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.31) ·
-[Release notes](../release-notes/0.1.31.md) ·
-[Platform qualification](./reference/platform-support.md#0131-artifact-qualification)
+[Published release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32) ·
+[Release notes](../release-notes/0.1.32.md) ·
+[Platform qualification](./reference/platform-support.md#0132-artifact-qualification)
 
-## 0.1.32 source candidate
+## 0.1.32 release record
 
-The December 11, 2026 candidate adds GPT-6.3 Astra and GPT-6.3 Astra Healthcare
-recognition to local Codex usage, Model performance and exports. It adds
-event-date API-equivalent pricing and Standard/Fast included-allowance
-comparison for GPT-6.3 Astra. **Update local usage** can recover both exact
-model identities when the source logs are still available.
-[Candidate notes](../release-notes/0.1.32.md)
+Version 0.1.32 recognizes GPT-6.3 Astra and GPT-6.3 Astra Healthcare in local
+Codex usage, Model performance and exports. It adds event-date API-equivalent
+pricing and a Standard/Fast included-allowance comparison for GPT-6.3 Astra.
+**Update local usage** can recover both model identities from retained logs.
+[Release notes](../release-notes/0.1.32.md)
 
-The candidate uses provenance build `2026121101` and macOS bundle version
-`1040`. Signed artifacts, installed qualification and publication are
-pending for this candidate.
+The immutable release binds the four installers to application source
+`fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5` and packaging build `2026121101`.
+Independent public verification matched all 20 assets. The manifest SHA-256
+is `7253c882b48cb35d9ddf840dfd9800f09adeaf930332b998f53681ff2683efb1`.
+[Publication receipt](./receipts/2026-12-12-v0-1-32-release-publication.md) ·
+[Versioned release manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.32/release-manifest.json)
+
+All four stable Electron feeds and both native Sparkle appcasts matched their
+published assets. Homebrew audit, install and uninstall passed natively on
+both Mac architectures, and the public cask hashes matched both published DMGs.
+[Stable updater feed receipt](./receipts/2026-12-12-v0-1-32-release-publication.md#stable-updater-feeds) ·
+[Homebrew receipt](./receipts/2026-12-12-v0-1-32-release-publication.md#homebrew)
+
+Both Mac architectures passed production native Sparkle upgrades from 0.1.18
+and Electron upgrades from 0.1.31. The normal dashboard refresh after the
+Electron upgrade and cold restart indexed new synthetic activity. A repeat
+refresh kept the same generation and added no duplicate observations.
+[Installed Mac update evidence](./receipts/2026-12-12-v0-1-32-release-publication.md#installed-mac-updates)
+
+The website served 0.1.32 at 100% of edge traffic. Readback verified the
+38-file inventory and four exact installer downloads. Desktop and mobile
+Chrome checks covered all platform tabs and the versioned verification
+guide. Production routing and the healthy GCP origin were preserved.
+[Website release receipt](./receipts/2026-12-12-v0-1-32-release-publication.md#website-downloads) ·
+[Website source review](https://github.com/adamallcock/tibotattle/pull/330)
+
+The separate GCP origin rollout enabled kernel 31 and pricing registry v0.12
+on December 11. Fresh public reads matched the existing 442 daily payloads
+and retained allowance values.
+[Hosted pricing rollout](./receipts/2026-12-12-v0-1-32-release-publication.md#hosted-pricing-kernel)
 
 ## 0.1.31 release record
 
