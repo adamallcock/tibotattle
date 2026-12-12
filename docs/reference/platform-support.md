@@ -7,12 +7,46 @@ status: maintained
 
 # Platform support and qualification
 
-[TiboTattle 0.1.31](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.31)
+[TiboTattle 0.1.32](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32)
 ships Electron installers for macOS Apple silicon, macOS Intel, Windows x64 and
 Linux x86_64. [Current status](../current-status.md) ·
-[0.1.31 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.31/release-manifest.json)
+[0.1.32 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.32/release-manifest.json)
 
 ## Status matrix
+
+### 0.1.32 artifact qualification
+
+The four tested installers bind to application source
+`fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5` and packaging build `2026121101`.
+Both Mac installers use bundle version `1040`.
+
+| Platform | Tested distribution | Proven final-artifact boundary | Qualification limits |
+|---|---|---|---|
+| macOS 14+ arm64 | 0.1.32 Apple silicon DMG | Developer ID, hardened runtime, notarization, stapling and Gatekeeper verified. [Clean install](https://github.com/adamallcock/tibotattle/actions/runs/48907051509), [isolated native Sparkle upgrade](https://github.com/adamallcock/tibotattle/actions/runs/48907051424) and [named Keychain scenarios](https://github.com/adamallcock/tibotattle/actions/runs/48907051409) passed. | Credential continuity covers the named modern, invalid and locked fixtures on Apple silicon. |
+| macOS 14+ x86_64 | 0.1.32 Intel DMG | Developer ID, hardened runtime, notarization, stapling and Gatekeeper verified. [Clean install](https://github.com/adamallcock/tibotattle/actions/runs/48907388617) and [isolated native Sparkle upgrade](https://github.com/adamallcock/tibotattle/actions/runs/48907388864) passed. | Existing Keychain scenarios remain unqualified on Intel. |
+| Windows x64 | 0.1.32 NSIS installer | [Authenticode, timestamp and clean install](https://github.com/adamallcock/tibotattle/actions/runs/48905686901) passed. [Signed NSIS replacement from 0.1.31](https://github.com/adamallcock/tibotattle/actions/runs/48907152765) retained synthetic history, settings and opt-out through two successor launches. | Automatic updater replacement, credential continuity, hosted enrollment and notifications remain unqualified by this run. |
+| Linux x86_64 | 0.1.32 AppImage | [AppImage package and extracted runtime](https://github.com/adamallcock/tibotattle/actions/runs/48905687184) and [native Xvfb/FUSE lifecycle](https://github.com/adamallcock/tibotattle/actions/runs/48906194654) passed. The lifecycle verified mismatched checksum refusal and exact 0.1.31 replacement through the AppImage updater, including restart, retained settings and credentials, and host cleanup. | The disposable Ubuntu runner used an isolated feed. Physical desktop behavior and production-feed installed replacement remain unqualified. |
+
+The [publication receipt](../receipts/2026-12-12-v0-1-32-release-publication.md#release-qualification)
+describes the separate synthetic replay using verified bytes from both signed
+Mac ASARs.
+
+Both production Sparkle updates from signed native 0.1.18 passed through the
+retained feeds. The updater installed and relaunched the exact signed 0.1.32
+app, migrated native state, and preserved retained rows, preferences,
+device salt and opt-out through restart. Intel passed on a fresh run with
+byte-identical inputs after the first run stopped at its process-identity check.
+[Apple silicon production Sparkle update](https://github.com/adamallcock/tibotattle/actions/runs/48913559118) ·
+[Initial Intel attempt](https://github.com/adamallcock/tibotattle/actions/runs/48913685336) ·
+[Intel production Sparkle retry](https://github.com/adamallcock/tibotattle/actions/runs/48914201603)
+
+Both production Electron updates from 0.1.31 passed through the stable feeds.
+The updater relaunched the exact signed successor and preserved the retained
+state through cold restart. The normal dashboard refresh indexed new
+synthetic activity once, and a repeat refresh kept the generation without
+duplicate usage or quota observations.
+[Apple silicon production Electron update](https://github.com/adamallcock/tibotattle/actions/runs/48913166527) ·
+[Intel production Electron update](https://github.com/adamallcock/tibotattle/actions/runs/48913196621)
 
 ### 0.1.31 artifact qualification
 
