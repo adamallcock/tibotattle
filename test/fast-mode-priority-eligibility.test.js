@@ -62,8 +62,8 @@ test("every shipped Priority card and reviewed alias equals the event-weighted S
       checked += 1;
     }
   }
-  assert.equal(checked, 40);
-  assert.equal(FAST_MODE_MODEL_FAMILY_KEYS.length, 24);
+  assert.equal(checked, 42);
+  assert.equal(FAST_MODE_MODEL_FAMILY_KEYS.length, 25);
   assert.equal(Math.max(...Object.values(FAST_MODE_QUOTA_MULTIPLIERS)), 2.5);
 });
 
