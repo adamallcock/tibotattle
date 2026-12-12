@@ -322,6 +322,9 @@ export function planWeeklyApiEquivalentUsd(referenceUsd, planType, normalization
 // Roster models keep a card while they have no estimate, except the ones in
 // PUBLIC_ALLOWANCE_ROSTER_UNTIL_PUBLISHED below.
 const PUBLIC_ALLOWANCE_ROSTER = Object.freeze([
+  ["gpt-6.3-astra", "GPT-6.3 Astra"],
+  ["gpt-6.2-astra", "GPT-6.2 Astra"],
+  ["gpt-6.2-sol", "GPT-6.2 Sol"],
   ["gpt-6-astra", "GPT-6 Astra"],
   ["gpt-6.1-sol", "GPT-6.1 Sol"],
   ["gpt-6-sol", "GPT-6 Sol"],
@@ -341,13 +344,14 @@ const PUBLIC_ALLOWANCE_ROSTER_IDS = new Set(PUBLIC_ALLOWANCE_ROSTER.map(([modelI
 // A named model follows the block's order. v1.0 and v1.1 cannot carry a block,
 // so held-back models keep their roster slots and stay known: a producer
 // publishes tuples only for models in its own reviewed catalog.
-const PUBLIC_ALLOWANCE_ROSTER_UNTIL_PUBLISHED = new Set(["gpt-6.1-sol", "gpt-6.1-terra"]);
+const PUBLIC_ALLOWANCE_ROSTER_UNTIL_PUBLISHED = new Set([
+  "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+]);
 // The owner chose a selected comparison, not the whole historical vocabulary
 // (2d6cfbc8, "six requested public allowance models"): older generations stay
 // off the page. That choice is this explicit list, taken from the OpenAI
-// release-line catalog reviewed-model-catalog-2026-09-29.1. It covers every
-// primary id in the catalog this tree ships (reviewed-model-catalog-2026-09-23.1),
-// so with that catalog the charted list is exactly the roster. Unlike d43c8f92,
+// release-line catalog reviewed-model-catalog-2026-09-29.1. The selected
+// primary IDs are represented by the roster. Unlike d43c8f92,
 // which charts only its hand-picked roster, a primary model that a later catalog
 // adds and that is not on this list is charted as soon as the server publishes
 // an estimate for it, with no page edit (owner round 5: shown once the catalog
@@ -360,7 +364,11 @@ const PUBLIC_ALLOWANCE_HIDDEN_IDS = Object.freeze([
   "gpt-5.2-codex", "gpt-5.2-pro", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano",
   "gpt-5.4-pro", "gpt-5.5", "gpt-5.5-codex", "gpt-5.5-pro", "gpt-5.6-sol-wm", "o1", "o1-pro",
   "o3", "o3-mini", "o3-pro", "o4-mini", "gpt-6.1-astra",
+  // Restricted configurations appear only with both published metadata and an estimate.
+  "gpt-6.2-astra-law",
 ]);
+// Healthcare has no reviewed API rates for an API-equivalent fit.
+const PUBLIC_ALLOWANCE_WITHOUT_PRICE = new Set(["gpt-6.3-astra-healthcare"]);
 
 /**
  * The models a build can name for the public comparison, from a reviewed catalog.
@@ -372,7 +380,7 @@ const PUBLIC_ALLOWANCE_HIDDEN_IDS = Object.freeze([
  */
 export function publicAllowanceModels(catalog = REVIEWED_MODEL_CATALOG) {
   const primary = catalog.filter(model => model.provider === "openai_codex"
-    && model.allowanceTrack === "primary");
+    && model.allowanceTrack === "primary" && !PUBLIC_ALLOWANCE_WITHOUT_PRICE.has(model.id));
   const hidden = new Set(PUBLIC_ALLOWANCE_HIDDEN_IDS);
   const charted = Object.freeze([
     ...PUBLIC_ALLOWANCE_ROSTER.map(([modelId, label]) => Object.freeze({
@@ -410,7 +418,8 @@ const PUBLIC_MODEL_ORDER_MAX = 9999;
 // (a separate allowance track, or another provider). A metadata block cannot
 // promote them; the catalog's own classification wins.
 const PUBLIC_MODEL_CATALOG_EXCLUDED_IDS = new Set(REVIEWED_MODEL_CATALOG
-  .filter(model => model.provider !== "openai_codex" || model.allowanceTrack !== "primary")
+  .filter(model => model.provider !== "openai_codex" || model.allowanceTrack !== "primary"
+    || PUBLIC_ALLOWANCE_WITHOUT_PRICE.has(model.id))
   .map(model => model.id));
 const exactObject = (value, keys) => value !== null && typeof value === "object"
   && !Array.isArray(value) && Object.keys(value).length === keys.length

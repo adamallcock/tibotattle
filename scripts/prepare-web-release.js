@@ -11,6 +11,7 @@ import {
   WEB_RELEASE_OUTPUT_DIRECTORY,
   writeWebReleaseReceipt,
   readInstallerOnlyWebProof,
+  readCoordinatedModelReleaseManifest,
   preflightInstallerOnlyWebProof,
 } from "./web-release-lane.js";
 
@@ -24,6 +25,7 @@ function usage() {
     "    --output /absolute/repository/.release-build/public-release-site --replace \\",
     "    <product:release-site arguments>",
     "    Installer-only: add --installer-only-proof ABSOLUTE_JSON --installer-only-proof-sha256 SHA256 before --.",
+    "    Coordinated product catalog: add --coordinated-model-release before -- and select the published Electron manifest.",
   ].join("\n");
 }
 
@@ -39,6 +41,10 @@ export function parsePrepareWebReleaseArgs(argv) {
     const arg = control[index];
     if (arg === "--replace-receipt") {
       parsed.replaceReceipt = true;
+      continue;
+    }
+    if (arg === "--coordinated-model-release") {
+      parsed.coordinatedModelRelease = true;
       continue;
     }
     if (!["--base", "--receipt", "--installer-only-proof", "--installer-only-proof-sha256"].includes(arg)) {
@@ -97,6 +103,7 @@ export async function prepareWebRelease({
   receiptPath = null,
   replaceReceipt = false,
   installerOnlyProof = null,
+  coordinatedModelRelease = false,
   build = buildPublicReleaseSite,
   git,
 }) {
@@ -104,10 +111,15 @@ export async function prepareWebRelease({
   if (installerOnlyProof !== null && build !== buildPublicReleaseSite) {
     throw new TypeError("Installer-only preparation requires the maintained builder and its HTTPS installer verification.");
   }
+  if (coordinatedModelRelease && (build !== buildPublicReleaseSite
+      || rawBuildArgs.electronPublicationPlan || typeof rawBuildArgs.electronPublishedManifest !== "string")) {
+    throw new TypeError("A coordinated model release requires the maintained builder and the published Electron manifest.");
+  }
   const scope = inspectWebReleaseScope({
     repositoryRoot: repository,
     baseCommit,
     installerOnly: installerOnlyProof !== null,
+    coordinatedModelRelease,
     git,
   });
   assertPreparedBuildArguments(repository, rawBuildArgs);
@@ -119,6 +131,9 @@ export async function prepareWebRelease({
   if (installerOnlyProof !== null) {
     await preflightInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: installerOnlyProof, ...(git ? { git } : {}) });
   }
+  const coordinatedModelManifest = coordinatedModelRelease
+    ? await readCoordinatedModelReleaseManifest(rawBuildArgs.electronPublishedManifest, rawBuildArgs.electronPublishedManifestSha256)
+    : null;
   const result = await build(rawBuildArgs);
   const receipt = await writeWebReleaseReceipt({
     repositoryRoot: repository,
@@ -127,6 +142,7 @@ export async function prepareWebRelease({
     ...(git ? { git } : {}),
     replace: replaceReceipt,
     installerOnlyProof,
+    coordinatedModelManifest,
   });
   return Object.freeze({ ...result, scope, receipt });
 }
@@ -141,6 +157,7 @@ async function main() {
       baseCommit: parsed.baseCommit,
       rawBuildArgs,
       installerOnlyProof,
+      coordinatedModelRelease: parsed.coordinatedModelRelease,
       ...(parsed.receipt ? { receiptPath: resolve(parsed.receipt) } : {}),
       replaceReceipt: parsed.replaceReceipt,
     });

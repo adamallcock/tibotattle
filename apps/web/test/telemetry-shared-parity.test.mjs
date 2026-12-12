@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   mkdtemp,
   readFile,
@@ -7,16 +8,19 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import * as canonicalTelemetry
   from "../../../packages/telemetry-contract/index.js";
 import {
+  COORDINATED_PUBLIC_CATALOG_PATH,
   TELEMETRY_BROWSER_MIRROR_FILE,
   PUBLIC_MODEL_BROWSER_MIRROR_FILE,
   buildPublicModelCatalogMirror,
   buildTelemetryBrowserMirror,
   checkTelemetryBrowserMirror,
+  readCoordinatedPublicCatalogProjection,
   readVerifiedTelemetryBrowserMirror,
   verifyTelemetryBrowserMirrorSource,
   writeTelemetryBrowserMirror,
@@ -196,12 +200,29 @@ test("the browser telemetry mirror verifier returns a frozen captured string rec
 });
 
 test("the public model mirror contains only the canonical identity vocabulary", async () => {
+  const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const descriptorText = await readFile(join(repositoryRoot, COORDINATED_PUBLIC_CATALOG_PATH), "utf8")
+    .catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
   const text = await readFile(PUBLIC_MODEL_BROWSER_MIRROR_FILE, "utf8");
-  assert.equal(text, await buildPublicModelCatalogMirror());
+  let canonicalCatalog = canonicalTelemetry.REVIEWED_MODEL_CATALOG;
+  if (descriptorText === null) {
+    assert.equal(text, await buildPublicModelCatalogMirror());
+  } else {
+    const projection = readCoordinatedPublicCatalogProjection({ repositoryRoot, descriptorText });
+    assert.equal(text, projection.sourceText);
+    const taggedSource = execFileSync("/usr/bin/git", [
+      "-C", repositoryRoot, "show", `${projection.sourceCommit}:packages/telemetry-contract/src/model-catalog.js`,
+    ], { maxBuffer: 512 * 1024 });
+    const taggedCatalog = await import(`data:text/javascript;base64,${taggedSource.toString("base64")}`);
+    canonicalCatalog = taggedCatalog.REVIEWED_MODEL_CATALOG;
+  }
   assert.ok(Buffer.byteLength(text) < 10 * 1024);
   assert.doesNotMatch(text, /admin-model-history|ADMIN_MODEL|validateTelemetry|participant_id|contribution|envelope/iu);
   const module = await import("../public/model-catalog.generated.js");
-  assert.deepEqual(module.REVIEWED_MODEL_CATALOG, canonicalTelemetry.REVIEWED_MODEL_CATALOG);
+  assert.deepEqual(module.REVIEWED_MODEL_CATALOG, canonicalCatalog);
   assert.equal(module.reviewedModelIdentity("raw-private-model"), null);
 });
 

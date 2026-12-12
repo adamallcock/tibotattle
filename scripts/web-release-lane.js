@@ -11,6 +11,8 @@ import { checkI18nBrowserMirror } from "./generate-i18n-browser-mirror.js";
 import {
   buildPublicModelCatalogMirror,
   buildTelemetryBrowserMirror,
+  COORDINATED_PUBLIC_CATALOG_PATH,
+  readCoordinatedPublicCatalogProjection,
   readVerifiedTelemetryBrowserMirror,
 } from "./generate-telemetry-browser-mirror.js";
 import {
@@ -58,6 +60,11 @@ export const TELEMETRY_SHARED_MIRROR_PATH =
 const MODEL_CATALOG_MIRROR_PATHS = Object.freeze([
   MODEL_CATALOG_BROWSER_MIRROR_PATH,
   TELEMETRY_SHARED_MIRROR_PATH,
+]);
+const COORDINATED_PUBLIC_CATALOG_CONTROL_PATHS = new Set([
+  COORDINATED_PUBLIC_CATALOG_PATH,
+  "apps/web/test/telemetry-shared-parity.test.mjs",
+  "scripts/generate-telemetry-browser-mirror.js",
 ]);
 const TELEMETRY_CANONICAL_SOURCE_PREFIX = "packages/telemetry-contract/src/";
 const MODEL_CATALOG_BASENAME = "model-catalog.js";
@@ -629,6 +636,7 @@ export function inspectWebReleaseScope({
   sourceCommit: sourceRef = "HEAD",
   git = runGit,
   installerOnly = false,
+  coordinatedModelRelease = false,
 }) {
   const root = resolve(repositoryRoot);
   ensureCleanCandidate(root, git);
@@ -652,13 +660,18 @@ export function inspectWebReleaseScope({
   if (changes.length === 0 && !installerOnly) {
     throw new Error("Web-only release candidate has no committed changes.");
   }
+  if (installerOnly && coordinatedModelRelease) {
+    throw new Error("Installer-only and coordinated model releases are mutually exclusive.");
+  }
   if (installerOnly && changes.some(change => change.status !== "M"
       || !INSTALLER_ONLY_CONTROL_PATHS.has(change.path))) {
     throw new Error("Installer-only release changed source outside its release controls.");
   }
+  const allowed = path => isAllowedWebReleasePath(path)
+    || (coordinatedModelRelease && COORDINATED_PUBLIC_CATALOG_CONTROL_PATHS.has(path));
   const unsupported = changes.find((change) =>
-    !isAllowedWebReleasePath(change.path)
-      || (change.from !== undefined && !isAllowedWebReleasePath(change.from)),
+    !allowed(change.path)
+      || (change.from !== undefined && !allowed(change.from)),
   );
   if (unsupported) {
     throw new Error(
@@ -671,9 +684,19 @@ export function inspectWebReleaseScope({
     change.from === undefined ? [change.path] : [change.path, change.from],
   ));
   assertCanonicalMirrorPairing(touchedPaths, I18N_CANONICAL_PATH, [I18N_BROWSER_MIRROR_PATH]);
-  assertCanonicalMirrorPairing(
-    touchedPaths, MODEL_CATALOG_CANONICAL_PATH, MODEL_CATALOG_MIRROR_PATHS,
-  );
+  if (coordinatedModelRelease) {
+    if (!changes.some(change => change.path === COORDINATED_PUBLIC_CATALOG_PATH && ["A", "M"].includes(change.status))
+        || !changes.some(change => change.path === MODEL_CATALOG_BROWSER_MIRROR_PATH && change.status === "M")
+        || touchedPaths.has(MODEL_CATALOG_CANONICAL_PATH) || touchedPaths.has(TELEMETRY_SHARED_MIRROR_PATH)) {
+      throw new Error("A coordinated model release requires its descriptor and public mirror only for the catalog change.");
+    }
+  } else {
+    if (MODEL_CATALOG_MIRROR_PATHS.some(path => touchedPaths.has(path))
+        && hasCoordinatedModelCatalog(root, baseCommit, git)) {
+      throw new Error("A retained coordinated public model catalog can advance only with another coordinated release.");
+    }
+    assertCanonicalMirrorPairing(touchedPaths, MODEL_CATALOG_CANONICAL_PATH, MODEL_CATALOG_MIRROR_PATHS);
+  }
   if (changes.some((change) => change.path === I18N_CANONICAL_PATH)) {
     assertI18nCatalogScope({ repositoryRoot: root, baseCommit, sourceCommit, git });
   }
@@ -761,6 +784,24 @@ function exactKeys(value, keys) {
     && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+function hasCoordinatedModelCatalog(repositoryRoot, commit, git) {
+  return git(repositoryRoot, ["ls-tree", "--name-only", commit, "--", COORDINATED_PUBLIC_CATALOG_PATH]).trim()
+    === COORDINATED_PUBLIC_CATALOG_PATH;
+}
+
+function verifiedCoordinatedCatalog({ repositoryRoot, sourceCommit, git }) {
+  if (!hasCoordinatedModelCatalog(repositoryRoot, sourceCommit, git)) return null;
+  const projected = readCoordinatedPublicCatalogProjection({
+    repositoryRoot,
+    descriptorText: blobAtCommit(repositoryRoot, sourceCommit, COORDINATED_PUBLIC_CATALOG_PATH, git),
+    git,
+  });
+  if (projected.sourceText !== blobAtCommit(repositoryRoot, sourceCommit, MODEL_CATALOG_BROWSER_MIRROR_PATH, git)) {
+    throw new Error("Coordinated public model catalog differs from the tagged product projection.");
+  }
+  return projected;
+}
+
 async function pinnedBytes(spec, maximumBytes = 512 * 1024) {
   if (!exactKeys(spec, ["path", "sha256"]) || !isAbsolute(spec.path ?? "")
       || !/^[a-f0-9]{64}$/u.test(spec.sha256 ?? "")) {
@@ -796,6 +837,70 @@ export async function readInstallerOnlyWebProof(path, digest) {
   const value = JSON.parse((await pinnedBytes({ path, sha256: digest })).toString("utf8"));
   if (!exactKeys(value, INSTALLER_ONLY_INPUT_KEYS)) throw new Error("Installer-only proof has unsupported fields.");
   return value;
+}
+
+export async function readCoordinatedModelReleaseManifest(path, digest) {
+  return (await pinnedBytes({ path, sha256: digest }, 128 * 1024)).toString("utf8");
+}
+
+/**
+ * Match the public mirror to the released product commit and the website's
+ * four verified downloads to that same release's canonical GitHub manifest.
+ * Receipt replay streams only the small manifest. The site builder streams
+ * each installer, and the typed asset stager independently pins all site bytes.
+ */
+export async function verifyWebReleaseCoordinatedModelCatalogProof({
+  repositoryRoot,
+  scope,
+  site,
+  releaseManifestText,
+  git = runGit,
+  verifyPublishedManifest = verifyPublishedInstallerRemote,
+}) {
+  const projection = verifiedCoordinatedCatalog({ repositoryRoot, sourceCommit: scope.sourceCommit, git });
+  const release = site.manifest.electronRelease;
+  const publicCatalogPath = MODEL_CATALOG_BROWSER_MIRROR_PATH.split("/").at(-1);
+  const sourceFile = site.manifest.source.files.find(({ path }) => path === publicCatalogPath);
+  const generatedFile = site.manifest.files?.find(({ path }) => path === publicCatalogPath);
+  if (projection === null || typeof releaseManifestText !== "string"
+      || Buffer.byteLength(releaseManifestText) > 128 * 1024
+      || sha256(releaseManifestText) !== projection.releaseManifestSha256
+      || release?.version !== projection.version || release?.publishedInstallersVerified !== true
+      || ![sourceFile, generatedFile].every(file => file?.sha256 === projection.sha256
+        && file.bytes === projection.byteLength)) {
+    throw new Error("Coordinated model release differs from its pinned catalog or publication evidence.");
+  }
+  const directory = await mkdtemp(join(tmpdir(), "web-coordinated-model-release-"));
+  try {
+    const manifestPath = join(directory, "release-manifest.json");
+    await writeFile(manifestPath, releaseManifestText, { flag: "wx", mode: 0o600 });
+    // Reconstruct the exact expected site metadata from the canonical asset.
+    // Publication evidence comes from the normal builder and the HTTPS read
+    // below, not this local metadata comparison.
+    const expected = await readPublishedElectronSiteRelease({
+      manifestPath,
+      approvedManifestSha256: projection.releaseManifestSha256,
+      buildNumber: release.buildNumber,
+      verifyPublishedInstaller: async ({ expectedBytes, expectedSha256 }) =>
+        ({ bytes: expectedBytes, sha256: expectedSha256 }),
+    });
+    if (expected.sourceRevision !== projection.sourceCommit
+        || ["version", "buildNumber", "publishedInstallersVerified", "verificationScope", "downloads"]
+          .some(key => JSON.stringify(expected[key]) !== JSON.stringify(release[key]))) {
+      throw new Error("Coordinated public catalog and site downloads refer to different product releases.");
+    }
+    const result = await verifyPublishedManifest({
+      installerUrl: `https://github.com/adamallcock/tibotattle/releases/download/${projection.tag}/release-manifest.json`,
+      expectedBytes: Buffer.byteLength(releaseManifestText),
+      expectedSha256: projection.releaseManifestSha256,
+    });
+    if (result.bytes !== Buffer.byteLength(releaseManifestText) || result.sha256 !== projection.releaseManifestSha256) {
+      throw new Error("Coordinated model release manifest does not match the public GitHub asset.");
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+  return Object.freeze({ sourceCommit: projection.sourceCommit, version: projection.version, sha256: projection.sha256 });
 }
 
 async function boundSiteBytes(directory, manifest) {
@@ -986,6 +1091,7 @@ export async function writeWebReleaseReceipt({
   replace = false,
   preparedAt = new Date().toISOString(),
   installerOnlyProof = null,
+  coordinatedModelManifest = null,
   git = runGit,
 }) {
   if (scope === null || typeof scope !== "object"
@@ -996,9 +1102,15 @@ export async function writeWebReleaseReceipt({
     throw new TypeError("Web-only release receipt requires a verified candidate scope.");
   }
   const repository = resolve(repositoryRoot);
+  if (installerOnlyProof !== null && coordinatedModelManifest !== null) {
+    throw new Error("Installer-only and coordinated model releases are mutually exclusive.");
+  }
   const target = assertReceiptPath(repository, receiptPath);
   await verifyWebReleaseI18nProof({ repositoryRoot: repository, scope, git });
-  await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+  if (coordinatedModelManifest === null) {
+    await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+    verifiedCoordinatedCatalog({ repositoryRoot: repository, sourceCommit: scope.sourceCommit, git });
+  }
   let existing = null;
   try {
     existing = await lstat(target);
@@ -1019,9 +1131,21 @@ export async function writeWebReleaseReceipt({
   }
   const installerOnly = installerOnlyProof === null ? null
     : await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: installerOnlyProof, site, git });
+  if (coordinatedModelManifest !== null) {
+    const actual = inspectWebReleaseScope({ repositoryRoot: repository, baseCommit: scope.baseCommit,
+      sourceCommit: scope.sourceCommit, coordinatedModelRelease: true, git });
+    if (actual.sha256 !== scope.sha256 || scope.sourceCommit !== resolveGitCommit(repository, "HEAD", "Coordinated model candidate", git)) {
+      throw new Error("Coordinated model release requires the exact checked-out candidate scope.");
+    }
+    await verifyWebReleaseCoordinatedModelCatalogProof({
+      repositoryRoot: repository, scope, site, releaseManifestText: coordinatedModelManifest, git,
+    });
+  }
   const receipt = {
     schemaVersion: WEB_RELEASE_RECEIPT_SCHEMA,
-    kind: installerOnly === null ? "web-only" : "installer-only",
+    kind: coordinatedModelManifest !== null ? "coordinated-model-release"
+      : installerOnly === null ? "web-only" : "installer-only",
+    ...(coordinatedModelManifest === null ? {} : { coordinatedModelManifest }),
     ...(installerOnly === null ? {} : { installerOnly }),
     preparedAt,
     baseCommit: scope.baseCommit,
@@ -1075,8 +1199,11 @@ export async function verifyWebReleaseReceipt({
   const repository = resolve(repositoryRoot);
   const target = assertReceiptPath(repository, receiptPath);
   const receipt = await readReceipt(target);
+  const coordinated = receipt?.kind === "coordinated-model-release";
   if (receipt?.schemaVersion !== WEB_RELEASE_RECEIPT_SCHEMA
-      || !["web-only", "installer-only"].includes(receipt.kind)
+      || !["web-only", "installer-only", "coordinated-model-release"].includes(receipt.kind)
+      || coordinated !== (typeof receipt.coordinatedModelManifest === "string")
+      || (!coordinated && receipt.coordinatedModelManifest !== undefined)
       || !PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN.test(receipt.baseCommit ?? "")
       || !PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN.test(receipt.sourceCommit ?? "")
       || !Array.isArray(receipt?.sourceDiff?.changes)
@@ -1091,6 +1218,7 @@ export async function verifyWebReleaseReceipt({
     baseCommit: receipt.baseCommit,
     sourceCommit: receipt.sourceCommit,
     installerOnly: receipt.kind === "installer-only",
+    coordinatedModelRelease: coordinated,
     git,
   });
   if (scope.sha256 !== receipt.sourceDiff.sha256
@@ -1098,7 +1226,10 @@ export async function verifyWebReleaseReceipt({
     throw new Error("Web-only release receipt no longer matches the candidate diff.");
   }
   await verifyWebReleaseI18nProof({ repositoryRoot: repository, scope, git });
-  await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+  if (!coordinated) {
+    await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+    verifiedCoordinatedCatalog({ repositoryRoot: repository, sourceCommit: scope.sourceCommit, git });
+  }
   const site = await releaseManifestForCandidate({
     repositoryRoot: repository,
   });
@@ -1110,5 +1241,10 @@ export async function verifyWebReleaseReceipt({
     if (!receipt.installerOnly?.generatorInputsSha256) throw new Error("Installer-only receipt is missing its proof.");
     await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: receipt.installerOnly, site, git });
   } else if (receipt.installerOnly !== undefined) throw new Error("Ordinary web release cannot carry installer-only proof.");
+  if (coordinated) {
+    await verifyWebReleaseCoordinatedModelCatalogProof({
+      repositoryRoot: repository, scope, site, releaseManifestText: receipt.coordinatedModelManifest, git,
+    });
+  }
   return Object.freeze({ receipt, scope, site });
 }

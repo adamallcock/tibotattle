@@ -1090,6 +1090,14 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
   execFileSync("/usr/bin/git", ["clone", "--quiet", "--no-hardlinks", repository, checkout]);
   git(checkout, ["config", "user.email", "test@example.invalid"]);
   git(checkout, ["config", "user.name", "Installer proof test"]);
+  // Snapshot the matching generator before making the predecessor. The
+  // installer-only candidate changes only the release controls copied below.
+  const generator = "scripts/generate-telemetry-browser-mirror.js";
+  await copyFile(join(repository, generator), join(checkout, generator));
+  git(checkout, ["add", generator]);
+  if (git(checkout, ["diff", "--cached", "--name-only"])) {
+    git(checkout, ["commit", "--quiet", "-m", "Synthetic deployed generator"]);
+  }
   // The receipt predecessor is a synthetic web-only change. The repository's
   // current HEAD may be an integration, desktop or backend commit and must not
   // decide whether this isolated installer-only proof fixture is admissible.
