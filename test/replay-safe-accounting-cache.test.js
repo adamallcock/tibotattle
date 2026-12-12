@@ -1334,7 +1334,7 @@ test("the same lineage-aware scan produces a bounded weekly calibration summary"
   assert.equal(fastCapacity.basis.unresolvedScenario, "unresolved_as_fast");
   assert.equal(
     standardCapacity.basis.multiplierRegistryRecordedAt,
-    "2026-11-21",
+    "2026-12-11",
   );
   assert.equal(
     standardCapacity.calibration.validation.selectedCostBasis,
