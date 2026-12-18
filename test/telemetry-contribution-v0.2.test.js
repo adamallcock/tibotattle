@@ -164,7 +164,7 @@ test("known account tracks survive account switches while unattributed usage sta
 
 test("the frozen v0.2 projection keeps later reviewed plans as unknown", async () => {
   const validate = await compiledContributionValidator();
-  for (const planType of ["promax", "sci", "sci_plus"]) {
+  for (const planType of ["promax", "sci", "sci_plus", "hc_consumption", "law", "finserv"]) {
     const source = bundle({
       quotaSnapshots: [{ ...quota(2), planType }],
       activityMarkers: [{ ...marker(3), planType }],

@@ -160,6 +160,27 @@
       "lifecycle": "active",
       "note": "Raw value and display name are verified in official openai/codex commit fea1d7f7d163521a868c344527da79ba0efc146d and installed ChatGPT-bundled codex-cli 0.164.0-alpha.11.1. Provider allowance capacity, multipliers and window semantics remain unverified; no personal-plan normalization is assigned.",
       "rawValue": "sci_plus"
+    },
+    {
+      "displayName": "Enterprise",
+      "firstReviewedOn": "2026-12-18",
+      "lifecycle": "active",
+      "note": "Distinct wire identity. The shared Enterprise display name supplies no evidence of entitlement, pricing or allowance equivalence.",
+      "rawValue": "hc_consumption"
+    },
+    {
+      "displayName": "Enterprise",
+      "firstReviewedOn": "2026-12-18",
+      "lifecycle": "active",
+      "note": "Distinct wire identity. The shared Enterprise display name supplies no evidence of entitlement, pricing or allowance equivalence.",
+      "rawValue": "law"
+    },
+    {
+      "displayName": "Enterprise",
+      "firstReviewedOn": "2026-12-18",
+      "lifecycle": "active",
+      "note": "Distinct wire identity. The shared Enterprise display name supplies no evidence of entitlement, pricing or allowance equivalence.",
+      "rawValue": "finserv"
     }
   ],
   "schemaVersion": "codex-contract-ledger-v0.1",
@@ -177,9 +198,9 @@
     "branch": "main",
     "path": "codex-rs/protocol/src/auth.rs",
     "repository": "openai/codex",
-    "reviewedOn": "2026-10-26",
-    "reviewedRevision": "fea1d7f7d163521a868c344527da79ba0efc146d",
-    "sourceSha256": "dcae6a282263f505572575703849ce71ae8ab3faef4f909ac57d5aee113ca6ea"
+    "reviewedOn": "2026-12-18",
+    "reviewedRevision": "0fc835be7b8dc3d381674ac11816ffc5c6010f17",
+    "sourceSha256": "3c088768c8cf4bbe52daf1415c2e072838a9d0cb675e24a129ae30fb320a3ff6"
   },
   "verifiedContracts": [
     {
@@ -211,6 +232,12 @@
       "planTypesSha256": "0d0382ec52c0294de5017d4e22b0f5a31393806d3c3fdb7aa5661e3bf7d43608",
       "verifiedOn": "2026-10-26",
       "version": "codex-cli 0.164.0-alpha.11.1"
+    },
+    {
+      "channel": "standalone_latest",
+      "planTypesSha256": "59e0cf3a5015bdabf929fa66329bb07b1f52224e0d20c3d4420c0e4e34dbc337",
+      "verifiedOn": "2026-12-18",
+      "version": "codex-cli 0.179.0"
     }
   ]
 }

@@ -98,8 +98,8 @@ test("provider plan normalization is bounded and never infers a Pro multiplier",
   assert.equal(normalizeProviderPlanType(null), "unknown");
 });
 
-test("scientific plan observations retain their identity without an inferred allowance", () => {
-  for (const planType of ["sci", "sci_plus"]) {
+test("later reviewed plan observations retain their identity without an inferred allowance", () => {
+  for (const planType of ["sci", "sci_plus", "hc_consumption", "law", "finserv"]) {
     const windows = canonicalRateLimitWindows({
       limit_id: "codex", plan_type: planType,
       primary: { used_percent: 12, window_minutes: 43_200, resets_at: 1_785_456_360 },

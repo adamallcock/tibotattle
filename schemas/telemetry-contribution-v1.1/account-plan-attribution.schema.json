@@ -58,7 +58,10 @@
         "edu_pro",
         "unknown",
         "sci",
-        "sci_plus"
+        "sci_plus",
+        "hc_consumption",
+        "law",
+        "finserv"
       ]
     },
     "planEraId": {
@@ -141,7 +144,10 @@
               "edu_plus",
               "edu_pro",
               "sci",
-              "sci_plus"
+              "sci_plus",
+              "hc_consumption",
+              "law",
+              "finserv"
             ]
           }
         }

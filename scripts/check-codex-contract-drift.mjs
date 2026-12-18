@@ -464,32 +464,14 @@ export function compareProductPlanRegistry(
   return { issues, ok: issues.length === 0 };
 }
 
-function findRustFunctionBody(source, functionName) {
-  const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const signature = new RegExp(
-    `\\b(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?fn\\s+${escapedName}\\s*\\(`,
-    "u",
-  );
-  const match = signature.exec(source);
-  if (!match) {
-    fail(
-      "CODEX_SOURCE_UNSUPPORTED",
-      `Could not find KnownPlan::${functionName}() in the upstream source`,
-    );
-  }
-  const openingBrace = source.indexOf("{", match.index + match[0].length);
-  if (openingBrace < 0) {
-    fail(
-      "CODEX_SOURCE_UNSUPPORTED",
-      `Could not find the body of KnownPlan::${functionName}()`,
-    );
-  }
-
+function rustBlock(source, signature, label) {
+  let openingBrace = null;
+  let body = null;
   let depth = 0;
   let state = "code";
   let blockCommentDepth = 0;
   let rawStringTerminator = null;
-  for (let index = openingBrace; index < source.length; index += 1) {
+  for (let index = 0; index < source.length; index += 1) {
     const character = source[index];
     const next = source[index + 1];
     if (state === "line_comment") {
@@ -540,6 +522,8 @@ function findRustFunctionBody(source, functionName) {
       continue;
     }
     if (character === "'") {
+      // A return type such as &'static str contains a lifetime, not a character.
+      if (/^[A-Za-z_]/u.test(next) && source[index + 2] !== "'") continue;
       state = "character";
       continue;
     }
@@ -553,19 +537,36 @@ function findRustFunctionBody(source, functionName) {
         continue;
       }
     }
+    // Only a direct declaration in the enclosing scope can provide evidence.
+    if (depth === 0) {
+      signature.lastIndex = index;
+      if (signature.test(source)) {
+        if (body !== null) fail("CODEX_SOURCE_UNSUPPORTED", `Duplicate ${label} block`);
+        openingBrace = signature.lastIndex - 1;
+        index = openingBrace;
+        depth = 1;
+        continue;
+      }
+    }
     if (character === "{") {
       depth += 1;
       continue;
     }
     if (character === "}") {
       depth -= 1;
-      if (depth === 0) return source.slice(openingBrace + 1, index);
       if (depth < 0) break;
+      if (depth === 0 && openingBrace !== null) {
+        body = source.slice(openingBrace + 1, index);
+        openingBrace = null;
+      }
     }
+  }
+  if (depth === 0 && body !== null && (state === "code" || state === "line_comment")) {
+    return body;
   }
   fail(
     "CODEX_SOURCE_UNSUPPORTED",
-    `Could not parse the body of KnownPlan::${functionName}()`,
+    `Could not parse the body of ${label}`,
   );
 }
 
@@ -583,18 +584,43 @@ function decodeRustString(value, functionName) {
 }
 
 function parseKnownPlanMethod(source, functionName) {
-  const body = findRustFunctionBody(source, functionName);
-  const armPattern = /(?:Self|KnownPlan)::([A-Za-z][A-Za-z0-9_]*)(?:\s*\([^)]*\)|\s*\{[^}]*\})?\s*=>\s*"((?:\\.|[^"\\])*)"/gu;
+  const signature = new RegExp(
+    String.raw`\b(?:pub\s+)?(?:const\s+)?fn\s+${functionName}\s*\(\s*self\s*\)\s*->\s*&'static\s+str\s*\{`,
+    "uy",
+  );
+  const body = rustBlock(source, signature, `KnownPlan::${functionName}()`);
+  const match = /^\s*match\s+self\s*\{([\s\S]*)\}\s*$/u.exec(body);
+  if (!match) fail("CODEX_SOURCE_UNSUPPORTED", "Expected a single match on self");
+
+  // Sticky matching requires the entire arm list to be understood. Never skip
+  // a guard, fallback or computed value to resume at a later variant.
+  const arms = match[1].trim();
+  const variant = /\s*(?:Self|KnownPlan)::([A-Za-z][A-Za-z0-9_]*)\s*/uy;
+  const literal = /=>\s*"((?:\\["\\]|[^"\\\r\n])*)"\s*(?:,\s*|$)/uy;
   const values = new Map();
-  for (const match of body.matchAll(armPattern)) {
-    const variant = match[1];
-    if (values.has(variant)) {
-      fail(
-        "CODEX_SOURCE_UNSUPPORTED",
-        `KnownPlan::${functionName}() repeats variant ${variant}`,
-      );
+  let offset = 0;
+  while (offset < arms.length) {
+    const alternatives = [];
+    for (;;) {
+      variant.lastIndex = offset;
+      const token = variant.exec(arms);
+      if (!token) fail("CODEX_SOURCE_UNSUPPORTED", "Expected a KnownPlan variant");
+      alternatives.push(token[1]);
+      offset = variant.lastIndex;
+      if (arms[offset] !== "|") break;
+      offset += 1;
     }
-    values.set(variant, decodeRustString(match[2], functionName));
+    literal.lastIndex = offset;
+    const result = literal.exec(arms);
+    if (!result) fail("CODEX_SOURCE_UNSUPPORTED", "Expected a string literal match arm");
+    offset = literal.lastIndex;
+    const value = decodeRustString(result[1], functionName);
+    for (const name of alternatives) {
+      if (values.has(name)) {
+        fail("CODEX_SOURCE_UNSUPPORTED", `KnownPlan::${functionName}() repeats variant ${name}`);
+      }
+      values.set(name, value);
+    }
   }
   if (values.size === 0) {
     fail(
@@ -612,11 +638,12 @@ export function parseKnownPlanSource(source) {
       `Upstream source must be UTF-8 text no larger than ${MAX_SOURCE_BYTES} bytes`,
     );
   }
-  const rawValues = parseKnownPlanMethod(source, "raw_value");
-  const displayNames = parseKnownPlanMethod(source, "display_name");
+  const impl = rustBlock(source, /\bimpl\s+KnownPlan\s*\{/uy, "impl KnownPlan");
+  const rawValues = parseKnownPlanMethod(impl, "raw_value");
+  const displayNames = parseKnownPlanMethod(impl, "display_name");
   const pairs = [];
   for (const [variant, rawValue] of rawValues) {
-    if (!PLAN_VALUE_RE.test(rawValue)) {
+    if (!PLAN_VALUE_RE.test(rawValue) || rawValue === "unknown") {
       fail(
         "CODEX_SOURCE_UNSUPPORTED",
         `KnownPlan::raw_value() returned unsupported value for ${variant}`,
@@ -630,7 +657,7 @@ export function parseKnownPlanSource(source) {
       );
     }
     requireBoundedString(displayName, `display name for ${rawValue}`, { maxLength: 100 });
-    if (rawValue !== "unknown") pairs.push({ displayName, rawValue, variant });
+    pairs.push({ displayName, rawValue, variant });
   }
   for (const variant of displayNames.keys()) {
     if (!rawValues.has(variant)) {
@@ -715,39 +742,14 @@ export function parsePlanTypeScript(source) {
       `PlanType.ts must be UTF-8 text no larger than ${MAX_GENERATED_FILE_BYTES} bytes`,
     );
   }
-  const declaration = source.match(/export\s+type\s+PlanType\s*=\s*([\s\S]*?);/u);
+  const withoutHeader = source.replace(/^(?:\s*\/\/[^\r\n]*\r?\n)*/u, "").trim();
+  const declaration = withoutHeader.match(
+    /^export\s+type\s+PlanType\s*=\s*("[a-z0-9_]+"(?:\s*\|\s*"[a-z0-9_]+")*)\s*;$/u,
+  );
   if (!declaration) {
-    fail("CODEX_SCHEMA_INVALID", "Generated schema does not declare PlanType");
+    fail("CODEX_SCHEMA_INVALID", "Generated PlanType must be a union of string literals");
   }
-  const planTypes = [];
-  const literalPattern = /"((?:\\.|[^"\\])*)"/gu;
-  const withoutLiterals = declaration[1].replace(literalPattern, (literal, encoded) => {
-    let decoded;
-    try {
-      decoded = JSON.parse(literal);
-    } catch (error) {
-      fail(
-        "CODEX_SCHEMA_INVALID",
-        "Generated PlanType contains an invalid string literal",
-        undefined,
-        { cause: error },
-      );
-    }
-    if (!PLAN_VALUE_RE.test(decoded)) {
-      fail(
-        "CODEX_SCHEMA_INVALID",
-        `Generated PlanType contains invalid value ${String(decoded)}`,
-      );
-    }
-    planTypes.push(decoded);
-    return "";
-  });
-  if (withoutLiterals.replace(/[|\s]/gu, "") !== "" || planTypes.length === 0) {
-    fail(
-      "CODEX_SCHEMA_INVALID",
-      "Generated PlanType must be a union of string literals",
-    );
-  }
+  const planTypes = declaration[1].split(/\s*\|\s*/u).map((literal) => literal.slice(1, -1));
   if (new Set(planTypes).size !== planTypes.length) {
     fail("CODEX_SCHEMA_INVALID", "Generated PlanType contains duplicate values");
   }
@@ -996,6 +998,24 @@ function sanitizedFailure(error, channel = undefined) {
   return result;
 }
 
+async function inspectUpstreamSource(sourceFile, sourceRevision) {
+  if (sourceRevision !== null && !GIT_REVISION_RE.test(sourceRevision)) {
+    fail("CODEX_SOURCE_REVISION_INVALID", "sourceRevision must be a full Git commit SHA");
+  }
+  let source;
+  try {
+    source = await readFile(sourceFile, "utf8");
+  } catch (error) {
+    fail(
+      "CODEX_SOURCE_UNREADABLE",
+      "Could not read the supplied upstream Codex source",
+      undefined,
+      { cause: error },
+    );
+  }
+  return { source, observedPairs: parseKnownPlanSource(source) };
+}
+
 export async function checkCodexContractDrift({
   binaries = [],
   inspectBinary = inspectCodexBinaryContract,
@@ -1008,7 +1028,6 @@ export async function checkCodexContractDrift({
   const ledger = await readLedger(ledgerFile);
   const issues = [];
   const warnings = [];
-  let releasedBinariesOk = true;
   let upstreamSourceOk = null;
   const observations = {
     binaries: [],
@@ -1032,40 +1051,35 @@ export async function checkCodexContractDrift({
   }
 
   if (sourceFile !== null) {
-    if (sourceRevision !== null && !GIT_REVISION_RE.test(sourceRevision)) {
-      fail("CODEX_SOURCE_REVISION_INVALID", "sourceRevision must be a full Git commit SHA");
-    }
-    let source;
+    let upstream;
     try {
-      source = await readFile(sourceFile, "utf8");
+      upstream = await inspectUpstreamSource(sourceFile, sourceRevision);
     } catch (error) {
-      fail(
-        "CODEX_SOURCE_UNREADABLE",
-        "Could not read the supplied upstream Codex source",
-        undefined,
-        { cause: error },
-      );
-    }
-    const observedPairs = parseKnownPlanSource(source);
-    const sourceCheck = compareUpstreamPlanRegistry(ledger, observedPairs);
-    issues.push(...sourceCheck.issues);
-    warnings.push(...sourceCheck.warnings);
-    upstreamSourceOk = sourceCheck.ok;
-    const sourceDigest = sha256(source);
-    if (sourceRevision === ledger.source.reviewedRevision
-        && sourceDigest !== ledger.source.sourceSha256) {
-      issues.push(issue(
-        "upstream_revision_content_mismatch",
-        "Pinned upstream source content does not match the reviewed revision digest",
-      ));
       upstreamSourceOk = false;
+      issues.push(sanitizedFailure(error));
     }
-    observations.source = {
-      pairCount: observedPairs.length,
-      planPairsSha256: planPairsSha256(observedPairs),
-      revision: sourceRevision,
-      sourceSha256: sourceDigest,
-    };
+    if (upstream) {
+      const { source, observedPairs } = upstream;
+      const sourceCheck = compareUpstreamPlanRegistry(ledger, observedPairs);
+      issues.push(...sourceCheck.issues);
+      warnings.push(...sourceCheck.warnings);
+      upstreamSourceOk = sourceCheck.ok;
+      const sourceDigest = sha256(source);
+      if (sourceRevision === ledger.source.reviewedRevision
+          && sourceDigest !== ledger.source.sourceSha256) {
+        issues.push(issue(
+          "upstream_revision_content_mismatch",
+          "Pinned upstream source content does not match the reviewed revision digest",
+        ));
+        upstreamSourceOk = false;
+      }
+      observations.source = {
+        pairCount: observedPairs.length,
+        planPairsSha256: planPairsSha256(observedPairs),
+        revision: sourceRevision,
+        sourceSha256: sourceDigest,
+      };
+    }
   }
 
   const requestedBinaries = [...binaries];
@@ -1074,6 +1088,7 @@ export async function checkCodexContractDrift({
     requestedBinaries.push(...discovery.binaries);
     observations.missingBinaryChannels = discovery.missingChannels;
   }
+  let releasedBinariesOk = requestedBinaries.length > 0 ? true : null;
   if (requireBinary && requestedBinaries.length === 0) {
     releasedBinariesOk = false;
     issues.push(issue(
@@ -1349,7 +1364,7 @@ export function formatCodexContractMarkdown(result) {
     ],
     [
       "Released binaries",
-      result.observations.binaries.length === 0 && result.checks.releasedBinaries
+      result.checks.releasedBinaries === null
         ? "Not requested"
         : result.checks.releasedBinaries ? "Pass" : "Fail",
     ],
@@ -1436,7 +1451,12 @@ async function main() {
       sourceRevision: options.sourceRevision,
     });
     if (options.updateLedger) {
-      await updateLedgerEvidence(options.ledgerFile, checked.ledger, checked.result);
+      try {
+        await updateLedgerEvidence(options.ledgerFile, checked.ledger, checked.result);
+      } catch (error) {
+        checked.result.ok = false;
+        checked.result.issues.push(sanitizedFailure(error));
+      }
     }
     if (options.reportFile) {
       await atomicWrite(options.reportFile, stableJson(checked.result));

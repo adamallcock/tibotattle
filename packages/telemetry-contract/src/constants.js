@@ -42,6 +42,9 @@ export const TELEMETRY_PLAN_TYPES = Object.freeze([
   // Append reviewed identities without reindexing the existing vocabulary.
   "sci",
   "sci_plus",
+  "hc_consumption",
+  "law",
+  "finserv",
 ]);
 
 // Frozen contribution-v0.2 vocabulary. Later reviewed plans remain unknown
@@ -89,6 +92,9 @@ export const TELEMETRY_PLAN_DISPLAY_NAMES = Object.freeze({
   edu_pro: "Edu Pro",
   sci: "Academic Researchers",
   sci_plus: "Academic Researchers Plus",
+  hc_consumption: "Enterprise",
+  law: "Enterprise",
+  finserv: "Enterprise",
 });
 
 export const TELEMETRY_TOOL_CLASSES = Object.freeze([

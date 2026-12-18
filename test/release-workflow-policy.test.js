@@ -45,7 +45,16 @@ test("Codex drift monitoring is read-only, immutable, and cannot rewrite the led
   assert.match(workflow, /if: github\.event_name != 'pull_request'/u);
   assert.match(workflow, /git ls-remote --refs https:\/\/github\.com\/openai\/codex\.git/u);
   assert.match(workflow, /--source-revision "\$\{\{ steps\.upstream-source\.outputs\.revision \}\}"/u);
+  const liveSteps = workflow.split(/\n\s+- name:/u).filter((step) =>
+    step.includes("npm view @openai/codex") || step.includes("codex-contract-live.json"));
+  assert.equal(liveSteps.length, 2);
+  for (const step of liveSteps) {
+    assert.match(step, /!cancelled\(\) && github\.event_name != 'pull_request' && steps\.offline\.outcome == 'success'/u);
+    assert.doesNotMatch(step, /continue-on-error/u);
+  }
   assert.match(workflow, /--binary "standalone_latest=/u);
+  assert.match(workflow, /steps\.release\.outcome \}\}" == success/u);
+  assert.match(workflow, /"\$\{binary_args\[@\]\}" \\\n\s+--require-binary/u);
   assert.match(workflow, /npm install[\s\S]*--ignore-scripts[\s\S]*"@openai\/codex@\$codex_version"/u);
   assert.match(workflow, /--report "\$RUNNER_TEMP\/codex-contract-live\.json"/u);
   assert.match(workflow, /if: always\(\)[\s\S]*if-no-files-found: error/u);

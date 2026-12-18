@@ -57,6 +57,9 @@ const CODEX_0160_PLAN_TYPES = Object.freeze([
 ]);
 const CODEX_0150_PLAN_TYPES = CODEX_0160_PLAN_TYPES.filter((plan) => plan !== "promax");
 
+const CODEX_0164_PLAN_TYPES = [...CODEX_0160_PLAN_TYPES, "sci", "sci_plus"];
+const ENTERPRISE_ADDITIONS = ["hc_consumption", "law", "finserv"];
+
 async function fixtureText(path) {
   return readFile(path, "utf8");
 }
@@ -149,23 +152,40 @@ test("Pro Max vocabulary is binary-verified while allowance semantics remain unv
 test("scientific plans are source and binary verified without assigning allowance capacity", async () => {
   const ledger = validateCodexContractLedger(await fixtureLedger());
   assert.deepEqual(TELEMETRY_PLAN_TYPES.slice(0, CODEX_0160_PLAN_TYPES.length), CODEX_0160_PLAN_TYPES);
-  assert.equal(ledger.source.reviewedRevision, "fea1d7f7d163521a868c344527da79ba0efc146d");
-  assert.equal(ledger.source.sourceSha256, "dcae6a282263f505572575703849ce71ae8ab3faef4f909ac57d5aee113ca6ea");
   for (const [rawValue, displayName] of [["sci", "Academic Researchers"], ["sci_plus", "Academic Researchers Plus"]]) {
     const plan = ledger.plans.find((entry) => entry.rawValue === rawValue);
     assert.equal(plan.lifecycle, "active");
     assert.equal(plan.displayName, displayName);
     assert.match(plan.note, /allowance capacity, multipliers and window semantics remain unverified/u);
+    assert.match(plan.note, /fea1d7f7d163521a868c344527da79ba0efc146d/u);
     assert.match(plan.note, /no personal-plan normalization is assigned/u);
     assert.equal(ledger.seatMappings.some((entry) => entry.wirePlanType === rawValue), false);
   }
   const current = ledger.verifiedContracts.find((entry) => entry.channel === "chatgpt_bundled"
     && entry.version === "codex-cli 0.164.0-alpha.11.1");
   assert.equal(current.planTypesSha256, "0d0382ec52c0294de5017d4e22b0f5a31393806d3c3fdb7aa5661e3bf7d43608");
-  assert.equal(current.planTypesSha256, planTypesSha256(TELEMETRY_PLAN_TYPES));
+  assert.equal(current.planTypesSha256, planTypesSha256(CODEX_0164_PLAN_TYPES));
   for (const entry of ledger.verifiedContracts.filter((entry) => entry.version.startsWith("codex-cli 0.14")
     || entry.version.startsWith("codex-cli 0.150."))) {
     assert.equal(entry.planTypesSha256, planTypesSha256(CODEX_0150_PLAN_TYPES));
+  }
+});
+
+test("the latest reviewed wire IDs share only a display label and preserve earlier positions", async () => {
+  const ledger = validateCodexContractLedger(await fixtureLedger());
+  assert.equal(ledger.source.reviewedRevision, "0fc835be7b8dc3d381674ac11816ffc5c6010f17");
+  assert.equal(ledger.source.sourceSha256, "3c088768c8cf4bbe52daf1415c2e072838a9d0cb675e24a129ae30fb320a3ff6");
+  const release = ledger.verifiedContracts.find((entry) => entry.channel === "standalone_latest"
+    && entry.version === "codex-cli 0.179.0");
+  const plans = [...CODEX_0164_PLAN_TYPES, ...ENTERPRISE_ADDITIONS];
+  assert.deepEqual(TELEMETRY_PLAN_TYPES.slice(0, plans.length), plans);
+  assert.equal(release.planTypesSha256, "59e0cf3a5015bdabf929fa66329bb07b1f52224e0d20c3d4420c0e4e34dbc337");
+  assert.equal(release.planTypesSha256, planTypesSha256(plans));
+  for (const rawValue of ENTERPRISE_ADDITIONS) {
+    const plan = ledger.plans.find((entry) => entry.rawValue === rawValue);
+    assert.equal(plan.lifecycle, "active");
+    assert.equal(plan.displayName, "Enterprise");
+    assert.equal(ledger.seatMappings.some((entry) => entry.wirePlanType === rawValue), false);
   }
 });
 
@@ -203,13 +223,79 @@ test("source fixture yields the current exhaustive raw/display plan pairs", asyn
   const pairs = parseKnownPlanSource(await fixtureText(SOURCE_FIXTURE));
   const verifiedPlans = (await fixtureLedger()).plans;
   assert.deepEqual(
-    pairs.map(({ rawValue }) => rawValue),
-    verifiedPlans.map((plan) => plan.rawValue),
+    pairs.map(({ rawValue }) => rawValue).sort(),
+    verifiedPlans.map((plan) => plan.rawValue).sort(),
   );
   assert.deepEqual(
     Object.fromEntries(pairs.map(({ rawValue, displayName }) => [rawValue, displayName])),
     Object.fromEntries(verifiedPlans.map((plan) => [plan.rawValue, plan.displayName])),
   );
+});
+
+test("grouped display arms retain every variant across lines and qualifiers", async () => {
+  const source = (await fixtureText(SOURCE_FIXTURE))
+    .replace("| Self::HcConsumption | Self::Law", "\n | KnownPlan::HcConsumption\n | Self::Law");
+  const pairs = parseKnownPlanSource(source);
+  for (const rawValue of ["enterprise", ...ENTERPRISE_ADDITIONS]) {
+    assert.equal(pairs.find((row) => row.rawValue === rawValue).displayName, "Enterprise");
+  }
+});
+
+test("KnownPlan rejects partial matches, unsupported syntax and duplicate variants or raw values", async () => {
+  const source = await fixtureText(SOURCE_FIXTURE);
+  const malformed = [
+    source.replace("Self::Law |", "Self::Law | Self::Law |"),
+    source.replace("Self::Law |", "Self::Free | Self::Law |"),
+    source.replace("Self::Law |", "Self::Law ||"),
+    source.replace("Self::Law |", "Self::Law if enabled |"),
+    source.replace("Self::Law |", ""),
+    source.replace('Self::Law => "law",', ""),
+    source.replace('=> "law"', '=> "finserv"'),
+    source.replace('=> "law"', '=> "unknown"'),
+    source.replaceAll("match self {", 'match self { Self::Future => { "future" },'),
+    source.replaceAll("match self {", 'match self { _ => "extra",'),
+    source.replaceAll("match self {", 'match self { Self::Future if flag => "future",'),
+    source.replaceAll("match self {", 'match self { /* Self::Future => "future", */'),
+    source.replaceAll("match self {", "match other {"),
+    source.replace("impl KnownPlan", "impl Other"),
+    `/*\n${source}\n*/`,
+    `mod other {\n${source}\n}`,
+    source + source,
+  ];
+  for (const input of malformed) {
+    assert.notEqual(input, source);
+    assert.throws(() => parseKnownPlanSource(input), { code: "CODEX_SOURCE_UNSUPPORTED" });
+  }
+});
+
+test("the combined check retains independent evidence while failing either missing input", async () => {
+  const { result: offline } = await checkCodexContractDrift();
+  assert.deepEqual(offline.checks, { productRegistry: true, releasedBinaries: null, upstreamSource: null });
+  const { result: noBinary } = await checkCodexContractDrift({ sourceFile: SOURCE_FIXTURE, requireBinary: true });
+  assert.equal(noBinary.ok, false);
+  assert.deepEqual(noBinary.checks, { productRegistry: true, releasedBinaries: false, upstreamSource: true });
+  assert.equal(noBinary.observations.source.pairCount, 22);
+  assert.deepEqual(noBinary.issues.map(({ code }) => code), ["codex_binary_required"]);
+
+  for (const [sourceFile, sourceRevision, expected] of [
+    [PLAN_TYPE_FIXTURE, null, "CODEX_SOURCE_UNSUPPORTED"],
+    [SOURCE_FIXTURE, "", "CODEX_SOURCE_REVISION_INVALID"],
+    [join(REPOSITORY_ROOT, "missing-source.rs"), null, "CODEX_SOURCE_UNREADABLE"],
+  ]) {
+    const { result } = await checkCodexContractDrift({
+      sourceFile, sourceRevision, requireBinary: true,
+      binaries: [{ binaryPath: "/private/example", channel: "fixture" }],
+      inspectBinary: async ({ channel }) => ({
+        channel, generatorMode: "stable", version: "codex-cli 1.2.3",
+        planTypes: TELEMETRY_PLAN_TYPES, planTypesSha256: planTypesSha256(TELEMETRY_PLAN_TYPES),
+      }),
+    });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.checks, { productRegistry: true, releasedBinaries: true, upstreamSource: false });
+    assert.equal(result.observations.binaries[0].version, "codex-cli 1.2.3");
+    assert.deepEqual(result.issues.map(({ code }) => code), [expected]);
+    assert.doesNotMatch(JSON.stringify(result), /private|missing-source|fixtures/u);
+  }
 });
 
 test("upstream comparison names additions, display renames, and active removals", async () => {
@@ -269,6 +355,9 @@ test("source observation does not activate a provisional plan", async () => {
 });
 
 test("generated PlanType parser accepts only a literal union", async () => {
+  for (const union of ['"plus" "unknown"', '"plus" || "unknown"', '"plus" |', '"plus"; export type Other = "go"']) {
+    assert.throws(() => parsePlanTypeScript(`export type PlanType = ${union};`), { code: "CODEX_SCHEMA_INVALID" });
+  }
   const parsed = parsePlanTypeScript(await fixtureText(PLAN_TYPE_FIXTURE));
   assert.deepEqual(parsed, CODEX_0150_PLAN_TYPES);
   assert.deepEqual(parsePlanTypeScript('export type PlanType = "sci" | "sci_plus" | "unknown";'),
@@ -386,6 +475,31 @@ test("same-version recorded contract mutation is a release failure", async () =>
       ),
       true,
     );
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+test("refused ledger updates preserve source evidence and the original receipts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-contract-refusal-"));
+  const ledgerFile = join(root, "ledger.json");
+  const reportFile = join(root, "report.json");
+  const before = await readFile(LEDGER_FILE);
+  try {
+    await writeFile(ledgerFile, before);
+    await assert.rejects(execFile(process.execPath, [
+      CHECKER_FILE, "--ledger", ledgerFile, "--source-file", SOURCE_FIXTURE,
+      "--source-revision", "a".repeat(40), "--require-binary", "--report", reportFile,
+      "--update-ledger",
+    ]), { code: 1 });
+    const report = JSON.parse(await readFile(reportFile, "utf8"));
+    assert.equal(report.ok, false);
+    assert.equal(report.checks.upstreamSource, true);
+    assert.equal(report.checks.releasedBinaries, false);
+    assert.deepEqual(report.issues.map(({ code }) => code), [
+      "codex_binary_required", "CODEX_CONTRACT_UPDATE_REFUSED",
+    ]);
+    assert.deepEqual(await readFile(ledgerFile), before);
   } finally {
     await rm(root, { force: true, recursive: true });
   }

@@ -150,21 +150,22 @@ describe("typed raw SQL compatibility and exact bounded JSON reader", () => {
     expect(results.map(({ value }) => value)).toEqual(["gpt-6.2-astra", "gpt-6.2-astra-law", "gpt-6.2-sol"]);
   });
 
-  it("round-trips scientific quota and attribution evidence through the existing dictionary", async () => {
-    const rows = (["sci", "sci_plus"] as const).map((planType, index) => source("v11", index + 1, {
-      ...quota("v11", `quota:scientific:${index}`), planType,
+  it("round-trips distinct quota and attribution plan IDs through the existing dictionary", async () => {
+    const plans = ["sci", "sci_plus", "hc_consumption", "law", "finserv"] as const;
+    const rows = plans.map((planType, index) => source("v11", index + 1, {
+      ...quota("v11", `quota:plan:${index}`), planType,
       accountPlanAttribution: { ...attribution, planType },
     }));
     await persistTypedTelemetryBatch(db(), rows);
     const result = await readTypedTelemetryCompatibilityPage(db(), options("quota"));
-    expect(result.records).toHaveLength(2);
+    expect(result.records).toHaveLength(plans.length);
     result.records.forEach((actual, index) => {
       expectExact(actual, rows[index]!);
-      expect(actual.plan_type).toBe(["sci", "sci_plus"][index]);
+      expect(actual.plan_type).toBe(plans[index]);
       expect(actual.attribution_plan_type).toBe(actual.plan_type);
     });
-    expect(await db().prepare("SELECT count(*) AS count FROM typed_telemetry_dictionary WHERE value IN (?, ?)")
-      .bind("sci", "sci_plus").first<number>("count")).toBe(2);
+    expect(await db().prepare("SELECT count(*) AS count FROM typed_telemetry_dictionary WHERE value IN (?, ?, ?, ?, ?)")
+      .bind(...plans).first<number>("count")).toBe(plans.length);
   });
 
   it("reconstructs authority-selected physical rows in requested order across streams", async () => {

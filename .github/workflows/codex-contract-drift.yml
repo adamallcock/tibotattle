@@ -55,6 +55,7 @@ jobs:
           package-manager-cache: false
 
       - name: Check the checked-in contract offline
+        id: offline
         run: |
           node ./scripts/check-codex-contract-drift.mjs \
             --report "$RUNNER_TEMP/codex-contract-offline.json" \
@@ -89,7 +90,8 @@ jobs:
           echo "revision=$source_revision" >> "$GITHUB_OUTPUT"
 
       - name: Install the latest published Codex CLI without lifecycle scripts
-        if: github.event_name != 'pull_request'
+        id: release
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.offline.outcome == 'success' }}
         run: |
           npm view @openai/codex version --json \
             > "$RUNNER_TEMP/openai-codex-version.json"
@@ -111,13 +113,19 @@ jobs:
             "@openai/codex@$codex_version"
           test -x "$RUNNER_TEMP/codex-release/node_modules/.bin/codex"
 
+      # Run even after a failed download. An absent revision or missing
+      # required binary fails the comparison while retaining the other probe.
       - name: Compare current source and latest released binary
-        if: github.event_name != 'pull_request'
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.offline.outcome == 'success' }}
         run: |
+          binary_args=()
+          if [[ "${{ steps.release.outcome }}" == success ]]; then
+            binary_args=(--binary "standalone_latest=$RUNNER_TEMP/codex-release/node_modules/.bin/codex")
+          fi
           node ./scripts/check-codex-contract-drift.mjs \
             --source-file "$RUNNER_TEMP/openai-codex-auth.rs" \
             --source-revision "${{ steps.upstream-source.outputs.revision }}" \
-            --binary "standalone_latest=$RUNNER_TEMP/codex-release/node_modules/.bin/codex" \
+            "${binary_args[@]}" \
             --require-binary \
             --report "$RUNNER_TEMP/codex-contract-live.json" \
             --summary "$GITHUB_STEP_SUMMARY"

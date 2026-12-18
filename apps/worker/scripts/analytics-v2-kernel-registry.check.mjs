@@ -149,6 +149,8 @@ const REGISTRY_PINS = Object.freeze([
   // Kernels 31 and 32 bind corrected no-card coverage parity fixtures.
   "78d8ad2a477c184bc4d72bc629f1eae276e1816d258650e805b4cb40c5067da5",
   "90931939be63b6f4f81ea33ed20e118e7b2d3075862c3770724b69222d421474",
+  // Kernel 33 includes the three additional Codex wire plan IDs.
+  "c55ebaabcdf2659f0c49d4547388d8c28f04fcf2c3369c64cbc8b2e826c8d27c",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];

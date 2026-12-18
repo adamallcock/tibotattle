@@ -55,7 +55,10 @@
         "edu_pro",
         "unknown",
         "sci",
-        "sci_plus"
+        "sci_plus",
+        "hc_consumption",
+        "law",
+        "finserv"
       ]
     },
     "planVariant": {
@@ -525,6 +528,69 @@
             "properties": {
               "planType": {
                 "const": "sci_plus"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "planType": {
+            "const": "hc_consumption"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "accountPlanAttribution": {
+            "type": "object",
+            "properties": {
+              "planType": {
+                "const": "hc_consumption"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "planType": {
+            "const": "law"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "accountPlanAttribution": {
+            "type": "object",
+            "properties": {
+              "planType": {
+                "const": "law"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "planType": {
+            "const": "finserv"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "accountPlanAttribution": {
+            "type": "object",
+            "properties": {
+              "planType": {
+                "const": "finserv"
               }
             }
           }
