@@ -159,7 +159,7 @@ export const ELECTRON_UPDATER_RUNTIME_PACKAGE_PINS = Object.freeze({
   "lazy-val": Object.freeze({ version: "1.0.5", treeDigest: "c04e8c581f2ebe64f03e2285387903e9e262f6272c5c3b0a277bd130d59acb5c" }),
   "lodash.escaperegexp": Object.freeze({ version: "4.1.2", treeDigest: "fab738661a8b04c7d9031603b620d2ca44721f330c0a9034a450691dde772508" }),
   "lodash.isequal": Object.freeze({ version: "4.5.0", treeDigest: "61917e555449da3087c982b809f8692172bd0ba4fe4e5f4e622cd85bc5c82674" }),
-  semver: Object.freeze({ version: "7.7.4", treeDigest: "544f5cd6a26320479db1d49616fc92e77d0ef314d8fbe1695e608a3b87dd4bf2" }),
+  semver: Object.freeze({ version: "7.8.6", treeDigest: "5704272f8df6621c8dcb678b754d2327e9486f3af30696ec69b477eb1d9a70b7" }),
   "tiny-typed-emitter": Object.freeze({ version: "2.1.0", treeDigest: "831a3e7981d9ee9cc57e53193d80874ddaa44b4dc56c5ee743d17f23ffaa7008" }),
   "builder-util-runtime": Object.freeze({ version: "9.7.0", treeDigest: "af3dc063ecb635713de7c3f6ba31dd6b12d81bdcb1ee801fcb120564356c5c65" }),
   debug: Object.freeze({ version: "4.4.3", treeDigest: "08a42db71c877d8571d319974cdc7be35cf7f2838401b4b85c9916c659bf8b0b" }),
