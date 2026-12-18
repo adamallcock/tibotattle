@@ -148,7 +148,7 @@ test("v1.2 exports stay in lockstep with the generated browser mirror", () => {
   assert.deepEqual(browser.parseTelemetryV12Attribution(record.accountPlanAttribution), parseTelemetryV12Attribution(record.accountPlanAttribution));
 });
 
-test("reviewed Pro Max and scientific plans preserve exact evidence through both staged closed contracts", () => {
+test("later reviewed plans preserve exact evidence through both staged closed contracts", () => {
   for (const [version, parse, schemasFor] of [
     ["v1.1", parseTelemetryV11Record, telemetryV11JsonSchemas],
     ["v1.2", parseTelemetryV12Record, telemetryV12JsonSchemas],
@@ -158,7 +158,7 @@ test("reviewed Pro Max and scientific plans preserve exact evidence through both
     for (const schema of Object.values(schemas)) ajv.addSchema(schema);
     const validate = ajv.getSchema(schemas["quota-observation.schema.json"].$id);
     const validateUsage = ajv.getSchema(schemas["usage-event.schema.json"].$id);
-    for (const planType of ["promax", "sci", "sci_plus"]) {
+    for (const planType of ["promax", "sci", "sci_plus", "hc_consumption", "law", "finserv"]) {
       const accountPlanAttribution = { ...ATTRIBUTION, planBasis: "same_source_occurrence", planType };
       const value = { ...quota(), schemaVersion: `quota-observation-${version}`, planType, accountPlanAttribution };
       assert.equal(parse("quota", value).planType, planType);

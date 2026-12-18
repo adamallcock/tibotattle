@@ -75,7 +75,7 @@ test("frozen v0.2 runtime and schemas reject later plans while current local rec
   for (const schema of schemas.slice(1, 3)) {
     assert.deepEqual(schema.properties.planType.enum, TELEMETRY_V02_PLAN_TYPES);
   }
-  for (const planType of ["promax", "sci", "sci_plus"]) {
+  for (const planType of ["promax", "sci", "sci_plus", "hc_consumption", "law", "finserv"]) {
     const current = telemetryV01Golden();
     current.quotaSnapshots[0].planType = planType;
     current.activityMarkers[0].planType = planType;

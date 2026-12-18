@@ -7314,6 +7314,9 @@ test("the share card names only a known, most-recent Codex plan", async () => {
   assert.equal(shareCardPlanLabel("edu_pro"), "Edu Pro");
   assert.equal(shareCardPlanLabel("sci"), "Academic Researchers");
   assert.equal(shareCardPlanLabel("sci_plus"), "Academic Researchers Plus");
+  for (const plan of ["hc_consumption", "law", "finserv"]) {
+    assert.equal(shareCardPlanLabel(plan), "Enterprise");
+  }
   assert.doesNotMatch(shareCardPlanLabel("sci"), /[0-9×]/u);
   assert.doesNotMatch(shareCardPlanLabel("sci_plus"), /[0-9×]/u);
   assert.equal(

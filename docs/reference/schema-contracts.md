@@ -279,6 +279,19 @@ original meanings. No scientific-plan allowance capacity, multiplier or
 window duration is inferred; both plans remain outside personal-plan
 normalization. Source and binary recognition do not qualify a release artifact.
 
+On 2026-12-18 UTC, the [reviewed Codex source](https://github.com/openai/codex/blob/0fc835be7b8dc3d381674ac11816ffc5c6010f17/codex-rs/protocol/src/auth.rs#L143-L185)
+and the [released CLI 0.179.0](https://registry.npmjs.org/@openai/codex/0.179.0)
+confirmed three distinct identifiers. Local v0.1 exports and staged v1.1/v1.2
+records retain `hc_consumption`, `law` and `finserv`. Frozen v0.2 projects each
+to `unknown`. Their shared **Enterprise** label supplies no entitlement, price
+or quota information. The macOS arm64 CLI generated 23 plan values including
+`unknown`. Historical binary receipts retain their version-specific plan sets.
+
+The offline drift check compares the ledger with the product registry. The live
+workflow requires both the pinned source comparison and the released CLI
+schema check to pass. A failed probe preserves the other probe's result.
+An unrequested check has a null status in the JSON report.
+
 ## Staged continuity successor v1.2
 
 The v1.2 contract adds three required nullable usage fields:

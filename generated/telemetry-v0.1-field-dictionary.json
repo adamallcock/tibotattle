@@ -14,7 +14,7 @@
     {
       "schemaName": "activity-marker.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/activity-marker.schema.json",
-      "schemaSha256": "b5f03f421bcfed6ff657a506bdf9ef7be1d9928d15733629067113cfdfa43f17",
+      "schemaSha256": "ae3f06319cc63824d69e31e1c9e5a3ebc694e01195f1db367ce0192d6f8bb8cb",
       "propertyCount": 9
     },
     {
@@ -26,7 +26,7 @@
     {
       "schemaName": "compatibility.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
-      "schemaSha256": "9e753c3e72912c929a96f4525916e16ede32dcd9a00b6cd83fab0fed1f6173e7",
+      "schemaSha256": "c4e0c71e381f704f5174e8e2461912115e5f38dbbcf4bc17260e629240466d1a",
       "propertyCount": 66
     },
     {
@@ -38,7 +38,7 @@
     {
       "schemaName": "quota-snapshot.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/quota-snapshot.schema.json",
-      "schemaSha256": "4caea9411e530e13bcf3e885cd8630e3a05c21c5f2b53b94fc99ec1654a32e78",
+      "schemaSha256": "1b4c0de55ce517b32c465db8a62943627f3352cc6cd9daea8de55e99b0b869ec",
       "propertyCount": 18
     },
     {

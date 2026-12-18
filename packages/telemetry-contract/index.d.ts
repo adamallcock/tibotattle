@@ -33,6 +33,9 @@ export const TELEMETRY_PLAN_TYPES: readonly [
   "unknown",
   "sci",
   "sci_plus",
+  "hc_consumption",
+  "law",
+  "finserv",
 ];
 export type TelemetryPlanType = typeof TELEMETRY_PLAN_TYPES[number];
 export const TELEMETRY_V02_PLAN_TYPES: readonly [

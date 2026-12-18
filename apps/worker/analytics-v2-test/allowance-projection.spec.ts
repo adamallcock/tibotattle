@@ -109,7 +109,7 @@ describe("GCP current Pro 20x B' projection with retained Pro 10x and legacy pro
     expect(normalizeCommunityModelCompositionForDay(stale.composition, DAY)).toEqual({ state: "stale" });
   });
 
-  it.each(["sci", "sci_plus"])("keeps %s outside personal-plan normalization without inventing a factor", (planType) => {
+  it.each(["sci", "sci_plus", "hc_consumption", "law", "finserv"])("keeps %s outside personal-plan normalization without inventing a factor", (planType) => {
     const scientificFit = { ...fits[0]!, planType };
     expect(COMMUNITY_ALLOWANCE_PERSONAL_PLAN_CONFIG.find((plan) => String(plan.planType) === planType)).toBeUndefined();
     expect(summarizeCommunityAllowanceDay([scientificFit], DAY)).toMatchObject(EMPTY);

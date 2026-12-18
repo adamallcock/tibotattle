@@ -13,7 +13,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "331f283103edc5c4b0bc355c8d9fdb7c447c18008facf73321fe0575a4dd0a73",
+    "sha256": "627f856e820b29840d0f181a3c59ed88213db3dec18b109b7b20843182e1ce3d",
     "version": "telemetry-field-dictionary-v0.1"
   },
   "implementation": {
@@ -72,15 +72,15 @@
     }
   },
   "registry": {
-    "sha256": "753c6a0c5e645e8e91c167e7882f60a789374b825d53a1959339d4cf903065b8",
-    "version": "telemetry-v0.1-registry-2026-12-11.1"
+    "sha256": "413ddcc656d9498cd0a4a63ad4b10d3f18d68d29829581fde887718a4dd766d5",
+    "version": "telemetry-v0.1-registry-2026-12-18.1"
   },
   "schemas": {
     "members": [
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/activity-marker.schema.json",
         "name": "activity-marker.schema.json",
-        "sha256": "b5f03f421bcfed6ff657a506bdf9ef7be1d9928d15733629067113cfdfa43f17"
+        "sha256": "ae3f06319cc63824d69e31e1c9e5a3ebc694e01195f1db367ce0192d6f8bb8cb"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/bundle.schema.json",
@@ -90,7 +90,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
         "name": "compatibility.schema.json",
-        "sha256": "9e753c3e72912c929a96f4525916e16ede32dcd9a00b6cd83fab0fed1f6173e7"
+        "sha256": "c4e0c71e381f704f5174e8e2461912115e5f38dbbcf4bc17260e629240466d1a"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/privacy-receipt.schema.json",
@@ -100,7 +100,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/quota-snapshot.schema.json",
         "name": "quota-snapshot.schema.json",
-        "sha256": "4caea9411e530e13bcf3e885cd8630e3a05c21c5f2b53b94fc99ec1654a32e78"
+        "sha256": "1b4c0de55ce517b32c465db8a62943627f3352cc6cd9daea8de55e99b0b869ec"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/usage-event.schema.json",
@@ -108,7 +108,7 @@
         "sha256": "5b68558da85695469ae1029e5fbfc76ea47bcea0598e0652669e2b2417fc20aa"
       }
     ],
-    "setSha256": "9fd162061ad722f598457a58fe059b1dab027a214a7b7e19d1da9d107a27e544"
+    "setSha256": "181fcd23161af7f28a4a41bc8c7854df07179970a0feb8d750a67789ab5eb8c0"
   },
   "tupleVersion": "usage-export-compatibility-v0.1"
 }
