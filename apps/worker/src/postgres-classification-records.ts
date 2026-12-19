@@ -19,31 +19,36 @@ export interface PostgresClassificationRecord {
  readonly canonicalDigest: string; readonly recordJson: string; readonly record: Readonly<Record<string, unknown>>;
 }
 
+export interface PostgresClassificationHeader {
+ readonly chunkDigest: string;
+ readonly manifestDigest: string | null;
+ readonly parserVersion: string | null;
+}
+
 export async function readPostgresClassificationHeaderProofs(client: PostgresClient, s: string,
- records: readonly PostgresClassificationRecord[], participantId: string, deviceId: string): Promise<Map<string, {
- readonly chunkDigest: string; readonly manifestDigest: string | null;
-}>> {
+ records: readonly PostgresClassificationRecord[], participantId: string, deviceId: string): Promise<Map<string, PostgresClassificationHeader>> {
  if(records.length>200) throw unavailable();
- const proofs=new Map<string,{readonly chunkDigest:string;readonly manifestDigest:string|null}>();
+ const proofs=new Map<string,PostgresClassificationHeader>();
  for(const format of [10,11,12] as const){
   const selected=records.filter(record=>record.format===format); if(!selected.length) continue;
   const prefix=format===10?"telemetry_v1":format===11?"telemetry_v11":"telemetry_v12";
   const sql=format===10
-   ? `SELECT chunk.id,chunk.chunk_digest,NULL::text AS manifest_id,NULL::text AS manifest_digest
+   ? `SELECT chunk.id,chunk.chunk_digest,NULL::text AS manifest_id,NULL::text AS manifest_digest,NULL::text AS parser_version
        FROM ${t(s,`${prefix}_chunks`)} chunk WHERE chunk.id=ANY($1::text[])
        AND chunk.participant_id=$2 AND chunk.device_id=$3`
-   : `SELECT chunk.id,chunk.chunk_digest,chunk.manifest_id,manifest.manifest_digest
+   : `SELECT chunk.id,chunk.chunk_digest,chunk.manifest_id,manifest.manifest_digest,
+         CASE WHEN chunk.parser_version=manifest.parser_version THEN manifest.parser_version END AS parser_version
        FROM ${t(s,`${prefix}_chunks`)} chunk JOIN ${t(s,`${prefix}_day_manifests`)} manifest ON manifest.id=chunk.manifest_id
        WHERE chunk.id=ANY($1::text[]) AND chunk.participant_id=$2 AND chunk.device_id=$3
        AND manifest.participant_id=$2 AND manifest.device_id=$3 AND manifest.state='ready'`;
-  const rows=(await client.query<{id:string;chunk_digest:string;manifest_id:string|null;manifest_digest:string|null}>(sql,
+  const rows=(await client.query<{id:string;chunk_digest:string;manifest_id:string|null;manifest_digest:string|null;parser_version:string|null}>(sql,
    [[...new Set(selected.map(record=>record.chunkId))],participantId,deviceId])).rows;
   const byId=new Map(rows.map(row=>[row.id,row]));
   for(const record of selected){
    const row=byId.get(record.chunkId);
    if(!row||row.manifest_id!==record.manifestId||!/^[0-9a-f]{64}$/u.test(row.chunk_digest)
     ||(format!==10 && (row.manifest_digest===null||!/^[0-9a-f]{64}$/u.test(row.manifest_digest)))) throw unavailable();
-   proofs.set(`${format}:${record.recordId}`,Object.freeze({chunkDigest:row.chunk_digest,manifestDigest:row.manifest_digest}));
+   proofs.set(`${format}:${record.recordId}`,Object.freeze({chunkDigest:row.chunk_digest,manifestDigest:row.manifest_digest,parserVersion:row.parser_version}));
   }
  }
  return proofs;

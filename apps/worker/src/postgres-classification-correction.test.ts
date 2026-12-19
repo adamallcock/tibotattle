@@ -115,6 +115,47 @@ const v12Changes: [string, RecordFixture][] = [
 ];
 
 describe("PostgreSQL classification correction pure proof", () => {
+  it("recovers the exact v1.2 Astra Persistent setting only with the missing model", async () => {
+    const before = { ...usage(12), provider: "unknown", reasoningEffort: "unknown" };
+    const after = { ...before, provider: "openai_codex", modelId: "gpt-6.3-astra", reasoningEffort: "persistent" };
+    const reparse = (old: RecordFixture, current: RecordFixture, beforeParserVersion = "unified-rollout-typed-v20",
+      afterParserVersion = "unified-rollout-typed-v23") => preparePostgresClassificationCorrection({
+        beforeFormat: 12, afterFormat: 12, stream: "usage", beforeParserVersion, afterParserVersion,
+        beforeRecordJson: JSON.stringify(old), afterRecordJson: JSON.stringify(current),
+      });
+    const carried = { ...before, reasoningEffort: "max" };
+    for (const parser of ["unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22"]) {
+      const corrected = await reparse(carried, after, parser);
+      expect(corrected?.kind).toBe("usage-model-provider");
+      expect(corrected?.beforeRecordJson).toBe(canonical(12, carried));
+      const guarded = await reparse(carried, after, parser, "unified-rollout-typed-v24");
+      expect(guarded?.kind).toBe("usage-model-provider");
+      expect(guarded?.invariantDigest).not.toBe(corrected?.invariantDigest);
+      await rejected(reparse(carried, after, parser, "unified-rollout-typed-v24-partial"));
+      await rejected(reparse(carried, after, parser, "unified-rollout-typed-v25"));
+    }
+    await rejected(prepare(12, "usage", before, after));
+    await rejected(reparse(carried, after, "unified-rollout-typed-v23"));
+    await rejected(reparse(carried, after, "unified-rollout-typed-v20-partial"));
+    await rejected(reparse(carried, after, "unified-rollout-typed-v22", "unified-rollout-typed-v22"));
+    await rejected(reparse({ ...carried, provider: "openai_codex" }, after));
+    await rejected(reparse(carried, { ...after, speedMode: "fast" }));
+    const proof = await reparse(before, after);
+    expect(proof?.kind).toBe("usage-model-provider");
+    expect(proof?.beforeRecordJson).toBe(canonical(12, before));
+    expect(proof?.afterRecordJson).toBe(canonical(12, after));
+    expect(proof?.afterDigest).toBe(digest(canonical(12, after)));
+    expect(await reparse(after, after)).toBeNull();
+    await rejected(reparse({ ...before, reasoningEffort: "high" }, after));
+    await rejected(reparse({ ...before, modelId: after.modelId }, after));
+    await rejected(reparse(before, { ...after, modelId: "gpt-6.2-astra" }));
+    await rejected(reparse(before, { ...after, modelId: "gpt-6.3-astra-healthcare" }));
+    await rejected(reparse(before, { ...after, reasoningEffort: "high" }));
+    for (const [, patch] of [...frozenUsageChanges, ...attributionChanges, ...v12Changes]) {
+      await rejected(reparse(before, { ...after, ...patch }));
+    }
+  });
+
   it("uses the reviewed public Codex catalog for its accepted target set", () => {
     expect(REVIEWED_CODEX_MODEL_IDS).toContain(knownModel);
     expect(REVIEWED_CODEX_MODEL_IDS).not.toContain("unknown");

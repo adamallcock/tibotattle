@@ -148,6 +148,12 @@ const REGISTRY_PINS = Object.freeze([
   "2fc492b6055e0f8a9a56498228c0f320e8510beaaf851a16aac4f15e866d1f3a",
   // Kernel 31: live Astra input provenance with a corrected vendored parity fixture.
   "78d8ad2a477c184bc4d72bc629f1eae276e1816d258650e805b4cb40c5067da5",
+  // Kernel 32 is the existing desktop closure.
+  "90931939be63b6f4f81ea33ed20e118e7b2d3075862c3770724b69222d421474",
+  // Kernel 33 includes the three additional Codex wire plan IDs.
+  "c55ebaabcdf2659f0c49d4547388d8c28f04fcf2c3369c64cbc8b2e826c8d27c",
+  // Kernel 34: reviewed model recovery and Persistent proofs on the production source line.
+  "5c892f3b856af9d338b5df677594cfc4544b674d6cb64edd5424e719074c736a",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];
