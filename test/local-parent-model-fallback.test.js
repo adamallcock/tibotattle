@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { modelDeclaration } from "../src/local-unified-index-build.js";
 import { extractRolloutUsage } from "../src/local-unified-index-extract.js";
 import {
   createHistoryBaseSeedResolver,
@@ -223,8 +224,14 @@ test("fallback changes only model attribution, preserving tokens, counters, effo
     diagnostics: { ...before.outcome.diagnostics, modelMissing: 0 },
   });
   assert.equal(before.outcome.diagnostics.modelMissing, 2);
-  assert.deepEqual(after.events.map(({ model, modelInherited, ...event }) => event),
-    before.events.map(({ model, modelInherited, ...event }) => event));
+  assert.deepEqual(after.events.map(({ model, modelInherited, inheritedModelToken, ...event }) => event),
+    before.events.map(({ model, modelInherited, inheritedModelToken, ...event }) => event));
+  // The only added field is the parent's guarded declared name.
+  assert.deepEqual(after.events.map((event) => event.inheritedModelToken), [
+    { tokenDisposition: "wire_token", token: "gpt-5.6-luna" },
+    { tokenDisposition: "wire_token", token: "gpt-5.6-luna" },
+  ]);
+  assert.ok(before.events.every((event) => !Object.hasOwn(event, "inheritedModelToken")));
   assert.ok(after.events.every((event) => event.reasoningEffort === null && event.tier === null));
   assert.equal(after.outcome.finalTotals.total_tokens, 25);
 });
@@ -301,4 +308,98 @@ test("resolver reads only the discovery snapshot and rejects replaced parent con
     createParentModelResolver([parent, child]).forSource(child),
     { code: "codex_rollout_source_changed" },
   );
+});
+
+test("the parent's declared name is guarded exactly like a direct declaration", async (t) => {
+  const source = await fixture(t);
+  const cases = [
+    // [declared, reviewed id (pre-v24 identity), guarded declared name]
+    ["Nova-9:preview", "unknown", { tokenDisposition: "wire_token", token: "Nova-9:preview" }],
+    ["GPT-5.6-SOL", "gpt-5.6-sol", { tokenDisposition: "wire_token", token: "GPT-5.6-SOL" }],
+    ["gpt-5.6-sol", "gpt-5.6-sol", { tokenDisposition: "wire_token", token: "gpt-5.6-sol" }],
+    ["acme/deploy", "unknown", { tokenDisposition: "out_of_grammar", token: null }],
+    // U+212A KELVIN SIGN: the reviewed identity keeps its pre-v24 fold, the
+    // guard (catalog contract M1) refuses the name.
+    ["gpt-5.3-codex-spar\u212A", "gpt-5.3-codex-spark", { tokenDisposition: "out_of_grammar", token: null }],
+    ["x".repeat(65), "unknown", { tokenDisposition: "out_of_grammar", token: null }],
+    ["", "unknown", null],
+  ];
+  for (const [index, [declared, model, expected]] of cases.entries()) {
+    const parent = await source(`parent-${index}`, [meta(0), context(1, declared)], {
+      sessionId: `parent-${index}`,
+    });
+    const child = await source(`child-${index}`, [meta(10)], { parentId: `parent-${index}` });
+    const modelAt = await createParentModelResolver([parent, child]).forSource(child);
+    assert.equal(modelAt(at(11)), model, JSON.stringify(declared));
+    assert.deepEqual(modelAt.declaredAt(at(11)), expected, JSON.stringify(declared));
+    // Same rule as a direct row: the token fields of modelDeclaration.
+    const direct = modelDeclaration(declared);
+    assert.deepEqual(expected, direct.tokenDisposition === null ? null : {
+      tokenDisposition: direct.tokenDisposition,
+      token: direct.token,
+    }, JSON.stringify(declared));
+    assert.equal(modelAt.declaredAt(at(0)), null);
+    assert.equal(modelAt.declaredAt(Number.NaN), null);
+  }
+});
+
+test("same-model name changes keep the latest declared name and leave the model timeline unchanged", async (t) => {
+  const source = await fixture(t);
+  const parent = await source("parent", [
+    meta(0), context(1, "gpt-5.6-sol"), context(2, "GPT-5.6-SOL"), context(3, "GPT-5.6-SOL"),
+    context(4, "Nova-9"), context(5, "Nova-10"), settings(6, "nova-10"),
+  ]);
+  const child = await source("child", [meta(10)], { parentId: "parent" });
+  const modelAt = await createParentModelResolver([parent, child]).forSource(child);
+  const token = (value) => ({ tokenDisposition: "wire_token", token: value });
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 11].map((second) => modelAt(at(second))), [
+    "gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.6-sol", "unknown", "unknown", "unknown", "unknown",
+  ]);
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 11].map((second) => modelAt.declaredAt(at(second))), [
+    token("gpt-5.6-sol"), token("GPT-5.6-SOL"), token("GPT-5.6-SOL"), token("Nova-9"),
+    token("Nova-10"), token("nova-10"), token("nova-10"),
+  ]);
+});
+
+test("name changes never count toward the unchanged model-switch bound", async (t) => {
+  const source = await fixture(t);
+  const switches = (count) => {
+    const records = [meta(0)];
+    for (let index = 0; index < count; index += 1) {
+      const model = index % 2 === 0 ? "gpt-5.6-sol" : "gpt-5.6-luna";
+      // Each switch is followed by a same-model case variant.
+      records.push(context(1 + index * 2, model), context(2 + index * 2, model.toUpperCase()));
+    }
+    return records;
+  };
+  const childAt = 20_000;
+  const child = await source("child", [meta(childAt)], { parentId: "parent" });
+  const bounded = await source("bounded", switches(4096), { sessionId: "parent" });
+  const boundedAt = await createParentModelResolver([bounded, child]).forSource(child);
+  assert.equal(boundedAt(at(childAt + 1)), "gpt-5.6-luna");
+  assert.deepEqual(boundedAt.declaredAt(at(childAt + 1)), {
+    tokenDisposition: "wire_token", token: "GPT-5.6-LUNA",
+  });
+  // One more model switch fails closed exactly as before parser v24.
+  const exceeded = await source("exceeded", switches(4097), { sessionId: "parent" });
+  const exceededAt = await createParentModelResolver([exceeded, child]).forSource(child);
+  assert.equal(exceededAt(at(childAt + 1)), null);
+  assert.equal(exceededAt.declaredAt(at(childAt + 1)), null);
+});
+
+test("a name-only overflow keeps the model timeline and reports names as unavailable", async (t) => {
+  const source = await fixture(t);
+  const records = [meta(0)];
+  for (let index = 0; index < 8193; index += 1) {
+    records.push(context(1 + index, index % 2 === 0 ? "Nova-a" : "Nova-b"));
+  }
+  records.push(context(9000, "gpt-5.6-sol"));
+  const parent = await source("parent", records);
+  const child = await source("child", [meta(10_000)], { parentId: "parent" });
+  const modelAt = await createParentModelResolver([parent, child]).forSource(child);
+  assert.equal(modelAt(at(100)), "unknown");
+  assert.equal(modelAt(at(10_001)), "gpt-5.6-sol");
+  // Unavailable names store no token: the row projects from its model id.
+  assert.equal(modelAt.declaredAt(at(100)), null);
+  assert.equal(modelAt.declaredAt(at(10_001)), null);
 });

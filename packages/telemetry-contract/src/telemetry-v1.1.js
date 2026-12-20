@@ -54,6 +54,19 @@ function token(value, pattern = TOKEN) {
   return typeof value === "string" && pattern.test(value);
 }
 
+// Preserve declared vocabulary separately from catalog recognition. Missing
+// evidence and a declaration outside the grammar have different meanings.
+export function guardCatalogToken(value) {
+  if (value === null || value === undefined || value === "") return { status: "missing" };
+  return token(value) ? { status: "token", token: value } : { status: "unrecognized" };
+}
+
+// The grammar is shared by v1.0, v1.1 and v1.2. The transport privacy
+// canary remains authoritative even for a structurally valid local name.
+export function isTelemetryV11ShareableToken(value) {
+  return token(value) && !telemetryPrivacyCanary(value);
+}
+
 function utcDay(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value)
     && isTelemetryInstant(`${value}T00:00:00.000Z`);

@@ -84,6 +84,8 @@ export {
   TELEMETRY_V11_PLAN_BASES,
   telemetryV11RequiredConsent,
   isTelemetryV11ConsentCurrent,
+  guardCatalogToken,
+  isTelemetryV11ShareableToken,
   parseTelemetryV11Attribution,
   parseTelemetryV11Record,
   parseTelemetryV11ChunkId,

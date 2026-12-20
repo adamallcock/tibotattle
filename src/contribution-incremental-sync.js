@@ -47,9 +47,12 @@ import {
 import { createLocalUnifiedTelemetryV11Reader } from "./local-unified-contribution-attribution.js";
 import {
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
+  defaultLocalUnifiedIndexSecretPath,
   openLocalUnifiedIndex,
   outcomeName,
   reasoningEffortName,
+  readLocalUnifiedIndexModelTokenEpochAuthority,
   readUnifiedIndexGenerationDescriptor,
 } from "./local-unified-index.js";
 
@@ -126,6 +129,10 @@ const FAILURE_CODES = new Set([
   "index_unavailable",
   "local_index_changed",
   "interrupted",
+  // The model-name pass-through day is invalid or conflicts with its durable
+  // backup. Local analysis continues; sharing waits for an operator
+  // (docs/runbooks/unified-index-recovery.md#model-name-pass-through-day).
+  "model_token_epoch_unavailable",
 ]);
 
 export class ContributionIncrementalSyncError extends Error {
@@ -163,6 +170,34 @@ class PassFailure extends Error {
 
 function interrupt(code, options = {}) {
   throw new PassFailure(code, options);
+}
+
+function validModelTokenEpochFile(value) {
+  return value === null || (typeof value === "string" && value.length > 0);
+}
+
+/**
+ * The device's model-name pass-through day E, from the published index meta
+ * cross-checked with its durable backup beside the device salt. This is the
+ * only place contribution reads E, and it fails closed: there is no legacy
+ * fallback. A not-yet-recorded day (the next ingest stamps or mints it) is
+ * the retryable `index_unavailable`; an invalid or conflicting record is the
+ * non-retryable `model_token_epoch_unavailable` until an operator resolves it.
+ */
+async function readModelTokenPassThroughFromDay(database, { indexFile, modelTokenEpochFile }) {
+  try {
+    return await readLocalUnifiedIndexModelTokenEpochAuthority({
+      database,
+      epochFile: modelTokenEpochFile
+        ?? defaultLocalUnifiedIndexModelTokenEpochPath(defaultLocalUnifiedIndexSecretPath(indexFile)),
+    });
+  } catch (error) {
+    if (error?.code === "local_unified_index_model_token_epoch_unavailable"
+        && error.retryable === false) {
+      interrupt("model_token_epoch_unavailable", { retryable: false });
+    }
+    interrupt("index_unavailable", { retryable: true });
+  }
 }
 
 function canonicalOrigin(value) {
@@ -556,6 +591,7 @@ async function createV11Preparation(database, {
   review = false,
   readAccountMarkers = async () => [],
   loadExistingAccountObservationSecret = async () => null,
+  modelTokenPassThroughFromDay,
 } = {}) {
   const accountMarkers = await readAccountMarkers();
   const publication = v11Publication(database);
@@ -563,6 +599,7 @@ async function createV11Preparation(database, {
     outcomeName, reasoningEffortName,
     fallbackParserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
     accountMarkers,
+    modelTokenPassThroughFromDay,
   });
   let root = null;
   let selectedBinding = null;
@@ -626,10 +663,13 @@ async function createV11Preparation(database, {
       // its exact new fingerprint. No raw identity or secret enters storage.
       const rootFingerprint = root === null ? (rootRequired ? "unavailable" : "not-required")
         : createHash("sha256").update("telemetry-v11-projection-root-v1\0").update(root).digest("hex");
+      // The pass-through day decides every projected model string, so it is
+      // part of the projection identity (v3/v2 add it).
       return Object.freeze({ fingerprint: createHash("sha256").update(JSON.stringify([
-        successor ? "telemetry-v12-local-projection-v1" : "telemetry-v11-local-projection-v2",
+        successor ? "telemetry-v12-local-projection-v2" : "telemetry-v11-local-projection-v3",
         publication.fingerprint, evidence.fingerprint, rootFingerprint,
         ...(successor ? [selectedActivationTime] : []),
+        modelTokenPassThroughFromDay,
       ])).digest("hex"), parserVersion: publication.parserVersion });
     })();
     return projection;
@@ -693,6 +733,7 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
     readAccountMarkers = async () => [], loadExistingAccountObservationSecret = async () => null,
     onAttributionBinding = null,
     progressStore = undefined, progressFile = null,
+    modelTokenEpochFile = null,
   } = options;
   const selectedOrigin = canonicalOrigin(origin);
   const createEnvelope = successor ? createV12Envelope : createV11Envelope;
@@ -709,6 +750,7 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
       || (progressFile !== null && (typeof progressFile !== "string" || !progressFile))
       || (progressStore !== undefined && (!progressStore || typeof progressStore.read !== "function"
         || typeof progressStore.write !== "function"))
+      || !validModelTokenEpochFile(modelTokenEpochFile)
       || !Number.isSafeInteger(maximumChunks) || maximumChunks < 1 || maximumChunks > MAXIMUM_CHUNKS_PER_PASS
       || !Number.isSafeInteger(requestTimeoutMilliseconds) || requestTimeoutMilliseconds < 1_000
       || requestTimeoutMilliseconds > MAXIMUM_REQUEST_TIMEOUT_MILLISECONDS
@@ -730,7 +772,12 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
   };
   try {
     database = openIndex(indexFile, { readOnly: true });
-    preparation = await createV11Preparation(database, { readAccountMarkers, loadExistingAccountObservationSecret, successor });
+    const modelTokenPassThroughFromDay = await readModelTokenPassThroughFromDay(database, {
+      indexFile, modelTokenEpochFile,
+    });
+    preparation = await createV11Preparation(database, {
+      readAccountMarkers, loadExistingAccountObservationSecret, successor, modelTokenPassThroughFromDay,
+    });
     const progress = localV11ProgressStore({ file: progressFile ?? `${indexFile}.telemetry-${successor ? "v12" : "v11"}-progress.json`,
       preparation, signal, injected: progressStore, successor });
     return await withDeviceSecret({ backend,
@@ -802,9 +849,10 @@ async function readIncrementalContributionReview({
   indexFile, origin, backend, stateFile, fetchImpl = globalThis.fetch,
   withDeviceSecret = withContributionDeviceSecret, openIndex = openLocalUnifiedIndex,
   readAccountMarkers = async () => [], loadExistingAccountObservationSecret = async () => null,
-  signal, now = Date.now,
+  signal, now = Date.now, modelTokenEpochFile = null,
 } = {}, successor = false) {
   const selectedOrigin = canonicalOrigin(origin);
+  if (!validModelTokenEpochFile(modelTokenEpochFile)) fail("invalid_configuration");
   return withDeviceSecret({ backend, ...(stateFile === undefined ? {} : { stateFile }),
     expectedOrigin: selectedOrigin,
     operation: async (secret, device) => {
@@ -820,7 +868,15 @@ async function readIncrementalContributionReview({
           : capabilities.formats.some((format) => format.schemaVersion === TELEMETRY_V11_CONTRIBUTION_SCHEMA_VERSION
             && format.lifecycle === "accepted"))) return Object.freeze({ status: "unavailable" });
         database = openIndex(indexFile, { readOnly: true });
-        preparation = await createV11Preparation(database, { readAccountMarkers, loadExistingAccountObservationSecret, successor, review: true });
+        // The review shows the exact projection an upload would send, so it
+        // reads the pass-through day through the same fail-closed authority.
+        const modelTokenPassThroughFromDay = await readModelTokenPassThroughFromDay(database, {
+          indexFile, modelTokenEpochFile,
+        });
+        preparation = await createV11Preparation(database, {
+          readAccountMarkers, loadExistingAccountObservationSecret, successor, review: true,
+          modelTokenPassThroughFromDay,
+        });
         const binding = Object.freeze({ destinationOrigin: capabilities.destinationOrigin,
           enrollmentNamespace: capabilities.enrollmentNamespace });
         const day = preparation.days.at(-1) ?? null;
@@ -885,6 +941,7 @@ async function runTelemetryV1SyncOnce({
   maximumChunks = DEFAULT_MAXIMUM_CHUNKS_PER_PASS,
   requestTimeoutMilliseconds = DEFAULT_REQUEST_TIMEOUT_MILLISECONDS,
   now = Date.now,
+  modelTokenEpochFile = null,
 } = {}) {
   if (typeof indexFile !== "string" || indexFile.length < 1
       || !backend || typeof backend !== "object"
@@ -893,6 +950,7 @@ async function runTelemetryV1SyncOnce({
       || typeof createEnvelope !== "function"
       || typeof openIndex !== "function"
       || typeof now !== "function"
+      || !validModelTokenEpochFile(modelTokenEpochFile)
       || !Number.isSafeInteger(maximumChunks)
       || maximumChunks < 1
       || maximumChunks > MAXIMUM_CHUNKS_PER_PASS
@@ -992,6 +1050,15 @@ async function runTelemetryV1SyncOnce({
         retryable: true,
       }));
     }
+    let modelTokenPassThroughFromDay;
+    try {
+      modelTokenPassThroughFromDay = await readModelTokenPassThroughFromDay(database, {
+        indexFile, modelTokenEpochFile,
+      });
+    } catch (error) {
+      if (error instanceof PassFailure) return failureOutcome(error);
+      throw error;
+    }
     // The reader's index ports are composed here, at the root that owns the
     // unified index module: the contribution owner receives the row codecs by
     // injection and never imports legacy flat source itself.
@@ -999,6 +1066,7 @@ async function runTelemetryV1SyncOnce({
       outcomeName,
       reasoningEffortName,
       fallbackParserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+      modelTokenPassThroughFromDay,
     });
     const localDays = await deriveLocalDays(reader);
     daysTotal = localDays.length;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { localCompanionStatePaths } from "../src/local-installation-diagnostics.js";
+import { defaultLocalUnifiedIndexModelTokenEpochPath } from "../src/local-unified-index.js";
 import {
   resolveLinuxXdgRoots,
   validateLinuxXdgRoots,
@@ -91,6 +92,13 @@ test("Linux state composition inventories named owners over one validated state 
     );
     assert.equal(composition.paths.collector_state[0], existing.collectorStateFile);
     assert.equal(composition.paths.unified_index[0], existing.unifiedIndexFile);
+    // The model-token epoch file lives beside the device salt and shares the
+    // unified index's state unit (created once, never rewritten).
+    assert.deepEqual(composition.paths.unified_index, [
+      existing.unifiedIndexFile,
+      existing.unifiedIndexSecretFile,
+      defaultLocalUnifiedIndexModelTokenEpochPath(existing.unifiedIndexSecretFile),
+    ]);
     assert.equal(
       composition.paths.prepared_artifacts[0],
       existing.preparedSpoolDirectory,

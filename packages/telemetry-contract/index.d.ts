@@ -612,6 +612,12 @@ export interface TelemetryV11Envelope {
   ciphertext: string;
 }
 export function telemetryV11RequiredConsent(): Readonly<TelemetryV11Consent>;
+export type CatalogTokenGuardResult =
+  | { status: "token"; token: string }
+  | { status: "unrecognized" }
+  | { status: "missing" };
+export function guardCatalogToken(value: unknown): CatalogTokenGuardResult;
+export function isTelemetryV11ShareableToken(value: unknown): value is string;
 export function isTelemetryV11ConsentCurrent(value: unknown): value is TelemetryV11Consent;
 export function parseTelemetryV11Attribution(value: unknown): TelemetryV11Attribution;
 export function parseTelemetryV11Record(stream: TelemetryV11Stream, value: unknown): TelemetryV11Record;

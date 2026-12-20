@@ -71,7 +71,7 @@ match the new policy before a build that sends automatically is distributed.
 
 | Provider | Exact source | What is read | What is retained by TiboTattle | Network boundary | Removal/reset |
 | --- | --- | --- | --- | --- | --- |
-| Codex rollout metadata | Selected Codex home, normally `~/.codex/sessions` and `~/.codex/archived_sessions` | Bounded record headers and allowlisted metadata from `turn_context`, `token_count`, `thread_settings_applied`, quota/accounting, tool-outcome, lineage, and compaction-boundary records. | Typed usage/quota/tool facts, timestamps, model/speed/reasoning/outcome enums, local HMAC join keys, source cursors, coverage and diagnostic codes. | Local filesystem only. | App **Erase local data** removes TiboTattle's projection, not Codex source files. |
+| Codex rollout metadata | Selected Codex home, normally `~/.codex/sessions` and `~/.codex/archived_sessions` | Bounded record headers and allowlisted metadata from `turn_context`, `token_count`, `thread_settings_applied`, quota/accounting, tool-outcome, lineage, and compaction-boundary records. | Typed usage/quota/tool facts, timestamps, reviewed model ids plus each usage row's declared model name when it fits the v1.x wire grammar (`[A-Za-z0-9._:-]`, 1–64 characters, case preserved; an out-of-grammar name is recorded only as out of grammar, without its text), speed/reasoning/outcome enums, local HMAC join keys, source cursors, coverage and diagnostic codes. | Local filesystem only. | App **Erase local data** removes TiboTattle's projection, not Codex source files. |
 | Codex configuration | `~/.codex/config.toml` | Only the top-level `service_tier` baseline used when a rollout has not yet recorded an observed speed. | Timestamped declared speed-baseline windows. An observed rollout value always wins. | Local filesystem only. | Local erase removes the derived baseline ledger; it never edits Codex config. |
 | Codex selected-rollout store | `~/.codex/state_5.sqlite` | Read-only `threads.id` and `threads.rollout_path`, after owner/file/path validation, to select the physical head of a logical thread. | Only the validated selected rollout filename mapping needed during ingest. | Local filesystem only. | Local erase removes derived selection state; it never edits Codex SQLite. |
 | Codex account/quota service | Local `codex app-server` subprocess using `account/read`, `account/rateLimits/read`, `account/usage/read`, and bounded update notifications | Current plan/account scope, quota windows, resets, credits-presence flags, and provider usage projection. | Sanitized quota/account observations and Keychain-HMAC account scope. No Codex authentication token is copied. | TiboTattle talks to a local subprocess. If Codex itself cannot refresh its account evidence offline, TiboTattle records the source as unavailable/stale rather than inventing continuity. | Local erase removes observations; identity reset separately rotates the Keychain pseudonym. |
@@ -155,7 +155,7 @@ owner-only permissions. Important entries include:
 
 | State | Purpose | Retention behavior |
 | --- | --- | --- |
-| `local-unified-index-v1.sqlite` plus device salt | Canonical replay-safe Codex usage/quota/tool projection and source provenance. | Accumulates locally; the 30-day UI horizon is not retention. |
+| `local-unified-index-v1.sqlite` plus device salt and `local-unified-index-model-token-epoch-v1` | Canonical replay-safe Codex usage/quota/tool projection and source provenance. The owner-only epoch file beside the salt holds only this installation's model-name pass-through day, the first day whose contributed usage may carry unreviewed model names as plain text. | Accumulates locally; the 30-day UI horizon is not retention. The epoch file is created once from the published index value and never rewritten; keep it with the salt. |
 | `inference-timing-v2/model-performance-snapshot.json` | At most twelve default UTC period/mode and twelve requested calendar/window completed timing projections, fixed model IDs, a validated IANA time zone, and numeric bins; 4 MiB owner-only, schema/digest-checked v6 envelope bound to the configured Codex source. Cache keys include period, speed mode, calendar and any exact end instant. | Uses the same atomic snapshot transport as Overview. Earlier receipts, including UTC-only v5 projections, are preserved and refused until reconstruction from retained timing rows produces a v6 replacement; they are never relabeled as local-calendar data. Unknown and mixed-mode turns are excluded from all selectable modes. Restored measurements keep their observation date while background scanning runs or fails; incomplete scans cannot replace them. First result saves immediately, then hourly, with latest completed results flushed on clean shutdown. |
 | `inference-timing-v2/source-<Codex-home digest>/timing-experiment.sqlite` (development source) | Separate owner-only timing sidecar: one row per completed turn, counts/durations/coverage, local HMAC keys, source cursors and bounded pending state. No raw content or IDs. | Maximum 256 MiB per selected source; parser method 2 and SQLite user version 4. The forward migration retains existing TPS/TTFT, adds nullable completion/mode fields and source revision counters, and fences older writers. The legacy unscoped sidecar is preserved without reading or migrating its unknown source provenance; first use rebuilds measurements from retained source logs. Incompatible stores, including version 1, are preserved and refused. Display periods do not delete evidence or migrate the accounting index. |
 | `inference-timing-v2/source-<Codex-home digest>/tool-free-v1/timing-experiment.sqlite` (development source) | Independent supplement for reconciled single-response turns without tools, plus its own source cursors and bounded scalar pending state. Shares the original private timing correlation key for local joins only. | Maximum 256 MiB; parser method 3 and SQLite user version 5. Its forward migration preserves previous supplement measurements and fences older writers; the original primary store remains separate. An incompatible or unavailable supplement does not hide original measurements. |
@@ -247,6 +247,22 @@ as:
 - timestamps, token counts, standard API-price-equivalent cost, quota windows,
   resets, coverage, and fixed diagnostic/outcome codes; and
 - source/provenance versions needed for replay, deduplication, and correction.
+
+Model names are vocabulary, not account identifiers
+([decision](../decisions/2026-10-02-catalog-vocabulary-plain-text.md)). For
+usage on or after an installation's recorded model-name pass-through day, the
+v1.x usage records carry each model label as plain text, exactly as Codex
+reported it, when it fits the wire grammar (`[A-Za-z0-9._:-]`, 1–64
+characters). This includes models TiboTattle has not reviewed and names chosen
+for a custom provider or deployment. A name outside that grammar, or one that
+trips the contract's privacy canary or a v1.0 forbidden transport value, is
+shared only as `unrecognized`. Only an exact compiled catalog id is shared
+with a reviewed provider; other names carry provider `unknown`. Usage before
+the pass-through day keeps its earlier reviewed id or `unknown`. On the production v1.2 path, analytics check
+the stored name against the reviewed catalog after resolving duplicates.
+An unreviewed name is withheld from the public model breakdown. A literal
+`unknown` has no name to look up. Recovering it needs new evidence from the
+original device and a successful correction.
 
 It excludes prompts, responses, reasoning text, commands, repository/file
 paths, URLs, credentials, emails, account names, raw local account identifiers,

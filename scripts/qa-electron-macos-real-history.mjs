@@ -2725,7 +2725,8 @@ async function assertCommunity(session, health, terminalStatus) {
     const bridge = globalThis.tibotattleDesktop;
     const accountlessMode = bridge?.version === 'v1'
       && typeof bridge.getSharingPreference === 'function'
-      && document.documentElement.classList.contains('electron-accountless-sharing');
+      && typeof bridge.setSharingEnabled === 'function'
+      && typeof bridge.sharingNoticePresented === 'function';
     let preference = null;
     if (accountlessMode) {
       try {

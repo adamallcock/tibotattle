@@ -28,6 +28,7 @@ export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V4 = 'tibotattle-signed-macos-pro
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5 = 'tibotattle-signed-macos-production-update-v5';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6 = 'tibotattle-signed-macos-production-update-v6';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7 = 'tibotattle-signed-macos-production-update-v7';
+export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8 = 'tibotattle-signed-macos-production-update-v8';
 const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v2': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V2 }),
   'tibotattle-production-electron-update-intake-v3': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V3, predecessorUserVersion: 11 }),
@@ -35,6 +36,7 @@ const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v5': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5, predecessorUserVersion: 12 }),
   'tibotattle-production-electron-update-intake-v6': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, predecessorUserVersion: 12, checkPostRestartActivity: true }),
   'tibotattle-production-electron-update-intake-v7': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, predecessorUserVersion: 12, checkPostRestartActivity: true }),
+  'tibotattle-production-electron-update-intake-v8': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8, predecessorUserVersion: 12, checkPostRestartActivity: true }),
 });
 const retainedProductionUpdateRoute = input => PRODUCTION_UPDATE_ROUTES[input.schemaVersion]?.predecessorUserVersion !== undefined;
 const ELECTRON_020 = resolveMacOSProductionUpdatePredecessor({ schemaVersion: 'tibotattle-production-electron-update-intake-v1' });
@@ -415,8 +417,8 @@ export async function waitForProductionUpdateSuccessor({ appPath, predecessorPid
   }, 180000, 'updater_relaunch', { now, sleep });
 }
 // v3's verified 026 reader admits live v11 while the successor migrates a
-// staging clone. The v4 through v6 readers already use format 12. Each route
-// requires its exact format and intact metadata, through read-only handles.
+// staging clone. Later predecessors use v12. Both must refuse v14 with
+// exact compatibility metadata before the current reader verifies it.
 export async function readProductionUpdateSuccessorState(stateRoot, predecessorIndex, predecessorUserVersion = 11) {
   if (![11, 12].includes(predecessorUserVersion)) fail('successor_state_schema');
   let database;
@@ -425,10 +427,10 @@ export async function readProductionUpdateSuccessorState(stateRoot, predecessorI
   } catch (error) {
     if (error?.code !== 'local_unified_index_schema_newer') throw error;
     const compatibility = error.compatibility;
-    if (predecessorUserVersion !== 11 || compatibility?.accessMode !== 'read' || compatibility.supportedUserVersion !== 11
-      || compatibility.databaseUserVersion !== 12 || compatibility.formatUserVersion !== 12
-      || compatibility.minimumReaderUserVersion !== 12 || compatibility.minimumWriterUserVersion !== 12
-      || compatibility.requiredUserVersion !== 12) fail('successor_state_schema');
+    if (compatibility?.accessMode !== 'read' || compatibility.supportedUserVersion !== predecessorUserVersion
+      || compatibility.databaseUserVersion !== 14 || compatibility.formatUserVersion !== 14
+      || compatibility.minimumReaderUserVersion !== 14 || compatibility.minimumWriterUserVersion !== 14
+      || compatibility.requiredUserVersion !== 14) fail('successor_state_schema');
     // Every current-schema read, shape or integrity failure is terminal.
     return readSignedReplacementState(stateRoot);
   }
@@ -442,7 +444,7 @@ export async function readProductionUpdateSuccessorState(stateRoot, predecessorI
       fail('successor_state_schema');
     }
     if (database.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') fail('successor_state_database_integrity');
-    return predecessorUserVersion === 12 ? readSignedReplacementState(stateRoot) : null;
+    return null;
   } finally { database.close(); }
 }
 export async function waitForProductionUpdateSuccessorState({ stateRoot, predecessorIndex, predecessorUserVersion = 11, successorPid, successorFingerprint }, {

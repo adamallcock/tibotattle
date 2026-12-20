@@ -37,6 +37,22 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+## [0.1.33](./release-notes/0.1.33.md) - 2026-12-20
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.33) ·
+[changes since 0.1.32](https://github.com/adamallcock/tibotattle/compare/v0.1.32...v0.1.33)
+
+- Choose **Update local usage** to recover model names from retained Codex
+  logs. Verified corrections for GPT-6.3 Astra can now include Persistent
+  effort while preserving event identities and token counts.
+- Save eligible names locally for later recognition. Optional sharing
+  includes eligible names in plain text, including custom deployment names,
+  starting on the first UTC day after both the upgrade and the last
+  previously indexed day.
+- Upgrade the local index to format 14. Older apps cannot open the upgraded
+  index. Keep the app data and let the first refresh finish.
+
 ## [0.1.32](./release-notes/0.1.32.md) - 2026-12-12
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32) ·

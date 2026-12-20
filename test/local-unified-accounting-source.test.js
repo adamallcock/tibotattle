@@ -396,7 +396,7 @@ test("exact occurrence plans survive canonical collisions and dual quota windows
     assert.deepEqual(unchanged.prepare(
       "SELECT * FROM usage_event ORDER BY event_key",
     ).all(), before);
-    assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 12);
+    assert.equal(unchanged.prepare("PRAGMA user_version").get().user_version, 14);
     unchanged.close();
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
@@ -661,7 +661,7 @@ test("attribution reads remain deterministic across interleaved long sources and
     assert.doesNotMatch(plans, /USE TEMP B-TREE/u,
       "ordered predecessor seeks must not sort an entire source/session per usage");
     assert.deepEqual(readUnifiedIndexGenerationDescriptor(database), before);
-    assert.equal(database.prepare("PRAGMA user_version").get().user_version, 12);
+    assert.equal(database.prepare("PRAGMA user_version").get().user_version, 14);
     database.exec("ROLLBACK");
   } finally {
     database.close();
@@ -1308,84 +1308,86 @@ test("current inherited-model provenance remains generation-bound through accoun
   }
 });
 
-test("v22 and v23 mixed cache-write provenance rebuilds and reads back a generation-bound summary", async () => {
-  const { root, indexFile } = await createIndex({
-    inheritedModel: true,
-    mixedCacheWriteProvenance: true,
-  });
-  try {
-    const database = openLocalUnifiedIndex(indexFile);
-    database.prepare("UPDATE parser_version SET parser_version = ? WHERE parser_version = ?")
-      .run("unified-rollout-typed-v22-parent-model-cache-write-zero",
-        `${LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION}-cache-write-zero`);
-    const generation = readUnifiedIndexGenerationDescriptor(database);
-    const before = database.prepare(`
-      SELECT p.parser_version AS parserVersion, COUNT(*) AS records
-      FROM usage_event u JOIN parser_version p ON p.id = u.parser_version_id
-      GROUP BY p.parser_version ORDER BY p.parser_version
-    `).all();
-    database.close();
-    const expectedVersions = [
-      LOCAL_UNIFIED_INDEX_PARSER_VERSION,
-      `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-cache-write-zero`,
-      LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION,
-      "unified-rollout-typed-v22-parent-model-cache-write-zero",
-    ].sort();
-    assert.deepEqual(before.map((row) => row.parserVersion), expectedVersions);
-    const scan = createLocalUnifiedAccountingSource({
-      indexFile,
-      expectedGeneration: generation,
-      requireComplete: true,
-      verifyPublishedGeneration: true,
+for (const priorVersion of [22, 23]) {
+  test(`v${priorVersion} and v24 mixed cache-write provenance rebuilds and reads back a generation-bound summary`, async () => {
+    const { root, indexFile } = await createIndex({
+      inheritedModel: true,
+      mixedCacheWriteProvenance: true,
     });
-    const result = await scan({ startAt: START_AT, endAt: END_AT });
-    assert.equal(result.parserVersion, null, "mixed provenance is not collapsed to one stamp");
-    assert.equal(result.compatibility.status, "compatible");
-    assert.deepEqual(result.compatibility.parserVersions, expectedVersions);
-    assert.equal(result.coverage.generationProof, true);
-    assert.equal(result.coverage.status, "complete");
+    try {
+      const database = openLocalUnifiedIndex(indexFile);
+      database.prepare("UPDATE parser_version SET parser_version = ? WHERE parser_version = ?")
+        .run(`unified-rollout-typed-v${priorVersion}-parent-model-cache-write-zero`,
+          `${LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION}-cache-write-zero`);
+      const generation = readUnifiedIndexGenerationDescriptor(database);
+      const before = database.prepare(`
+        SELECT p.parser_version AS parserVersion, COUNT(*) AS records
+        FROM usage_event u JOIN parser_version p ON p.id = u.parser_version_id
+        GROUP BY p.parser_version ORDER BY p.parser_version
+      `).all();
+      database.close();
+      const expectedVersions = [
+        LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+        `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-cache-write-zero`,
+        LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION,
+        `unified-rollout-typed-v${priorVersion}-parent-model-cache-write-zero`,
+      ].sort();
+      assert.deepEqual(before.map((row) => row.parserVersion), expectedVersions);
+      const scan = createLocalUnifiedAccountingSource({
+        indexFile,
+        expectedGeneration: generation,
+        requireComplete: true,
+        verifyPublishedGeneration: true,
+      });
+      const result = await scan({ startAt: START_AT, endAt: END_AT });
+      assert.equal(result.parserVersion, null, "mixed provenance is not collapsed to one stamp");
+      assert.equal(result.compatibility.status, "compatible");
+      assert.deepEqual(result.compatibility.parserVersions, expectedVersions);
+      assert.equal(result.coverage.generationProof, true);
+      assert.equal(result.coverage.status, "complete");
 
-    // Exercise the ordinary production rebuild, its persisted cache validator,
-    // and the following generation-bound read, not only an injected scanner.
-    const stateFile = join(root, "local-collector-state-v1.sqlite");
-    const cache = await refreshReplaySafeAccountingCache({
-      stateFile,
-      sourceMode: "unified",
-      unifiedIndexFile: indexFile,
-      expectedGeneration: generation,
-      contextBehavior: "legacy_zero",
-      now: () => Date.parse(END_AT),
-      codexHome: root,
-    });
-    assert.equal(cache.history.status, "available");
-    assert.equal(cache.history.period.events, 4);
-    assert.equal(cache.history.period.totalTokens, 112);
-    assert.equal(cache.sourceDescriptor.parserVersion, null);
-    assert.equal(cache.sourceDescriptor.generationMatched, true);
-    assert.equal(cache.sourceDescriptor.fallbackCount, 0);
-    const readback = await readReplaySafeAccountingCache({
-      stateFile,
-      sourceMode: "unified",
-      expectedGeneration: generation,
-      contextBehavior: "legacy_zero",
-      now: () => Date.parse(END_AT),
-    });
-    assert.equal(readback.status, "available");
-    assert.equal(readback.cache.history.status, "available");
-    assert.deepEqual(readback.cache.history.period, cache.history.period);
-    assert.deepEqual(readback.cache.sourceDescriptor, cache.sourceDescriptor);
-    const afterDatabase = openLocalUnifiedIndex(indexFile, { readOnly: true });
-    const after = afterDatabase.prepare(`
-      SELECT p.parser_version AS parserVersion, COUNT(*) AS records
-      FROM usage_event u JOIN parser_version p ON p.id = u.parser_version_id
-      GROUP BY p.parser_version ORDER BY p.parser_version
-    `).all();
-    afterDatabase.close();
-    assert.deepEqual(after, before, "rebuilding never rewrites the row-level assumption stamps");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      // Exercise the ordinary production rebuild, its persisted cache validator,
+      // and the following generation-bound read, not only an injected scanner.
+      const stateFile = join(root, "local-collector-state-v1.sqlite");
+      const cache = await refreshReplaySafeAccountingCache({
+        stateFile,
+        sourceMode: "unified",
+        unifiedIndexFile: indexFile,
+        expectedGeneration: generation,
+        contextBehavior: "legacy_zero",
+        now: () => Date.parse(END_AT),
+        codexHome: root,
+      });
+      assert.equal(cache.history.status, "available");
+      assert.equal(cache.history.period.events, 4);
+      assert.equal(cache.history.period.totalTokens, 112);
+      assert.equal(cache.sourceDescriptor.parserVersion, null);
+      assert.equal(cache.sourceDescriptor.generationMatched, true);
+      assert.equal(cache.sourceDescriptor.fallbackCount, 0);
+      const readback = await readReplaySafeAccountingCache({
+        stateFile,
+        sourceMode: "unified",
+        expectedGeneration: generation,
+        contextBehavior: "legacy_zero",
+        now: () => Date.parse(END_AT),
+      });
+      assert.equal(readback.status, "available");
+      assert.equal(readback.cache.history.status, "available");
+      assert.deepEqual(readback.cache.history.period, cache.history.period);
+      assert.deepEqual(readback.cache.sourceDescriptor, cache.sourceDescriptor);
+      const afterDatabase = openLocalUnifiedIndex(indexFile, { readOnly: true });
+      const after = afterDatabase.prepare(`
+        SELECT p.parser_version AS parserVersion, COUNT(*) AS records
+        FROM usage_event u JOIN parser_version p ON p.id = u.parser_version_id
+        GROUP BY p.parser_version ORDER BY p.parser_version
+      `).all();
+      afterDatabase.close();
+      assert.deepEqual(after, before, "rebuilding never rewrites the row-level assumption stamps");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("unsupported mixed parser stamps stay blocked even alongside an attested source gap", async () => {
   for (const quarantined of [false, true]) {
@@ -1426,7 +1428,7 @@ test("unsupported mixed parser stamps stay blocked even alongside an attested so
         "unified-rollout-typed-v21-cache-write-zero",
         "unified-rollout-typed-v22-partial",
         "unified-rollout-typed-v22-parent-model-partial-cache-write-zero",
-        "unified-rollout-typed-v24-cache-write-zero",
+        "unified-rollout-typed-v25-cache-write-zero",
         `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-cache-write-zero-unknown`,
         "unknown-parser-cache-write-zero",
       ]) {

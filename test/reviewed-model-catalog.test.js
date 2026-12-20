@@ -7,11 +7,15 @@ import {
   REVIEWED_MODEL_CATALOG, REVIEWED_CODEX_MODEL_IDS, TELEMETRY_MODEL_IDS,
   REVIEWED_MODEL_CATALOG_VERSION, assertReviewedModelCatalogCompleteness,
   reviewedModelIdentity, codexRequestReasoningEffort, parseTelemetryContribution,
-  codexCacheReasoningConfiguration,
+  codexCacheReasoningConfiguration, guardCatalogToken,
 } from "@app-usagemonitor/telemetry-contract";
 import * as browser from "../apps/web/public/telemetry-shared.generated.js";
 import * as publicCatalog from "../apps/web/public/model-catalog.generated.js";
-import { recognizedCodexModelId, codexModelPricingStatus, codexModelAllowanceTrack } from "../src/export/registries.js";
+import {
+  ANTHROPIC_CLAUDE_MODEL_IDS, OPENAI_CODEX_MODEL_IDS, exportModelProvider, recognizedExportModelId,
+  recognizedCodexModelId, codexModelPricingStatus, codexModelAllowanceTrack,
+} from "../src/export/registries.js";
+import { projectTelemetryModelIdentity } from "../src/contribution/telemetry-v1-chunks.js";
 import { telemetryV01Golden } from "./fixtures/telemetry-contract-vectors.mjs";
 import { sha256Json } from "./helpers/pricing-hash.js";
 
@@ -187,4 +191,105 @@ test("the exported vocabulary contract accepts the shipped catalog and refuses b
   refuses([entry({ priceModelId: "gpt-absent" })], /prices against an unreviewed/u);
   refuses([{ ...entry() }], /is not frozen/u);
   refuses([Object.freeze({ ...entry(), extra: 1 })], /does not carry exactly/u);
+});
+
+// Pass-through days (KC-3) ship each declared model name verbatim, and the
+// projection names its provider only when the name is byte-equal to a
+// compiled catalog id. A compiled id that is removed, re-cased or moved to
+// another provider flips already-uploaded pass-through days from
+// `openai_codex` to `unknown` (or between providers), which the server's
+// frozen correction proof refuses forever: the device's domain wedges.
+// Adding an id flips `unknown` to `openai_codex`; that needs the id on the
+// deployed server's correction allowlist (F4) until correction v2 is live,
+// and it stalls the domain for at most one marker bracket because the
+// attribution delta of a provider promotion (D-ATTR) is not built (PLAN D-12).
+// Snapshot of 0.1.32's compiled `[...OPENAI_CODEX_MODEL_IDS,
+// ...ANTHROPIC_CLAUDE_MODEL_IDS]`. Append to it in the same change that adds
+// a compiled id; never edit or remove a row.
+const COMPILED_MODEL_IDENTITY_FLOOR = Object.freeze([
+  ["codex-auto-review", "openai_codex"],
+  ["gpt-4-turbo-2024-04-09", "openai_codex"],
+  ["gpt-4.1", "openai_codex"],
+  ["gpt-4.1-mini", "openai_codex"],
+  ["gpt-4.1-nano", "openai_codex"],
+  ["gpt-4o", "openai_codex"],
+  ["gpt-4o-2024-05-13", "openai_codex"],
+  ["gpt-4o-mini", "openai_codex"],
+  ["gpt-5", "openai_codex"],
+  ["gpt-5-codex", "openai_codex"],
+  ["gpt-5-mini", "openai_codex"],
+  ["gpt-5-nano", "openai_codex"],
+  ["gpt-5-pro", "openai_codex"],
+  ["gpt-5.1", "openai_codex"],
+  ["gpt-5.1-codex", "openai_codex"],
+  ["gpt-5.1-codex-mini", "openai_codex"],
+  ["gpt-5.2", "openai_codex"],
+  ["gpt-5.2-codex", "openai_codex"],
+  ["gpt-5.2-pro", "openai_codex"],
+  ["gpt-5.3-codex", "openai_codex"],
+  ["gpt-5.3-codex-spark", "openai_codex"],
+  ["gpt-5.4", "openai_codex"],
+  ["gpt-5.4-mini", "openai_codex"],
+  ["gpt-5.4-nano", "openai_codex"],
+  ["gpt-5.4-pro", "openai_codex"],
+  ["gpt-5.5", "openai_codex"],
+  ["gpt-5.5-codex", "openai_codex"],
+  ["gpt-5.5-pro", "openai_codex"],
+  ["gpt-5.6-luna", "openai_codex"],
+  ["gpt-5.6-sol", "openai_codex"],
+  ["gpt-5.6-sol-wm", "openai_codex"],
+  ["gpt-5.6-terra", "openai_codex"],
+  ["gpt-6-astra", "openai_codex"],
+  ["o1", "openai_codex"],
+  ["o1-pro", "openai_codex"],
+  ["o3", "openai_codex"],
+  ["o3-mini", "openai_codex"],
+  ["o3-pro", "openai_codex"],
+  ["o4-mini", "openai_codex"],
+  ["gpt-6-sol", "openai_codex"],
+  ["gpt-6-luna", "openai_codex"],
+  ["gpt-6.1-astra", "openai_codex"],
+  ["gpt-6.1-sol", "openai_codex"],
+  ["gpt-6.1-terra", "openai_codex"],
+  ["gpt-6.2-astra", "openai_codex"],
+  ["gpt-6.2-astra-law", "openai_codex"],
+  ["gpt-6.2-sol", "openai_codex"],
+  ["gpt-6.3-astra", "openai_codex"],
+  ["gpt-6.3-astra-healthcare", "openai_codex"],
+  ["claude-fable-5", "anthropic_claude_code"],
+  ["claude-fable-5-1", "anthropic_claude_code"],
+  ["claude-haiku-4-5-20251001", "anthropic_claude_code"],
+  ["claude-mythos-5-1", "anthropic_claude_code"],
+  ["claude-opus-4-8", "anthropic_claude_code"],
+  ["claude-opus-5", "anthropic_claude_code"],
+  ["claude-opus-5-5", "anthropic_claude_code"],
+  ["claude-sonnet-4-6", "anthropic_claude_code"],
+  ["claude-sonnet-5", "anthropic_claude_code"],
+]);
+
+test("compiled model identities are append-only for pass-through projection", () => {
+  const wedge = "compiled model ids are append-only, lowercase and provider-stable: "
+    + "a change wedges pass-through days (see COMPILED_MODEL_IDENTITY_FLOOR)";
+  const compiled = [
+    ...OPENAI_CODEX_MODEL_IDS.map((id) => [id, "openai_codex"]),
+    ...ANTHROPIC_CLAUDE_MODEL_IDS.map((id) => [id, "anthropic_claude_code"]),
+  ];
+  for (const [id, provider] of COMPILED_MODEL_IDENTITY_FLOOR) {
+    assert.equal(recognizedExportModelId(id), id, `${id}: ${wedge}`);
+    assert.equal(exportModelProvider(id), provider, `${id}: ${wedge}`);
+    assert.deepEqual(projectTelemetryModelIdentity({
+      model_id: "unknown", model_token_disposition: "wire_token", model_token: id,
+    }, { passThrough: true }), { modelId: id, provider }, `${id}: ${wedge}`);
+  }
+  for (const [id, provider] of compiled) {
+    assert.equal(id, id.toLowerCase(), `${id}: ${wedge}`);
+    assert.deepEqual(guardCatalogToken(id), { status: "token", token: id }, `${id}: ${wedge}`);
+    assert.equal(REVIEWED_MODEL_CATALOG.find((entry) => entry.id === id)?.provider, provider);
+  }
+  assert.equal(new Set(compiled.map(([id]) => id)).size, compiled.length);
+  assert.deepEqual(
+    compiled.map((pair) => pair.join("\0")).sort(),
+    COMPILED_MODEL_IDENTITY_FLOOR.map((pair) => pair.join("\0")).sort(),
+    "a newly compiled id extends COMPILED_MODEL_IDENTITY_FLOOR in the same change (F4, D-ATTR)",
+  );
 });

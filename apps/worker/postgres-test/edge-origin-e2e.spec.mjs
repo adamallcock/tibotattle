@@ -110,12 +110,9 @@ import { runTelemetryV11Sync } from "../test/helpers/contribution-v11-runner.js"
 import { runTelemetryV12Sync } from "../test/helpers/contribution-v12-runner.js";
 import {
   createTelemetryV11Envelope,
-  createUnifiedIndexWriter,
-  openLocalUnifiedIndex,
-  outcomeOrdinal,
-  reasoningEffortOrdinal,
   runIncrementalContributionSyncOnce,
   syncPreparedContributionEntryOnce,
+  writeUnifiedIndex,
 } from "../test/helpers/contribution-shipped-client.js";
 import { createTelemetryV12Envelope } from "../../../src/platform/telemetry-v12-envelope.js";
 import { liveWriteRows } from "../scripts/edge-live-check.mjs";
@@ -1403,33 +1400,6 @@ test("S5 v1.2: a shipped social client and a shipped accountless client sync thr
   assert.deepEqual(await v12Counts(f, device.participantId), accountlessCounts);
   assert.ok(laboratory.state.originRewrites >= 2);
 });
-
-/** root test/contribution-v1-sync-engine.test.js writeEvents: a real local unified index. */
-async function writeUnifiedIndex(file, events) {
-  const database = openLocalUnifiedIndex(file, { readOnly: false, create: true });
-  const writer = createUnifiedIndexWriter(database, { contractVersion: "telemetry-contribution-v0.1" });
-  const accountScopeId = writer.internAccountScope({
-    status: "unavailable", reason: "missing_account", planType: null, scopeLocal: null,
-  });
-  for (const event of events) {
-    writer.writeUsageEvent({
-      eventKey: event.eventKey, observedAtMs: event.observedAtMs, sessionLocal: Buffer.alloc(32, 0x0c),
-      accountScopeId, modelId: writer.internModel("gpt-5.6-sol", "recognized"),
-      tierId: writer.internTier({
-        apiServiceTier: "unknown", billingSurface: "chatgpt_subscription", codexSpeedMode: "standard",
-        tierSource: "rollout_thread_settings", providerTierRaw: "default",
-      }),
-      surfaceId: writer.internSurface({
-        agentScope: "root", surface: "extension_or_ide", threadSource: "rollout", lineageDisposition: "standalone",
-      }),
-      quotaObservationId: null, reasoningEffort: reasoningEffortOrdinal("medium"), outcome: outcomeOrdinal("unknown"),
-      tokensInUncached: event.tokens, tokensInCacheRead: null, tokensInCacheWrite: null,
-      tokensInCacheWrite5m: null, tokensInCacheWrite1h: null, tokensOutText: 1, tokensOutReasoning: null,
-      tokensOutCombined: null, totalInputContext: null,
-    });
-  }
-  await writer.close({ integrityCheck: true, fsyncPath: null });
-}
 
 /** The intake spec's synthetic v0.1 contribution: one usage event, one quota snapshot. */
 function v01Contribution() {

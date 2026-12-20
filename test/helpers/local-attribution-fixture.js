@@ -19,10 +19,21 @@ export function attributionFixtureMarker(overrides = {}) {
   };
 }
 
+// A pass-through day no fixture day reaches: every day projects in legacy mode,
+// so expected bytes are those of a token-less index (C-KC3 §6 fixture rule).
+export const ATTRIBUTION_FIXTURE_LEGACY_EPOCH = "9999-12-31";
+
 /** Synthetic, content-free current-schema publication through the real writer. */
 export async function writeAttributionFixture(
   file,
-  { plans = ["pro", "plus"], publish = true, observedAtMs = ATTRIBUTION_FIXTURE_START, boundaryFlags = [] } = {},
+  {
+    plans = ["pro", "plus"], publish = true, observedAtMs = ATTRIBUTION_FIXTURE_START, boundaryFlags = [],
+    modelTokenPassThroughFromDay = ATTRIBUTION_FIXTURE_LEGACY_EPOCH,
+    // Per event (by plan index): `{ model: [id, recognition], token:
+    // { disposition, token } }` as v24 ingest stores them, and an offset from
+    // `observedAtMs` (default one second apart).
+    declarations = [], eventOffsetsMs = [],
+  } = {},
 ) {
   if (!Number.isSafeInteger(observedAtMs) || observedAtMs < 0) {
     throw new TypeError("observedAtMs must be a non-negative safe integer");
@@ -39,19 +50,24 @@ export async function writeAttributionFixture(
   const source = { sourceLocal: Buffer.alloc(32, 1), sourceOrdinal: 0, sessionLocal: Buffer.alloc(32, 21) };
   const accountScopeId = writer.internAccountScope({ status: "unavailable", reason: "missing_account", planType: null, scopeLocal: null });
   const modelId = writer.internModel("gpt-5.6-sol", "recognized");
+  const modelFor = (declaration) => declaration?.model === undefined
+    ? modelId : writer.internModel(declaration.model[0], declaration.model[1]);
+  const modelTokenFor = (declaration) => declaration?.token === undefined
+    ? null : writer.internModelToken(declaration.token.disposition, declaration.token.token ?? null);
   const tierId = writer.internTier({ apiServiceTier: "unknown", billingSurface: "chatgpt_subscription",
     codexSpeedMode: "standard", tierSource: "unknown", providerTierRaw: null });
   const surfaceId = writer.internSurface({ agentScope: "root", surface: "cli_exec", threadSource: "user", lineageDisposition: "standalone" });
   for (const [index, planType] of plans.entries()) {
     const eventKey = Buffer.alloc(32); eventKey.writeUInt32BE(index + 1, 28);
-    const eventObservedAtMs = observedAtMs + index * 1_000;
+    const eventObservedAtMs = observedAtMs + (eventOffsetsMs[index] ?? index * 1_000);
     const window = { observedAtMs: eventObservedAtMs, limitId: "codex", slot: "secondary", planType, usedPercent: 10 + index,
       resetsAtMs: observedAtMs + 604_800_000, durationMins: 10_080 };
     const canonicalObservationId = writer.internQuota(window);
     writer.writeQuotaOccurrence({ ...source, sourceOffset: index + 1, generationId: generation.generationId,
       surfaceId, canonicalObservationId, ...window, provider: "openai_codex", slotOrder: 0, admission: "admitted" });
     writer.writeUsageEvent({ ...source, eventKey, observedAtMs: eventObservedAtMs, sourceOffset: index + 1, generationId: generation.generationId,
-      accountScopeId, modelId, tierId, surfaceId, quotaObservationId: canonicalObservationId,
+      accountScopeId, modelId: modelFor(declarations[index]), modelTokenId: modelTokenFor(declarations[index]),
+      tierId, surfaceId, quotaObservationId: canonicalObservationId,
       reasoningEffort: 4, outcome: 5, tierObservedAtMs: null,
       tokensInUncached: 10, tokensInCacheRead: 20, tokensInCacheWrite: 0, tokensInCacheWrite5m: null,
       tokensInCacheWrite1h: null, tokensOutText: 1, tokensOutReasoning: 0, tokensOutCombined: null,
@@ -77,7 +93,7 @@ export async function writeAttributionFixture(
   writer.writeMeta("status", "complete");
   if (publish) writer.finalizeGeneration({ status: "complete", blockReason: null, discoveredSourceCount: 1,
     discoveredSourceBytes: 4096, indexedSourceCount: 1, indexedSourceBytes: 4096,
-    discoveryComplete: true, diagnosticsComplete: true });
+    discoveryComplete: true, diagnosticsComplete: true, modelTokenPassThroughFromDay });
   await writer.close({ fsyncPath: file });
   return generation;
 }

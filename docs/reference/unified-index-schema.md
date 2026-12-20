@@ -11,6 +11,10 @@ The unified local index is TiboTattle's canonical replay-safe projection of
 Codex usage, quota, tool, lineage, source, and generation provenance. It is a
 content-free SQLite database: its schema deliberately has no column for prompt,
 response, reasoning, command, repository, filename, or arbitrary free text.
+The only rollout-declared string a usage fact can reference is its model name,
+and only inside the bounded v1.x wire grammar (`model_token`, see
+[model tokens and pass-through day](#model-tokens-and-pass-through-day)).
+`source_cursor.carry_model` keeps a source's last declared model for resume.
 
 The current Electron macOS installation stores the index at
 `~/Library/Application Support/TiboTattle/companion-state/local-unified-index-v1.sqlite`.
@@ -30,8 +34,8 @@ one another:
 | --- | --- | --- |
 | Stable filename | `local-unified-index-v1.sqlite` | Machine path continuity across app releases. |
 | Schema-family metadata | `local-unified-index-v2` | Logical family stored in `meta.schema_version`. |
-| SQLite `PRAGMA user_version` | `12` | Table/index/migration and interpretation compatibility generation. |
-| Parser version | `unified-rollout-typed-v23` | Meaning and provenance of facts extracted from rollout sources, including exact guardian auto-review classification, reviewed model identities through GPT-6.3 Astra and Astra Healthcare, Standard/Fast/Ultrafast tier observations, structural record classification, paginated history boundaries, and exact selected input/output totals. |
+| SQLite `PRAGMA user_version` | `14` | Table/index/migration and interpretation compatibility generation. |
+| Parser version | `unified-rollout-typed-v24` | Meaning and provenance of facts extracted from rollout sources, including guarded model names, exact guardian auto-review classification, reviewed model identities through GPT-6.3 Astra and Astra Healthcare, Standard/Fast/Ultrafast tier observations, structural record classification, paginated history boundaries, and exact selected input/output totals. |
 | Source identity version | `codex-immutable-rollout-v1` | Rules for physical rollout identity/generation. |
 
 The application id is a separate SQLite format guard. A file with the wrong
@@ -55,17 +59,20 @@ open.
 | 10 | One opened physical source snapshot per scan; source dev/inode/time identity and quarantine of malformed accounting or unfinished tails. | Changed damaged sources retry from byte zero; unchanged quarantined sources terminate cheaply. |
 | 11 | Required source- and quota-keyed usage indexes. | Schema 10 migrates additively on a staged copy; the indexes bound late source quarantine and orphan quota cleanup. |
 | 12 | Forward-only compatibility fence for local auto-review allowance interpretation. | No physical columns or tables change. The transactional migration preserves existing rows and sets format, minimum reader, and minimum writer versions to 12 so older applications refuse the database. |
+| 13 | Reserved development format. | Refuse it without changing the database. |
+| 14 | Guarded model names use the append-only `model_token` table and the nullable `usage_event.model_token_id` column, plus the pass-through day in `meta`. | Additive on a staged copy; existing rows keep a NULL token. Format, minimum reader, and minimum writer become 14, because an older app would re-project pass-through days as `unknown` and write rows without tokens. |
 
-The format layer can migrate versions 1 through 11 forward to 12.
+The format layer can migrate versions 1 through 12 forward to 14.
 Normal ingestion cold-rebuilds versions through 9 because their fact or source
-identity semantics differ; schemas 10 and 11 take the additive staged migration.
+identity semantics differ; schemas 10 through 12 take the additive staged
+migration.
 A newer version is not safe for an older reader. Migrations are transactional
 and forward-only; there is no supported in-place downgrade.
 
 Account/plan attribution does not require a new physical schema or relabeling
-an existing database. Current writable v12 opens also ensure compatible read
+an existing database. Current writable opens also ensure compatible read
 indexes for exact source/offset/time quota lookup and same-session counter
-predecessors. Read-only v12 inspection never adds indexes or mutates the file.
+predecessors. Read-only inspection never adds indexes or mutates the file.
 These indexes change query cost, not retained fact meanings or parser identity.
 
 Parser v11 is independent of the physical v11 index layout. It withholds an
@@ -107,7 +114,7 @@ Tier, effort, cumulative counters and replay admission are unchanged.
 
 Parser v15 introduced the per-event `-parent-model` and
 `-parent-model-partial` suffixes to record the inherited assumption;
-other records use the base and `-partial` stamps. Parsers v16 through v23 retain these
+other records use the base and `-partial` stamps. Parsers v16 through v24 retain these
 suffixes with their own version prefixes. They do not reclassify legacy inline
 inheritance. These are local provenance variants, not new physical schemas or
 telemetry fields. Cursor/generation stamps use the base parser version so warm refresh does not
@@ -187,11 +194,19 @@ vocabulary is widened.
 
 The opt-in local contribution reader `readDayWithV12Evidence(day)` derives
 successor boundary masks and same-session/millisecond ranks from these existing
-index facts; it adds no physical columns. It uses the same exact v15 through v23 boundary
+index facts; it adds no physical columns. It uses the same exact v15 through v24 boundary
 parser qualification as local cache analysis. A completed event-key boundary
 join can prove absence; an unavailable join cannot. Source generation/cursor
 ambiguity withholds order. This reader supplies evidence to dormant preparation
 and does not activate uploads or change the current cache method.
+
+Parser v24 keeps the declared model name in `model_token` when it passes
+`guardCatalogToken`. It checks the grammar before looking up the lowercase
+name in the reviewed catalog. A Unicode character such as the Kelvin sign
+cannot turn into a permitted letter through case folding. The `model`
+dimension continues to hold a reviewed identity or `unknown`. Local accounting
+uses that dimension. Only a source that can be read again supplies a new token
+on upgrade. A missing source keeps its existing facts and parser stamps.
 
 Parser v12 additionally preserves omitted or null usage counters as SQL NULL,
 including the cumulative cursor carried across refreshes. Explicit zero remains
@@ -214,13 +229,12 @@ records requires a separate response identity, replay and overlap reconciliation
 contract; this release does not claim record-only accounting support.
 
 Parser v21 added exact GPT-6.1 Terra declarations. Parser v22 added exact
-GPT-6.2 Astra, Sol, and Astra for Law declarations. Parser v23 adds exact GPT-6.3
+GPT-6.2 Astra, Sol, and Astra for Law declarations. Parser v23 added exact GPT-6.3
 Astra and Astra Healthcare declarations through the same reviewed catalog.
-Present sources reparse under the existing staged generation boundary with the
-same occurrence identities, token counters, source identity, and physical
-format 12. Missing or rotated sources retain their original model evidence and
-parser provenance. Retained v21 and v22 typed-tool evidence still qualifies
-under v23, and recorded coverage gaps remain visible. Speed, timing, and billing
+The v24 rescan preserves occurrence identities, token counters and source
+identity as it migrates a staged copy to format 14. Missing or rotated sources retain their original model evidence and
+parser provenance. Retained v21 through v23 typed-tool evidence still qualifies
+under v24, and recorded coverage gaps remain visible. Speed, timing, and billing
 each require their own evidence.
 
 The index's `reasoning_effort` remains the observed turn/request setting. The
@@ -233,8 +247,8 @@ effort. No effective-effort carry is inferred across compaction, fork or resume.
 Actual application/eligible-mode and installed-client evidence remains a
 qualification gate, separate from catalogue recognition.
 
-The foreground companion treats verified published v10 through v22 to v23
-parser upgrades as cold work even when the format version is already 12. The
+The foreground companion treats verified published v10 through v23 to v24
+parser upgrades as cold work even when the format version is already 14. The
 target and predecessor set are deliberately closed; current, unknown, malformed
 and future parser evidence cannot obtain a longer deadline. That run receives
 the same bounded four-hour deadline as an absent or supported older-schema
@@ -259,7 +273,7 @@ deadline or re-arm it indefinitely.
 | --- | --- | --- |
 | Format and parser | `meta`, `parser_version`, `ingest_run` | Family, parser semantics, and run receipts. |
 | Publication generation | `index_generation`, `generation_source`, `generation_issue`, `generation_issue_group` | Complete/partial staged generation, exact source coverage, and fixed issue vocabulary. |
-| Dimensions | `model`, `tier_semantics`, `surface_class`, `account_scope`, `source_dimension` | Interned closed or pseudonymous dimensions. |
+| Dimensions | `model`, `model_token`, `tier_semantics`, `surface_class`, `account_scope`, `source_dimension` | Interned closed or pseudonymous dimensions; `model_token` holds guarded declared model names, never out-of-grammar text. |
 | Quota | `quota_observation`, `quota_occurrence` | Sanitized provider quota evidence and deduplicated occurrences. |
 | Usage | `usage_event`, `usage_event_boundary` | Typed token/cost/outcome facts and content-free boundaries/order. |
 | Tools | `tool_class_count`, `tool_class_fact` | Closed tool-category counts/facts; no command or tool payload. |
@@ -281,6 +295,59 @@ deadline or re-arm it indefinitely.
   format.
 - Missing account/model/speed/coverage remains an explicit unavailable or
   unknown state.
+- A declared model name is stored only when `guardCatalogToken` passes it (the
+  v1.x wire grammar, case preserved). Any other declaration is recorded as
+  `out_of_grammar` with empty text. Token rows are never updated or deleted.
+
+## Model tokens and pass-through day
+
+`model_token(id, disposition, token)` is a STRICT, append-only table whose rows
+are never updated or deleted. `disposition` is `wire_token` or
+`out_of_grammar`. A `wire_token` CHECK admits 1 to 64 bytes without NUL and
+only grammar characters; it is defence in depth, a test proves it agrees with
+the guard, and the guard decides. An `out_of_grammar` row has empty text, so the
+index holds at most one. A NULL `usage_event.model_token_id` means a row written
+before parser v24 or a missing declaration; both project from the `model`
+dimension.
+
+**Pass-through day.** `meta.model_token_passthrough_from_day` (`YYYY-MM-DD`)
+is the first UTC day whose contributed usage may carry the stored name (see the
+[contribution rule](./schema-contracts.md#contribution-of-model-names)).
+It is minted once, when the first format-14 generation is published, as the UTC
+day after the later of the current UTC day and the latest indexed usage or
+quota day, so days an earlier client could already have shared fall before it
+(barring clock skew). Every later published generation
+carries it forward: staged clones inherit it and cold rebuilds stamp it. It is
+never rewritten.
+
+**Durable backup.** After that publication succeeds, the value is copied once
+into `local-unified-index-model-token-epoch-v1`, an owner-only sibling of the
+device salt. It holds exactly
+`{"passThroughFromDay":"YYYY-MM-DD","schemaVersion":"local-unified-index-model-token-epoch-v1"}`
+and a newline, at most 256 bytes. Creation writes and fsyncs an exclusive
+owner-only temporary file and hard-links it into place, so a torn file cannot
+appear; an existing file is never modified, and abandoned temporary files are
+removed. Without hard-link support the file stays absent and meta is the only
+copy. Inspection never follows a symlink and accepts only the canonical bytes
+of an owner-only regular file; anything else is invalid.
+
+**Plan.** Before publishing, ingest and rebuild read the live meta value, the
+latest indexed day and the file, and decide without throwing:
+
+- a valid meta value is always carried and never changed; a missing file is
+  restored from it;
+- a missing meta value is restored from a valid file;
+- with neither, a new day is minted at publication, unless the latest indexed
+  day could not be read;
+- an invalid file, an invalid meta value, or a file that disagrees with meta is
+  never repaired automatically.
+
+These faults never stop ingest or publication. Only contribution fails closed:
+a not-yet-recorded day is the retryable `index_unavailable`, while an invalid
+file, invalid meta or a disagreeing file is `model_token_epoch_unavailable`
+until an operator resolves it
+([recovery](../runbooks/unified-index-recovery.md#model-name-pass-through-day)).
+**Erase local data** removes the file with the rest of the state root.
 
 ## Generation and publication
 

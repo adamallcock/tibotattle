@@ -1711,7 +1711,8 @@ async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}) {
       const bridge = globalThis.tibotattleDesktop;
       const accountlessMode = bridge?.version === 'v1'
         && typeof bridge.getSharingPreference === 'function'
-        && document.documentElement.classList.contains('electron-accountless-sharing');
+        && typeof bridge.setSharingEnabled === 'function'
+        && typeof bridge.sharingNoticePresented === 'function';
       const preference = accountlessMode ? await bridge.getSharingPreference() : null;
       const sharingState = document.querySelector('#electron-accountless-community-state');
       const transport = document.querySelector('#electron-accountless-community-transport');

@@ -60,6 +60,8 @@ export async function preparePostgresClassificationCorrection(input: {
   readonly stream: PostgresClassificationStream;
   readonly beforeRecordJson: string;
   readonly afterRecordJson: string;
+  readonly beforeParserVersion?: string | null;
+  readonly afterParserVersion?: string | null;
 }): Promise<PostgresClassificationCorrection | null> {
   if (!input || (input.stream !== "usage" && input.stream !== "session")
       || ![10, 11, 12].includes(input.beforeFormat) || ![10, 11, 12].includes(input.afterFormat)
@@ -89,6 +91,21 @@ export async function preparePostgresClassificationCorrection(input: {
   const frozenAfter = { ...comparableAfter };
   if (providerChanged) { frozenBefore.provider = null; frozenAfter.provider = null; }
   if (modelChanged) { frozenBefore.modelId = null; frozenAfter.modelId = null; }
+  // v20–22 ignored Persistent and retained the earlier setting. Replaying
+  // v20 against the same inputs produced Max as well as missing effort.
+  // Require both immutable parser headers, a previously unidentified event,
+  // and the exact reviewed successor. Never infer an effort from a model.
+  const recoveredPersistent = input.beforeFormat === 12 && input.afterFormat === 12
+    && modelChanged && providerChanged && comparableAfter.modelId === "gpt-6.3-astra"
+    && (before.reasoningEffort === "unknown" || before.reasoningEffort === "max")
+    && comparableAfter.reasoningEffort === "persistent"
+    && ["unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22"]
+      .includes(input.beforeParserVersion ?? "")
+    // v24 adds an independent guarded name. Its reviewed Astra identity
+    // and effort semantics are unchanged from v23.
+    && (input.afterParserVersion === "unified-rollout-typed-v23"
+      || input.afterParserVersion === "unified-rollout-typed-v24");
+  if (recoveredPersistent) frozenAfter.reasoningEffort = before.reasoningEffort;
   const frozenJson = canonicalTelemetryV11Json(frozenBefore);
   if (frozenJson !== canonicalTelemetryV11Json(frozenAfter)) fail();
   if (!providerChanged && !modelChanged) return null;
@@ -99,7 +116,8 @@ export async function preparePostgresClassificationCorrection(input: {
   const [beforeDigest, afterDigest, invariantDigest] = await Promise.all([
     sha256Hex(beforeRecordJson), sha256Hex(afterRecordJson),
     sha256Hex(canonicalTelemetryV11Json([POSTGRES_CLASSIFICATION_CORRECTION_METHOD,
-      input.beforeFormat, input.afterFormat, input.stream, kind, frozenBefore])),
+      input.beforeFormat, input.afterFormat, input.stream, kind, frozenBefore,
+      ...(recoveredPersistent ? ["astra-persistent", input.beforeParserVersion, input.afterParserVersion] : [])])),
   ]);
   return Object.freeze({ methodVersion: POSTGRES_CLASSIFICATION_CORRECTION_METHOD, kind,
     beforeDigest, afterDigest, invariantDigest, beforeRecordJson, afterRecordJson });

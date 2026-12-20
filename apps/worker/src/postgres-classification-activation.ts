@@ -495,6 +495,8 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
       const before=await readPostgresClassificationRecords(client,s,beforeFormat,page.map(row=>row.before_id));
       const after=await readPostgresClassificationRecords(client,s,input.format,page.map(row=>row.after_id));
 
+      // A historical replay may correct thousands of events. Fetch both header sets once per bounded page.
+      const priorProofByRecord=await readPostgresClassificationHeaderProofs(client,s,[...before.values()],input.participantId,input.deviceId);
       const afterHeaders=await readPostgresClassificationHeaderProofs(client,s,[...after.values()],input.participantId,input.deviceId);
       for(const row of page){
         let oldRecord=before.get(row.before_id);const newRecord=after.get(row.after_id);
@@ -509,7 +511,11 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
         }
         if(oldRecord.stream==="quota") fail();
         const actualBeforeFormat=oldRecord.format;
+        const oldHeader=priorProofByRecord.get(`${actualBeforeFormat}:${oldRecord.recordId}`)
+          ?? (await readPostgresClassificationHeaderProofs(client,s,[oldRecord],input.participantId,input.deviceId)).get(`${actualBeforeFormat}:${oldRecord.recordId}`)!;
+        const newHeader=afterHeaders.get(`${input.format}:${newRecord.recordId}`)!;
         const proof=await preparePostgresClassificationCorrection({beforeFormat:actualBeforeFormat,afterFormat:input.format,stream:oldRecord.stream,
+          beforeParserVersion:oldHeader.parserVersion,afterParserVersion:newHeader.parserVersion,
           beforeRecordJson:oldRecord.recordJson,afterRecordJson:newRecord.recordJson});
         if(!proof){
           let candidateJson=newRecord.recordJson;
@@ -518,8 +524,6 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
           if(candidateJson!==oldRecord.recordJson) fail();
           continue;
         }
-        const oldHeader=(await readPostgresClassificationHeaderProofs(client,s,[oldRecord],input.participantId,input.deviceId)).get(`${actualBeforeFormat}:${oldRecord.recordId}`)!;
-        const newHeader=afterHeaders.get(`${input.format}:${newRecord.recordId}`)!;
         const tuple=[POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
           oldRecord.stream,oldRecord.occurrenceId,oldRecord.observedAtMs,actualBeforeFormat,input.format,
           oldRecord.sourceNamespace,newRecord.sourceNamespace,oldRecord.chunkId,newRecord.chunkId,

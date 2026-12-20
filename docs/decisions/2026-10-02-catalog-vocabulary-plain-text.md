@@ -67,11 +67,15 @@ status: accepted
   closed manifest validators, and the server catalog store refuse
   out-of-grammar names; `guardCatalogToken` classifies observed values as a
   plain-text token, `unrecognized` or `missing`.
-- **Not done:** the client pass-through of unknown names (KC-3), the
-  analytics unseen-name counts, the public-site rendering rule, and the
-  privacy page and in-app notice update, which the owner placed in the next
-  client release (round 5). Until KC-3 ships, clients keep the current
-  fingerprint/unknown policy for unknown models.
+- **0.1.33 client implementation.** The [contribution rules](../reference/schema-contracts.md#contribution-of-model-names)
+  apply to v1.x usage from each installation's recorded first eligible day.
+  The sharing notice discloses plain-text custom names. Earlier days keep
+  their reviewed labels or `unknown` unless reparsing supplies new evidence.
+- **Serving path.** For v1.2 usage, the server resolves private names against
+  the reviewed catalog after reconciling duplicate occurrences. A new
+  computation can recognize a previously stored name. A literal `unknown`
+  requires a correction from the original device. The public privacy page,
+  service rollout and signed client publication have independent receipts.
 - **Done on the GCP line (round 11, 2026-10-02):** the owner said yes to the
   K-DETECT unseen-token probe (`apps/worker/cloud-run/unseen-token-probe.mjs`)
   listing in-grammar unseen model, speed, tier and plan names on its Cloud

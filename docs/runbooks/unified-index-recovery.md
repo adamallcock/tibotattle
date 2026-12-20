@@ -21,8 +21,8 @@ Do not:
 - delete, truncate, vacuum, or rebuild over the only index;
 - wipe Application Support or use **Erase local data** as diagnosis;
 - open a newer index with an older app/reader in writable mode;
-- copy only the database while losing its device salt and surrounding
-  provenance; or
+- copy only the database while losing its device salt, its model-name
+  pass-through day file, and surrounding provenance; or
 - assume a visible 30-day chart is the retention horizon.
 
 If an exact destructive replacement is eventually needed, it requires a
@@ -55,6 +55,8 @@ directory. Copy, without moving or modifying the originals:
 
 - `local-unified-index-v1.sqlite`;
 - `local-unified-index-device-salt-v1`;
+- `local-unified-index-model-token-epoch-v1`, if present (the model-name
+  pass-through day backup; never edit or recreate it by hand);
 - `local-collector-state-v1.sqlite`;
 - relevant fixed-code diagnostics; and
 - the app version, source commit (if a source checkout), state-root path, file
@@ -75,7 +77,8 @@ PRAGMA user_version;
 SELECT key, value FROM meta WHERE key IN (
   'schema_version', 'status', 'compatibility_format_user_version',
   'compatibility_minimum_reader_user_version',
-  'compatibility_minimum_writer_user_version'
+  'compatibility_minimum_writer_user_version',
+  'model_token_passthrough_from_day'
 );
 ```
 
@@ -85,16 +88,20 @@ semantic compatibility or complete source coverage.
 Compare the copy with the current constants in `src/local-unified-index.js`:
 
 - schema family `local-unified-index-v2`;
-- `user_version`, format, minimum reader and minimum writer versions 12;
-- parser `unified-rollout-typed-v23`; and
+- `user_version`, format, minimum reader and minimum writer versions 14;
+- parser `unified-rollout-typed-v24`; and
 - source identity `codex-immutable-rollout-v1`.
 
-Version 12 is a forward-only interpretation fence: it changes no columns or
-tables, but older applications must refuse the new semantics. Recognized
-versions 10 and 11 migrate on a staged copy. Still-present older-parser sources
-are rescanned under v23; facts whose sources have rotated away retain their
-original classification and parser provenance. A matching format does not prove
-a completed parser refresh.
+Version 14 adds the append-only `model_token` table and the nullable
+`usage_event.model_token_id` column; version 12 was a forward-only
+interpretation fence with no physical change. Older applications must refuse
+either. Version 13 is an unsupported development format. Keep it intact and
+use its original reader for investigation. Recognized versions 10 through 12
+migrate on a staged copy.
+Still-present older-parser sources are rescanned under v24; facts whose sources
+have rotated away retain their original classification, parser provenance and
+a NULL model token. A matching format does not prove a completed parser
+refresh.
 
 Historical parser changes remain relevant when interpreting retained facts.
 Parser v12 preserves missing counters
@@ -138,22 +145,27 @@ from the paired retained guardian metadata. Its local allowance rule uses each
 event's timestamp, inclusive from `2026-10-06T00:00:00.000Z`; that UTC boundary
 is a product convention. Tokens and API-price evidence remain retained. Missing
 source metadata cannot retroactively prove separate-allowance eligibility.
+Parser v24 records each row's declared model name when it fits the v1.x
+wire grammar, or an out-of-grammar marker without text; the `model` dimension
+is unchanged except that a KELVIN SIGN fold onto Spark now stays `unknown`.
 
 Parser v21 added exact GPT-6.1 Terra declarations. Parser v22 added exact
-GPT-6.2 Astra, Sol, and Astra for Law declarations. Parser v23 adds exact GPT-6.3
+GPT-6.2 Astra, Sol, and Astra for Law declarations. Parser v23 added exact GPT-6.3
 Astra and Astra Healthcare declarations from sources that are still present.
 Reprocessing preserves occurrence identities and token totals. Rotated or absent
-sources keep their original model evidence and parser stamps. Physical format 12
+sources keep their original model evidence and parser stamps. Physical format 14
 and the source-identity contract still apply. Speed and timing depend on their
 own source evidence.
 
 These parser changes preserve the `codex-immutable-rollout-v1` source-identity
-contract. The separate format-12 fence prevents older readers from silently
-reinterpreting auto-review; never relabel retained facts to the new parser.
+contract. The format-12 fence prevents older readers from silently
+reinterpreting auto-review, and format 14 prevents them from re-projecting
+model names or writing rows without tokens; never relabel retained facts to the
+new parser.
 
 The companion grants the bounded four-hour cold-refresh deadline only to the
-reviewed published v10 through v22 to v23 parser transitions. The target is
-pinned to v23; a future parser must review its predecessor set explicitly. Physical
+reviewed published v10 through v23 to v24 parser transitions. The target is
+pinned to v24; a future parser must review its predecessor set explicitly. Physical
 schema, reader/writer compatibility, source identity, and telemetry contracts
 must match, and the published generation must be complete or one of the
 already supported quarantine/tool-provenance partial states. Only the current
@@ -206,11 +218,44 @@ file-access failure also leaves the checkpoint available for a later attempt.
 | Observation | Classification | Next action |
 | --- | --- | --- |
 | Integrity passes; version is newer than this reader | Reader downgrade/mismatch | Install or build the newer compatible reader. Do not change the database. |
-| Integrity passes; version 1–11, family and compatibility header are recognized | Supported forward migration | Rehearse the current reader against a second copy; versions through 9 need the staged cold rebuild, while 10 and 11 migrate additively. Inspect generation/coverage before considering live recovery. |
+| Integrity passes; version 1–12, family and compatibility header are recognized | Supported forward migration | Rehearse the current reader against a second copy; versions through 9 need the staged cold rebuild, while 10 through 12 migrate additively. Inspect generation/coverage before considering live recovery. |
 | Integrity passes; version/family/application id is unexpected | Wrong file, unsupported format, or metadata corruption | Preserve and escalate. Do not relabel. |
 | Integrity fails | Physical corruption | Preserve original and all sidecars; attempt extraction or rebuild only into separate candidates. |
 | Schema opens but generation is partial/incomplete | Source/provenance problem | Inspect generation issues and retained last-good facts; do not equate it with database corruption. |
 | App opens an older copy but current live file fails | Likely forward incompatibility or publication/migration issue | Keep both; compare versions and generation descriptors without overwriting either. |
+| Local analysis works; sharing stops with `model_token_epoch_unavailable` | Model-name pass-through day file or meta value is invalid or disagrees | Follow [the pass-through day steps](#model-name-pass-through-day). Do not delete the index or salt. |
+
+### Model-name pass-through day
+
+The index meta value `model_token_passthrough_from_day` is the authority; the
+owner-only `local-unified-index-model-token-epoch-v1` file beside the salt is
+its backup, created once and never rewritten. Ingest restores a missing copy
+from the other but never repairs an invalid or disagreeing one, and
+contribution stops rather than guessing. Freeze the writer and
+preserve the state first (sections 1 and 2), then compare the copied meta
+value with the copied file:
+
+- **Meta valid and file absent, or meta missing and file valid.** No action;
+  the next ingest restores the missing copy from the other.
+- **Meta valid, file invalid or holding a different day.** Meta wins by moving
+  the file aside: with the app stopped, move it into the recovery directory (do
+  not delete it); the next ingest restores it from meta. The file wins instead
+  through the copy-first recovery rebuild below, whose candidate stamps the
+  copied file's day.
+- **Meta invalid.** Use the recovery rebuild. A valid file is copied and its day
+  stamped. Move an invalid file aside first, because preparation refuses it;
+  without a file the candidate takes the backup's meta value when valid,
+  otherwise it mints a new, later day.
+- **Meta missing, file invalid.** Move the file aside; the next ingest mints a
+  new, later day.
+
+A newly minted day can make days between the old and new day that already
+carried unreviewed names conflict on the server. That pauses sharing but never
+changes local analysis.
+
+If you cannot establish which day was in effect when this installation last
+shared usage, keep both copies and stop: either choice can make already-shared
+days conflict. Sharing resumes after an app restart once meta and file agree.
 
 ## 5. Dry-run the copy-first recovery paths
 
@@ -238,7 +283,13 @@ Run the same command without `--dry-run`. Preparation does not replace or open
 the live index writable. It refuses WAL or live SQLite sidecars, validates the
 existing device salt without repairing it, creates a consistent backup and
 private salt copy, rebuilds a separate candidate, and verifies schema,
-compatibility, generation, counts, `quick_check`, and foreign keys.
+compatibility, generation, counts, `quick_check`, and foreign keys. It also
+gives the candidate the pass-through day: a valid live file is copied
+byte-exact; with no live file, the day is taken from the backup's meta when it
+is valid, otherwise the candidate mints a new one. An invalid live file refuses
+preparation with `local_unified_index_recovery_model_token_epoch_invalid`, like
+an invalid salt. Preparation never changes the live file, and after promotion
+the first ingest restores it from meta when it is absent.
 
 The immutable owner-only `receipt.json` binds the live source, backup, salt,
 candidate, generation, counts, paths, sizes, and SHA-256 identities. A rebuild
@@ -274,9 +325,9 @@ pre-publish copy; do not retry or delete anything.
 Relaunch the compatible app, run an explicit refresh, and verify generation,
 usage, quota, tools, timeline, weekly, and accounting coverage against the
 reviewed receipt. Missing evidence must remain unavailable rather than zero.
-Retain both rollback copies, the private salt copy, and `receipt.json` through
-an agreed observation period; cleanup or rollback requires separate explicit
-authorization.
+Retain both rollback copies, the private salt and pass-through day copies, and
+`receipt.json` through an agreed observation period; cleanup or rollback
+requires separate explicit authorization.
 
 Record the failure code, versions, integrity result, preserved digests, actions,
 candidate receipt, comparison, post-restart result, and remaining gaps. Redact

@@ -123,10 +123,10 @@ try {
     assert.equal(digest(await readFile(source)), sourceBefore);
     const afterSchema = inspectSchema(successorDatabase), after = await readSignedReplacementState(successor);
     assert.deepEqual(await readProductionUpdateSuccessorState(successor, predecessor), after);
-    assert.equal(afterSchema.compatibility.userVersion, 12);
-    assert.equal(afterSchema.compatibility.formatUserVersion, 12);
-    assert.equal(afterSchema.compatibility.minimumReaderUserVersion, 12);
-    assert.equal(afterSchema.compatibility.minimumWriterUserVersion, 12);
+    assert.equal(afterSchema.compatibility.userVersion, 14);
+    assert.equal(afterSchema.compatibility.formatUserVersion, 14);
+    assert.equal(afterSchema.compatibility.minimumReaderUserVersion, 14);
+    assert.equal(afterSchema.compatibility.minimumWriterUserVersion, 14);
     assert.deepEqual(afterSchema.parsers, [...beforeSchema.parsers, LOCAL_UNIFIED_INDEX_PARSER_VERSION].sort());
     const migratedDigest = digest(await readFile(successorDatabase));
     for (const readOnly of [true, false]) {

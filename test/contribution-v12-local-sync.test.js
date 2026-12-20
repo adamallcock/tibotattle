@@ -1,20 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { telemetryV12RequiredConsent } from "@app-usagemonitor/telemetry-contract";
 import { readIncrementalContributionV12Review, runIncrementalContributionSyncOnce } from "../src/contribution-incremental-sync.js";
-import { ATTRIBUTION_FIXTURE_BINDING as binding, ATTRIBUTION_FIXTURE_START as start,
+import {
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY,
+  defaultLocalUnifiedIndexModelTokenEpochPath, defaultLocalUnifiedIndexSecretPath,
+  localUnifiedIndexModelTokenEpochFileBytes,
+} from "../src/local-unified-index.js";
+import { ATTRIBUTION_FIXTURE_BINDING as binding, ATTRIBUTION_FIXTURE_DAY, ATTRIBUTION_FIXTURE_START as start,
   writeAttributionFixture } from "./helpers/local-attribution-fixture.js";
 import { createAttributionFixtureDevice, createAttributionFixtureService } from "./helpers/attribution-transport-fixture.js";
 
-async function fixture(t, serviceOptions = {}) {
+async function fixture(t, serviceOptions = {}, fixtureOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), "v12-local-sync-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const indexFile = join(directory, "index.sqlite");
   const stateFile = join(directory, "device.json");
-  await writeAttributionFixture(indexFile, { boundaryFlags: [1, 3] });
+  await writeAttributionFixture(indexFile, { boundaryFlags: [1, 3], ...fixtureOptions });
   const backend = await createAttributionFixtureDevice(stateFile);
   const service = createAttributionFixtureService({ successor: true, ...serviceOptions });
   return { service, options: { indexFile, stateFile, backend, origin: binding.destinationOrigin,
@@ -110,4 +116,112 @@ test("envelope-key transport preserves transient retry floors and terminal respo
     assert.equal(result.acknowledgedThroughDay, null);
     assert.equal(result.chunksUploaded, 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// KC-3 model-name pass-through at the v1.1/v1.2 root. Synthetic names only.
+// ---------------------------------------------------------------------------
+
+const NEXT_DAY = "2026-08-02";
+const wire = (token) => ({ disposition: "wire_token", token });
+const epochFileFor = (indexFile) => defaultLocalUnifiedIndexModelTokenEpochPath(
+  defaultLocalUnifiedIndexSecretPath(indexFile),
+);
+
+test("a pass-through upgrade re-stages earlier days with unchanged chunk digests and uploads tokens only for new days", async (t) => {
+  const { options, service } = await fixture(t, { throughDay: NEXT_DAY },
+    { eventOffsetsMs: [0, 86_400_000], declarations: [undefined, { model: ["unknown", "unrecognized"] }] });
+  const usageRows = (calls) => calls.filter(({ path }) => path === "/api/v1/contributions")
+    .map(({ body }) => service.envelopes.get(body.ciphertext))
+    .flatMap((chunk) => chunk.records.filter((record) => record.schemaVersion === "usage-event-v1.2"));
+  const manifests = (calls) => new Map(calls
+    .filter(({ path }) => path === "/api/v1/device/telemetry/v1.2/day-manifests")
+    .map(({ body }) => [body.day, body]));
+  // Before the upgrade: the token-less rows a 0.1.28 index holds.
+  const first = await runIncrementalContributionSyncOnce(options);
+  assert.equal(first.status, "complete");
+  const firstCalls = [...service.calls];
+  assert.deepEqual(usageRows(firstCalls).map((row) => [row.eventTime.slice(0, 10), row.modelId, row.provider]), [
+    [ATTRIBUTION_FIXTURE_DAY, "gpt-5.6-sol", "openai_codex"], [NEXT_DAY, "unknown", "unknown"],
+  ]);
+  // After the upgrade: the v24 reparse records the declared names and the
+  // pass-through day is the next day. Same events, same device, same service.
+  const upgraded = join(options.indexFile, "..", "upgraded");
+  await mkdir(upgraded, { mode: 0o700 });
+  const indexFile = join(upgraded, "index.sqlite");
+  await writeAttributionFixture(indexFile, { boundaryFlags: [1, 3], eventOffsetsMs: [0, 86_400_000],
+    modelTokenPassThroughFromDay: NEXT_DAY, declarations: [
+      { token: wire("GPT-5.6-SOL") },
+      { model: ["unknown", "unrecognized"], token: wire("Nova-9:preview") },
+    ] });
+  const second = await runIncrementalContributionSyncOnce({ ...options, indexFile });
+  assert.equal(second.status, "complete");
+  const secondCalls = service.calls.slice(firstCalls.length);
+  const before = manifests(firstCalls);
+  const after = manifests(secondCalls);
+  // The earlier day is staged again with byte-identical chunks, so none of
+  // its chunks is uploaded again.
+  assert.deepEqual(after.get(ATTRIBUTION_FIXTURE_DAY).chunks, before.get(ATTRIBUTION_FIXTURE_DAY).chunks);
+  assert.notDeepEqual(after.get(NEXT_DAY).chunks, before.get(NEXT_DAY).chunks);
+  const uploaded = secondCalls.filter(({ path }) => path === "/api/v1/contributions")
+    .map(({ body }) => service.envelopes.get(body.ciphertext).chunkId);
+  assert.ok(uploaded.length > 0);
+  assert.ok(uploaded.every((chunkId) => chunkId.split(":")[1] === NEXT_DAY), uploaded.join(","));
+  assert.deepEqual(usageRows(secondCalls).map((row) => [row.eventTime.slice(0, 10), row.modelId, row.provider]), [
+    [NEXT_DAY, "Nova-9:preview", "unknown"],
+  ]);
+});
+
+test("contribution refuses an unavailable epoch and never falls back to legacy", async (t) => {
+  for (const [label, fixtureOptions, prepare, code, retryable] of [
+    ["meta_missing", { modelTokenPassThroughFromDay: null }, async () => {}, "index_unavailable", true],
+    ["meta_invalid", {}, async (indexFile) => {
+      const raw = new DatabaseSync(indexFile);
+      try {
+        raw.prepare("UPDATE meta SET value = ? WHERE key = ?")
+          .run("2026-02-30", LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+      } finally { raw.close(); }
+    }, "model_token_epoch_unavailable", false],
+    ["file_invalid", {}, async (indexFile) => writeFile(epochFileFor(indexFile), "", { mode: 0o600 }),
+      "model_token_epoch_unavailable", false],
+    ["file_conflict", {}, async (indexFile) => writeFile(epochFileFor(indexFile),
+      localUnifiedIndexModelTokenEpochFileBytes("2026-01-01"), { mode: 0o600 }),
+    "model_token_epoch_unavailable", false],
+  ]) {
+    const { options, service } = await fixture(t, {}, fixtureOptions);
+    await prepare(options.indexFile);
+    const result = await runIncrementalContributionSyncOnce(options);
+    assert.equal(result.status, "failed", label);
+    assert.deepEqual(result.failure, { code, retryable, deviceUnavailable: false, retryAfterMilliseconds: null }, label);
+    assert.equal(result.networkActivity, false, label);
+    assert.equal(service.calls.length, 0, label);
+    assert.equal(service.envelopes.size, 0, label);
+    // The review shows the upload's exact projection, so it refuses alike.
+    assert.deepEqual(await readIncrementalContributionV12Review(options), { status: "unavailable", code }, label);
+    assert.equal(service.envelopes.size, 0, label);
+  }
+});
+
+test("the pass-through day is part of the resumable projection identity", async (t) => {
+  const { options } = await fixture(t);
+  const sourceFingerprints = async () => {
+    const written = [];
+    await runIncrementalContributionSyncOnce({ ...options,
+      progressStore: { read: async () => null, write: async (value) => { if (value !== null) written.push(value); } } });
+    assert.ok(written.length > 0);
+    return [...new Set(written.map((value) => value.sourceFingerprint))];
+  };
+  const before = await sourceFingerprints();
+  assert.equal(before.length, 1);
+  assert.deepEqual(await sourceFingerprints(), before, "an unchanged publication resumes");
+  // Same generation, same projected bytes for this legacy day, different
+  // pass-through day: a staged prefix from the old day must not be resumed.
+  const raw = new DatabaseSync(options.indexFile);
+  try {
+    raw.prepare("UPDATE meta SET value = ? WHERE key = ?")
+      .run("2026-09-01", LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+  } finally { raw.close(); }
+  const after = await sourceFingerprints();
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0], before[0]);
 });

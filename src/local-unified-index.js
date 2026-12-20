@@ -8,6 +8,7 @@ import { closeSync, constants, lstatSync, openSync, unlinkSync } from "node:fs";
 import {
   chmod,
   copyFile,
+  link,
   mkdtemp,
   rm,
   lstat,
@@ -44,6 +45,11 @@ import { syncDirectory } from "./platform/index.js";
 //     never stored here. Rotating the export secret therefore costs nothing;
 //     under the old shape each rotation invalidated the whole index.
 //   * `scope_local` is the same construction over the local account scope id.
+//   * The only rollout-declared string a usage fact can reference is its model
+//     name, and only inside the bounded v1.x wire grammar (`model_token`,
+//     decided by `guardCatalogToken`). An out-of-grammar declaration is
+//     recorded without its text. `source_cursor.carry_model` keeps a source's
+//     last declared model for resume.
 
 export const LOCAL_UNIFIED_INDEX_SCHEMA_VERSION = "local-unified-index-v2";
 export const LEGACY_LOCAL_UNIFIED_INDEX_SCHEMA_VERSION =
@@ -158,7 +164,9 @@ export const LEGACY_LOCAL_UNIFIED_INDEX_SCHEMA_VERSION =
 // the original classifications and provenance of absent sources.
 // v23 (2026-12-11): recognize exact GPT-6.3 Astra and Healthcare declarations
 // and preserve Astra's observed Persistent setting. Reparse present sources.
-export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v23";
+// v24 (2026-12-20) retains the declared model separately from its reviewed
+// identity, including the guarded parent declaration on inherited rows.
+export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v24";
 export const LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION =
   "codex-immutable-rollout-v1";
 
@@ -169,21 +177,21 @@ export const LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION =
 // degraded row is recorded. Kept in lockstep with the main constant: salvaged
 // rows run the same delta derivation.
 export const LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION =
-  "unified-rollout-typed-v23-partial";
+  "unified-rollout-typed-v24-partial";
 
 // Per-row provenance variants retain the inherited-model assumption without
-// changing the physical schema. Ingest cursors keep the base v23 stamp.
+// changing the physical schema. Ingest cursors keep the base v24 stamp.
 export const LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION =
-  "unified-rollout-typed-v23-parent-model";
+  "unified-rollout-typed-v24-parent-model";
 export const LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARTIAL_PARSER_VERSION =
-  "unified-rollout-typed-v23-parent-model-partial";
+  "unified-rollout-typed-v24-parent-model-partial";
 
 // Cache continuity and dormant successor preparation both accept these exact
-// row-level provenance variants. Keep the reviewed v15-v22 families readable after a
-// v23 reparse; future parser labels remain unsupported until their semantics
+// row-level provenance variants. Keep the reviewed v15-v23 families readable after a
+// v24 reparse; future parser labels remain unsupported until their semantics
 // are reviewed explicitly.
 const QUALIFIED_LOCAL_PARSER_VERSIONS = new Set([
-  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22"].flatMap((version) =>
+  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22", "unified-rollout-typed-v23"].flatMap((version) =>
     [version, `${version}-partial`, `${version}-parent-model`, `${version}-parent-model-partial`]),
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
   LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION,
@@ -218,16 +226,22 @@ const INDEX_APPLICATION_ID = LOCAL_UNIFIED_INDEX_APPLICATION_ID;
 // Version 12 (2026-10-07) fences auto-review allowance interpretation from
 // older readers/writers. The existing surface_class.thread_source TEXT column
 // already represents the value: no physical column or fact changes are needed.
-export const LOCAL_UNIFIED_INDEX_USER_VERSION = 12;
+// Version 13 belongs to an unreleased development schema. Refuse it.
+// Version 14 (2026-12-20) adds `model_token` and `usage_event.model_token_id`.
+// It raises the minimum reader and writer to 14, because an older app would
+// re-project pass-through days as `unknown` and would write rows without
+// tokens.
+export const LOCAL_UNIFIED_INDEX_USER_VERSION = 14;
 const INDEX_USER_VERSION = LOCAL_UNIFIED_INDEX_USER_VERSION;
-const MIGRATABLE_USER_VERSIONS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+const MIGRATABLE_USER_VERSIONS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14]);
 // Compatibility is persisted separately from PRAGMA user_version so a newer
 // writer can describe the oldest reader and writer that understand its
-// semantics. The current format intentionally requires v12 for both: earlier
+// semantics. The current format intentionally requires v14 for both: earlier
 // apps must refuse the index rather than silently restore ordinary allowance
-// treatment for reviewed auto-review usage.
-export const LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION = 12;
-export const LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION = 12;
+// treatment for reviewed auto-review usage, re-project pass-through days or
+// write usage rows without their guarded model names.
+export const LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION = 14;
+export const LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION = 14;
 const COMPATIBILITY_META_KEYS = Object.freeze({
   formatUserVersion: "compatibility_format_user_version",
   minimumReaderUserVersion: "compatibility_minimum_reader_user_version",
@@ -454,6 +468,20 @@ const SCHEMA = `
       ('admitted', 'held', 'suppressed')),
     UNIQUE(source_local, source_offset, slot_order)) STRICT;
 
+  -- Model names as the rollout declared them, only when they fit the v1.x wire
+  -- grammar (guardCatalogToken). Out-of-grammar declarations are recorded
+  -- without their text. Rows are never updated or deleted.
+  CREATE TABLE IF NOT EXISTS model_token(
+    id INTEGER PRIMARY KEY,
+    disposition TEXT NOT NULL CHECK(disposition IN ('wire_token', 'out_of_grammar')),
+    token TEXT NOT NULL CHECK(
+      (disposition = 'wire_token'
+        AND length(CAST(token AS BLOB)) BETWEEN 1 AND 64
+        AND instr(token, char(0)) = 0
+        AND token NOT GLOB '*[^-A-Za-z0-9._:]*')
+      OR (disposition = 'out_of_grammar' AND token = '')),
+    UNIQUE(disposition, token)) STRICT;
+
   -- Facts. Fixed width, typed, no JSON.
   CREATE TABLE IF NOT EXISTS usage_event(
     event_key BLOB PRIMARY KEY,
@@ -486,7 +514,10 @@ const SCHEMA = `
     tokens_out_text INTEGER,
     tokens_out_reasoning INTEGER,
     tokens_out_combined INTEGER,
-    total_input_context INTEGER) STRICT;
+    total_input_context INTEGER,
+    -- NULL for rows written before parser v24 (retained from an absent
+    -- source) and for a missing declaration. Both project from model_id.
+    model_token_id INTEGER REFERENCES model_token) STRICT;
 
   -- Local-only continuity boundary, attached to the exact next accepted
   -- positive-input usage event. Timestamps can tie in real rollout files, so
@@ -786,10 +817,11 @@ export function defaultLocalUnifiedIndexRecoveryLockPath(indexFile) {
   return `${resolve(indexFile)}.recovery.lock`;
 }
 
-function ownerOnlyRegularFile(metadata) {
+function ownerOnlyRegularFile(metadata, { maximumLinks = 1 } = {}) {
   return metadata.isFile()
     && !metadata.isSymbolicLink()
-    && metadata.nlink === 1
+    && metadata.nlink >= 1
+    && metadata.nlink <= maximumLinks
     && (typeof process.getuid !== "function" || metadata.uid === process.getuid())
     && (process.platform === "win32" || (metadata.mode & 0o077) === 0);
 }
@@ -1157,6 +1189,537 @@ export async function readExistingDeviceSalt(
     throw fixedError("local_unified_index_secret_unavailable");
   } finally {
     await readHandle?.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Model-token pass-through epoch
+// ---------------------------------------------------------------------------
+//
+// Contribution projects a day's usage from the guarded declared model name
+// only on or after this device's pass-through day E. The published index meta
+// (`model_token_passthrough_from_day`) is the authority. An owner-only sibling
+// of the device salt is its durable backup: it is created only from a value
+// already published in meta, after that publication succeeded, and it is
+// never rewritten. E is minted once, as the first UTC day strictly after
+// max(UTC today, latest indexed day), when the first v14 generation is
+// published. Nothing here throws because of the epoch: ingest always
+// publishes, and only the contribution roots fail closed through the
+// authority reader below.
+
+export const LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION =
+  "local-unified-index-model-token-epoch-v1";
+export const LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY =
+  "model_token_passthrough_from_day";
+// Joins the per-row guarded token for the local model-evidence projection.
+// Aliases: `u` = usage_event, `m` = model, `mt` = model_token.
+export const UNIFIED_MODEL_EVIDENCE_JOIN =
+  "LEFT JOIN model_token mt ON mt.id = u.model_token_id";
+export const UNIFIED_MODEL_EVIDENCE_SQL =
+  "CASE WHEN m.recognition = 'recognized' THEN m.model_id "
+    + "WHEN mt.disposition = 'wire_token' THEN mt.token ELSE m.model_id END";
+const MODEL_TOKEN_EPOCH_FILE_NAME = "local-unified-index-model-token-epoch-v1";
+const MODEL_TOKEN_EPOCH_TEMP_PATTERN =
+  /^\.local-unified-index-model-token-epoch-v1\.[0-9a-f]{16}\.tmp$/u;
+const MODEL_TOKEN_EPOCH_MAX_BYTES = 256;
+const UTC_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/u;
+const MINIMUM_UTC_DAY = "0000-01-01";
+const MAXIMUM_UTC_DAY = "9999-12-31";
+const MINIMUM_UTC_DAY_MS = Date.parse(`${MINIMUM_UTC_DAY}T00:00:00.000Z`);
+const MAXIMUM_UTC_DAY_MS = Date.parse(`${MAXIMUM_UTC_DAY}T00:00:00.000Z`);
+const UTC_DAY_MS = 86_400_000;
+
+function isModelTokenEpochDay(value) {
+  if (typeof value !== "string" || !UTC_DAY_PATTERN.test(value)) return false;
+  const epoch = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(epoch)
+    && new Date(epoch).toISOString().slice(0, 10) === value;
+}
+
+function utcDayForMs(milliseconds) {
+  const clamped = Math.min(
+    Math.max(milliseconds, MINIMUM_UTC_DAY_MS),
+    MAXIMUM_UTC_DAY_MS,
+  );
+  return new Date(Math.floor(clamped / UTC_DAY_MS) * UTC_DAY_MS)
+    .toISOString().slice(0, 10);
+}
+
+function modelTokenEpochUnavailable(reason, retryable) {
+  const error = fixedError("local_unified_index_model_token_epoch_unavailable");
+  error.reason = reason;
+  error.retryable = retryable;
+  return error;
+}
+
+function canonicalModelTokenEpochBytes(day) {
+  return Buffer.from(`${JSON.stringify({
+    passThroughFromDay: day,
+    schemaVersion: LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION,
+  })}\n`, "utf8");
+}
+
+const EPOCH_FILE_ABSENT = Object.freeze({ state: "absent" });
+const EPOCH_FILE_INVALID = Object.freeze({ state: "invalid" });
+const EPOCH_META_ABSENT = Object.freeze({ state: "absent" });
+const EPOCH_META_INVALID = Object.freeze({ state: "invalid" });
+const EPOCH_META_FAILED = Object.freeze({ state: "failed" });
+const EPOCH_LIVE_ABSENT = Object.freeze({ state: "absent" });
+const EPOCH_EVIDENCE_FAILED = "failed";
+
+/** The exact canonical bytes of the durable epoch file for `day`. */
+export function localUnifiedIndexModelTokenEpochFileBytes(day) {
+  if (!isModelTokenEpochDay(day)) throw new TypeError("day must be a UTC day");
+  return canonicalModelTokenEpochBytes(day);
+}
+
+export function defaultLocalUnifiedIndexModelTokenEpochPath(
+  secretFile = defaultLocalUnifiedIndexSecretPath(),
+) {
+  return resolve(dirname(resolve(secretFile)), MODEL_TOKEN_EPOCH_FILE_NAME);
+}
+
+/**
+ * The first UTC day strictly after max(UTC day of `nowMs`, `maxObservedDay`),
+ * clamped to 9999-12-31 (which keeps every representable day legacy).
+ */
+export function localUnifiedIndexModelTokenEpochCandidate({
+  nowMs,
+  maxObservedDay = null,
+} = {}) {
+  if (!Number.isFinite(nowMs)) {
+    throw new TypeError("nowMs must be a finite number");
+  }
+  if (maxObservedDay !== null && !isModelTokenEpochDay(maxObservedDay)) {
+    throw new TypeError("maxObservedDay must be a UTC day or null");
+  }
+  const today = utcDayForMs(nowMs);
+  const latest = maxObservedDay !== null && maxObservedDay > today
+    ? maxObservedDay
+    : today;
+  return utcDayForMs(Date.parse(`${latest}T00:00:00.000Z`) + UTC_DAY_MS);
+}
+
+// Internal verdict: the link count changed while the file was being read,
+// which only a creator unlinking its temp name (or a removal) explains.
+const EPOCH_FILE_RETRY = Object.freeze({ state: "retry" });
+
+/**
+ * Whether the final file's one extra link is a creator's own temp name: a
+ * same-directory entry matching the temp pattern that is the same inode. A
+ * creator links its finished temp to the final name and only then unlinks the
+ * temp, so between the two steps (and after a process death there) this is
+ * the only extra link. The directory chain is already proven owner-only.
+ */
+async function modelTokenEpochExtraLinkIsCreationTemp(directory, metadata) {
+  let entries;
+  try {
+    entries = await opendir(directory);
+  } catch {
+    return false;
+  }
+  try {
+    for await (const entry of entries) {
+      if (!MODEL_TOKEN_EPOCH_TEMP_PATTERN.test(entry.name)) continue;
+      let candidate;
+      try {
+        candidate = await lstat(join(directory, entry.name));
+      } catch {
+        continue;
+      }
+      if (candidate.isFile() && !candidate.isSymbolicLink()
+          && candidate.dev === metadata.dev && candidate.ino === metadata.ino) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function inspectModelTokenEpochFileOnce(resolvedEpochFile, directoryChain) {
+  let handle;
+  try {
+    handle = await open(
+      resolvedEpochFile,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
+        | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    return error?.code === "ENOENT" ? EPOCH_FILE_ABSENT : EPOCH_FILE_INVALID;
+  }
+  try {
+    const metadata = await handle.stat();
+    if (!ownerOnlyRegularFile(metadata, { maximumLinks: 2 })
+        || metadata.size < 1
+        || metadata.size > MODEL_TOKEN_EPOCH_MAX_BYTES) {
+      return metadata.nlink === 0 ? EPOCH_FILE_RETRY : EPOCH_FILE_INVALID;
+    }
+    const buffer = await handle.readFile();
+    const finalMetadata = await handle.stat();
+    if (finalMetadata.nlink !== metadata.nlink) {
+      // A link count change also changes ctime; re-inspect rather than judge.
+      return EPOCH_FILE_RETRY;
+    }
+    if (buffer.length !== metadata.size
+        || finalMetadata.dev !== metadata.dev
+        || finalMetadata.ino !== metadata.ino
+        || finalMetadata.size !== metadata.size
+        || finalMetadata.mtimeMs !== metadata.mtimeMs
+        || finalMetadata.ctimeMs !== metadata.ctimeMs
+        || !ownerOnlyRegularFile(finalMetadata, { maximumLinks: 2 })) {
+      return EPOCH_FILE_INVALID;
+    }
+    recheckLocalUnifiedIndexDirectoryChain(resolvedEpochFile, directoryChain);
+    let parsed;
+    try {
+      parsed = JSON.parse(buffer.toString("utf8"));
+    } catch {
+      return EPOCH_FILE_INVALID;
+    }
+    const day = parsed?.passThroughFromDay;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
+        || !isModelTokenEpochDay(day)
+        || !canonicalModelTokenEpochBytes(day).equals(buffer)) {
+      return EPOCH_FILE_INVALID;
+    }
+    if (finalMetadata.nlink === 1
+        || await modelTokenEpochExtraLinkIsCreationTemp(
+          dirname(resolvedEpochFile),
+          finalMetadata,
+        )) {
+      return Object.freeze({ state: "valid", day });
+    }
+    // The temp name may have been unlinked after the stat: re-inspect once.
+    return (await handle.stat()).nlink !== finalMetadata.nlink
+      ? EPOCH_FILE_RETRY
+      : EPOCH_FILE_INVALID;
+  } catch {
+    return EPOCH_FILE_INVALID;
+  } finally {
+    try {
+      await handle.close();
+    } catch {
+      // Inspection never throws; a close failure leaves the verdict unchanged.
+    }
+  }
+}
+
+/**
+ * Inspect the durable epoch file without changing it. Never throws: `absent`
+ * only for ENOENT, `valid` only for the exact canonical owner-only bytes, and
+ * `invalid` for anything else (symlink, FIFO, shared mode, a foreign extra
+ * link, unreadable, torn, non-canonical or out-of-range content).
+ *
+ * One extra link is admissible when it is a creator's own temp name in the
+ * same directory (the creator links, then unlinks its temp; a process death
+ * between the two leaves exactly that). Such a file is the published value,
+ * never a terminal refusal; the next writer removes the temp name. A link
+ * count that changes during the read is re-inspected once.
+ */
+export async function inspectLocalUnifiedIndexModelTokenEpochFile(epochFile) {
+  if (typeof epochFile !== "string" || epochFile.length < 1
+      || epochFile.includes("\0")) {
+    return EPOCH_FILE_INVALID;
+  }
+  const resolvedEpochFile = resolve(epochFile);
+  let directoryChain;
+  try {
+    directoryChain = captureSafeLocalUnifiedIndexDirectoryChain(resolvedEpochFile);
+  } catch {
+    return EPOCH_FILE_INVALID;
+  }
+  const first = await inspectModelTokenEpochFileOnce(resolvedEpochFile, directoryChain);
+  if (first !== EPOCH_FILE_RETRY) return first;
+  const second = await inspectModelTokenEpochFileOnce(resolvedEpochFile, directoryChain);
+  return second === EPOCH_FILE_RETRY ? EPOCH_FILE_INVALID : second;
+}
+
+/**
+ * Writer-side inspection (ingest and rebuild): first remove abandoned
+ * creation temps beside the file (step 1 of creation, which also heals a
+ * creator that stopped between link and unlink), then inspect. The clean-up
+ * runs only inside a safe owner-only directory chain. Never throws.
+ */
+export async function inspectLocalUnifiedIndexModelTokenEpochFileForWrite(epochFile) {
+  if (typeof epochFile === "string" && epochFile.length > 0
+      && !epochFile.includes("\0")) {
+    try {
+      const resolvedEpochFile = resolve(epochFile);
+      captureSafeLocalUnifiedIndexDirectoryChain(resolvedEpochFile);
+      await removeAbandonedModelTokenEpochTemps(dirname(resolvedEpochFile));
+    } catch {
+      // Best effort: inspection below decides the verdict.
+    }
+  }
+  return inspectLocalUnifiedIndexModelTokenEpochFile(epochFile);
+}
+
+async function removeAbandonedModelTokenEpochTemps(directory) {
+  let entries;
+  try {
+    entries = await opendir(directory);
+  } catch {
+    return;
+  }
+  try {
+    for await (const entry of entries) {
+      if (!MODEL_TOKEN_EPOCH_TEMP_PATTERN.test(entry.name)) continue;
+      const path = join(directory, entry.name);
+      try {
+        const metadata = await lstat(path);
+        // A temp name may still be a second link to a published file whose
+        // creator stopped before unlinking it. Removing that name is harmless
+        // and restores the final file's single link.
+        if (!metadata.isFile() || metadata.isSymbolicLink()
+            || (typeof process.getuid === "function"
+              && metadata.uid !== process.getuid())
+            || (process.platform !== "win32" && (metadata.mode & 0o077) !== 0)) {
+          continue;
+        }
+        await unlink(path);
+      } catch {
+        // Best effort: an abandoned temp never affects the final file.
+      }
+    }
+  } catch {
+    // Best effort.
+  }
+}
+
+/**
+ * Create the epoch file from a value already published in meta. Never
+ * rewrites: temp file (O_EXCL, 0600, fsync) then link(2), so a torn final file
+ * cannot be produced. Returns `created`, `exists` (the caller re-inspects) or
+ * `failed`; never throws for filesystem errors.
+ */
+export async function createLocalUnifiedIndexModelTokenEpochFile(epochFile, day) {
+  if (typeof epochFile !== "string" || epochFile.length < 1
+      || epochFile.includes("\0")) {
+    throw new TypeError("epochFile must be a non-empty path");
+  }
+  if (!isModelTokenEpochDay(day)) {
+    throw new TypeError("day must be a UTC day");
+  }
+  const resolvedEpochFile = resolve(epochFile);
+  const directory = dirname(resolvedEpochFile);
+  await removeAbandonedModelTokenEpochTemps(directory);
+  const temporaryFile = join(
+    directory,
+    `.${MODEL_TOKEN_EPOCH_FILE_NAME}.${randomBytes(8).toString("hex")}.tmp`,
+  );
+  let handle;
+  let written = false;
+  try {
+    handle = await open(
+      temporaryFile,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
+        | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    await handle.writeFile(canonicalModelTokenEpochBytes(day));
+    await handle.sync();
+    written = true;
+  } catch {
+    written = false;
+  } finally {
+    try {
+      await handle?.close();
+    } catch {
+      written = false;
+    }
+  }
+  let outcome = "failed";
+  if (written) {
+    try {
+      await link(temporaryFile, resolvedEpochFile);
+      outcome = "created";
+    } catch (error) {
+      outcome = error?.code === "EEXIST" ? "exists" : "failed";
+    }
+  }
+  try {
+    await unlink(temporaryFile);
+  } catch {
+    // Best effort; inspection admits the leftover temp link, and the next
+    // writer (ingest or rebuild) or creation removes abandoned temps.
+  }
+  try {
+    await syncDirectory(directory);
+  } catch {
+    // Best effort; meta remains the authority.
+  }
+  return outcome;
+}
+
+function readEpochMetaState(rawHandle) {
+  try {
+    if (!tableExists(rawHandle, "meta")) return EPOCH_META_ABSENT;
+    const row = rawHandle.prepare("SELECT value FROM meta WHERE key = ?")
+      .get(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+    if (row === undefined) return EPOCH_META_ABSENT;
+    return isModelTokenEpochDay(row.value)
+      ? Object.freeze({ state: "valid", day: row.value })
+      : EPOCH_META_INVALID;
+  } catch {
+    return EPOCH_META_FAILED;
+  }
+}
+
+function readEpochMaxObservedDay(rawHandle) {
+  try {
+    let latest = null;
+    for (const table of ["usage_event", "quota_observation", "quota_occurrence"]) {
+      if (!tableExists(rawHandle, table)) continue;
+      const value = rawHandle.prepare(
+        `SELECT MAX(observed_at_ms) AS value FROM ${table}`,
+      ).get()?.value;
+      if (value === null || value === undefined) continue;
+      const milliseconds = Number(value);
+      if (!Number.isSafeInteger(milliseconds)) return EPOCH_EVIDENCE_FAILED;
+      latest = latest === null ? milliseconds : Math.max(latest, milliseconds);
+    }
+    return latest === null ? null : utcDayForMs(latest);
+  } catch {
+    return EPOCH_EVIDENCE_FAILED;
+  }
+}
+
+/**
+ * Live epoch evidence from an already-open raw handle. Never throws: the meta
+ * value and the latest observed day are read independently, each failure
+ * reported as `failed`. Missing tables count as no rows.
+ */
+export function readLocalUnifiedIndexModelTokenEpochEvidence(rawHandle) {
+  return Object.freeze({
+    state: "present",
+    meta: readEpochMetaState(rawHandle),
+    maxObservedDay: readEpochMaxObservedDay(rawHandle),
+  });
+}
+
+function normalizedEpochFileState(file) {
+  if (file?.state === "absent") return EPOCH_FILE_ABSENT;
+  if (file?.state === "valid" && isModelTokenEpochDay(file.day)) return file;
+  return EPOCH_FILE_INVALID;
+}
+
+function normalizedEpochLive(live) {
+  if (live?.state === "absent") return EPOCH_LIVE_ABSENT;
+  const meta = ["absent", "invalid", "failed"].includes(live?.meta?.state)
+    ? live.meta
+    : live?.meta?.state === "valid" && isModelTokenEpochDay(live.meta.day)
+      ? live.meta
+      : EPOCH_META_FAILED;
+  const maxObservedDay = live?.maxObservedDay === null
+    || isModelTokenEpochDay(live?.maxObservedDay)
+    ? live.maxObservedDay
+    : EPOCH_EVIDENCE_FAILED;
+  return Object.freeze({ state: "present", meta, maxObservedDay });
+}
+
+function epochPlan(stamp, mint, restoreFile, maxObservedDay) {
+  return Object.freeze({ stamp, mint, restoreFile, maxObservedDay });
+}
+
+/**
+ * The pure epoch plan for one publication. `stamp` is carried into the
+ * generation's meta (insert only when absent), `mint` asks the caller to mint
+ * a candidate at finalize, and `restoreFile` asks it to create the durable
+ * file from the published read-back value after publication succeeds.
+ */
+export function planLocalUnifiedIndexModelTokenEpoch({ file, live } = {}) {
+  const fileState = normalizedEpochFileState(file);
+  const liveState = normalizedEpochLive(live);
+  if (liveState.state === "absent") {
+    if (fileState.state === "valid") return epochPlan(fileState.day, false, false, null);
+    if (fileState.state === "absent") return epochPlan(null, true, true, null);
+    return epochPlan(null, false, false, null);
+  }
+  const { meta, maxObservedDay } = liveState;
+  if (meta.state === "valid") {
+    // The published value is carried and never changed. A conflicting or
+    // invalid file is left untouched; contribution refuses it.
+    return epochPlan(meta.day, false, fileState.state === "absent", maxObservedDay);
+  }
+  if (meta.state === "invalid") return epochPlan(null, false, false, maxObservedDay);
+  if (fileState.state === "valid") {
+    // Restore meta from the durable copy (insert only if absent).
+    return epochPlan(fileState.day, false, false, maxObservedDay);
+  }
+  if (meta.state === "absent" && fileState.state === "absent"
+      && maxObservedDay !== EPOCH_EVIDENCE_FAILED) {
+    return epochPlan(null, true, true, maxObservedDay);
+  }
+  return epochPlan(null, false, false, maxObservedDay);
+}
+
+/**
+ * Resolve the value a publication stamps: the plan's carried day, or a fresh
+ * candidate minted at the finalize call.
+ */
+export function localUnifiedIndexModelTokenEpochStamp(plan, nowMs = Date.now()) {
+  if (plan?.mint === true) {
+    return localUnifiedIndexModelTokenEpochCandidate({
+      nowMs,
+      maxObservedDay: plan.maxObservedDay ?? null,
+    });
+  }
+  return plan?.stamp ?? null;
+}
+
+/**
+ * Read the published epoch from an open index connection. Returns the day or
+ * null when absent; a malformed value is the non-retryable `meta_invalid`.
+ */
+export function readLocalUnifiedIndexModelTokenEpochMeta(database) {
+  const row = database.prepare("SELECT value FROM meta WHERE key = ?")
+    .get(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+  if (row === undefined) return null;
+  if (!isModelTokenEpochDay(row.value)) {
+    throw modelTokenEpochUnavailable("meta_invalid", false);
+  }
+  return row.value;
+}
+
+/**
+ * The contribution authority: the published meta value, cross-checked with
+ * the durable file. Throws `local_unified_index_model_token_epoch_unavailable`
+ * with a closed `.reason` and `.retryable`; never falls back to legacy.
+ */
+export async function readLocalUnifiedIndexModelTokenEpochAuthority({
+  database,
+  epochFile,
+} = {}) {
+  const file = await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile);
+  if (file.state === "invalid") {
+    throw modelTokenEpochUnavailable("file_invalid", false);
+  }
+  const meta = readLocalUnifiedIndexModelTokenEpochMeta(database);
+  if (meta === null) throw modelTokenEpochUnavailable("meta_missing", true);
+  if (file.state === "valid" && file.day !== meta) {
+    throw modelTokenEpochUnavailable("file_conflict", false);
+  }
+  return meta;
+}
+
+/**
+ * After a successful publication, create the durable file from the value the
+ * stage published when the plan asks for it. Non-fatal by construction.
+ */
+export async function restoreLocalUnifiedIndexModelTokenEpochFile(
+  plan,
+  epochFile,
+  publishedDay,
+) {
+  if (plan?.restoreFile !== true || !isModelTokenEpochDay(publishedDay)) {
+    return "skipped";
+  }
+  try {
+    return await createLocalUnifiedIndexModelTokenEpochFile(epochFile, publishedDay);
+  } catch {
+    return "failed";
   }
 }
 
@@ -1741,6 +2304,8 @@ function migrateDatabase(database, { deferSecondaryIndexes = false } = {}) {
     addColumnIfMissing(database, "usage_event", "source_ordinal",
       "INTEGER CHECK(source_ordinal IS NULL OR source_ordinal >= 0)");
     addColumnIfMissing(database, "usage_event", "tier_observed_at_ms", "INTEGER");
+    addColumnIfMissing(database, "usage_event", "model_token_id",
+      "INTEGER REFERENCES model_token");
     addColumnIfMissing(database, "source_cursor", "source_ordinal",
       "INTEGER CHECK(source_ordinal IS NULL OR source_ordinal >= 0)");
     addColumnIfMissing(database, "source_cursor", "source_dev", "INTEGER");
@@ -2299,6 +2864,11 @@ export function createUnifiedIndexWriter(database, {
       INSERT INTO model(model_id, recognition) VALUES (?, ?)
       ON CONFLICT(model_id) DO NOTHING`),
     selectModel: database.prepare("SELECT id FROM model WHERE model_id = ?"),
+    modelToken: database.prepare(`
+      INSERT INTO model_token(disposition, token) VALUES (?, ?)
+      ON CONFLICT(disposition, token) DO NOTHING`),
+    selectModelToken: database.prepare(`
+      SELECT id FROM model_token WHERE disposition = ? AND token = ?`),
     tier: database.prepare(`
       INSERT INTO tier_semantics(api_service_tier, billing_surface,
         codex_speed_mode, tier_source, provider_tier_raw)
@@ -2394,11 +2964,11 @@ export function createUnifiedIndexWriter(database, {
         tokens_in_uncached, tokens_in_cache_read, tokens_in_cache_write,
         tokens_in_cache_write_5m, tokens_in_cache_write_1h,
         tokens_out_text, tokens_out_reasoning, tokens_out_combined,
-        total_input_context)
+        total_input_context, model_token_id)
       VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?)
+        ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(event_key) DO NOTHING`),
     boundary: database.prepare(`
       INSERT INTO usage_event_boundary(
@@ -2581,6 +3151,11 @@ export function createUnifiedIndexWriter(database, {
       INSERT INTO meta(key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
     deleteMeta: database.prepare("DELETE FROM meta WHERE key = ?"),
+    // The pass-through epoch is carried, never changed: a stage that already
+    // holds a value keeps it.
+    stampEpoch: database.prepare(`
+      INSERT INTO meta(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO NOTHING`),
   };
 
   // Interning caches. Every dimension in this schema has at most a few
@@ -2589,6 +3164,7 @@ export function createUnifiedIndexWriter(database, {
   // these are bounded by the data's own cardinality, not by row count.
   const parserVersionIds = new Map();
   const modelIds = new Map();
+  const modelTokenIds = new Map();
   const tierIds = new Map();
   const surfaceIds = new Map();
   const accountScopeIds = new Map();
@@ -2720,6 +3296,28 @@ export function createUnifiedIndexWriter(database, {
     return id;
   }
 
+  // Grammar enforcement is the table CHECK (it agrees with guardCatalogToken);
+  // this only fixes the two admissible argument shapes.
+  function internModelToken(disposition, token) {
+    let stored;
+    if (disposition === "wire_token" && typeof token === "string") {
+      stored = token;
+    } else if (disposition === "out_of_grammar"
+        && (token === null || token === undefined)) {
+      stored = "";
+    } else {
+      throw new TypeError("model token must be a wire token or out of grammar");
+    }
+    const key = `${disposition}\0${stored}`;
+    const cached = modelTokenIds.get(key);
+    if (cached !== undefined) return cached;
+    begin();
+    statements.modelToken.run(disposition, stored);
+    const id = Number(statements.selectModelToken.get(disposition, stored).id);
+    modelTokenIds.set(key, id);
+    return id;
+  }
+
   function internTier(tier) {
     const key = `${tier.apiServiceTier}\0${tier.billingSurface}\0${tier.codexSpeedMode}\0${tier.tierSource}\0${tier.providerTierRaw ?? ""}\0${tier.providerTierRaw === null ? "n" : "s"}`;
     const cached = tierIds.get(key);
@@ -2841,6 +3439,7 @@ export function createUnifiedIndexWriter(database, {
     generationId,
 
     internModel,
+    internModelToken,
     internTier,
     internSurface,
     internAccountScope,
@@ -2925,6 +3524,7 @@ export function createUnifiedIndexWriter(database, {
         event.tokensOutReasoning ?? null,
         event.tokensOutCombined ?? null,
         event.totalInputContext ?? null,
+        event.modelTokenId ?? null,
       );
       const inserted = Number(changes.changes ?? 0);
       usageRows += inserted;
@@ -3282,7 +3882,12 @@ export function createUnifiedIndexWriter(database, {
       discoveryComplete = status === "complete",
       diagnosticsComplete = status === "complete",
       completedAtMs = Date.now(),
+      modelTokenPassThroughFromDay = null,
     } = {}) {
+      if (modelTokenPassThroughFromDay !== null
+          && !isModelTokenEpochDay(modelTokenPassThroughFromDay)) {
+        throw new TypeError("modelTokenPassThroughFromDay must be a UTC day or null");
+      }
       if (generationId === null) return;
       if (!["complete", "partial", "failed"].includes(status)) {
         throw new TypeError("invalid generation status");
@@ -3469,6 +4074,15 @@ export function createUnifiedIndexWriter(database, {
         generationId,
       );
       if (publishedStatus === "complete" || publishedStatus === "partial") {
+        // Every published generation carries the pass-through epoch. Insert
+        // only when absent: a different existing value is kept, never
+        // replaced, and never a reason to refuse publication.
+        if (modelTokenPassThroughFromDay !== null) {
+          statements.stampEpoch.run(
+            LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY,
+            modelTokenPassThroughFromDay,
+          );
+        }
         statements.meta.run("current_generation_id", generationId);
         statements.meta.run("status", publishedStatus);
       }
