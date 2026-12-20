@@ -492,6 +492,20 @@ clock. Nonclassification quantities and original typed rows stay immutable;
 effective readers validate the link and its activation receipt, and replay
 converges on the existing head. A differing quantity remains a conflict.
 
+For v1.2 usage only, a missing model and provider may be corrected to
+`gpt-6.3-astra` and `openai_codex` alongside the observed `persistent`
+effort when the original effort was `unknown` or `max`. The stored day
+and chunk must agree on the exact original parser (v20–v22) and successor
+(v23 or v24). Both parser versions enter the correction proof and are
+verified again when reading it. A partial parser, changed token count,
+changed identity or changed timestamp cannot use this rule.
+
+After reconciling duplicates, analytics can resolve a v1.2 name with an
+unknown provider against the compiled Codex catalog. Until review, public
+analytics show it as unknown. The private submitted name stays intact so a
+later computation can recognize it. A literal `unknown` still requires a
+qualified replacement from the contributing device.
+
 The activation proof builds the candidate set and each history format once per
 activation, as `ON COMMIT DROP` temporary tables, and pages indexed pair sets;
 it never rebuilds them per page. The origin's runtime role therefore needs the

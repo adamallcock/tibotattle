@@ -321,6 +321,68 @@ async function refused(context, principal, manifest, expectedPhase) {
   assert.deepEqual(await snapshot(context), before, "refusal rolls back links, head, predecessor consumption and journal");
 }
 
+test("private model vocabulary resolves only against the reviewed server catalog after reconciliation", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "owner");
+    const principal = await seedDevice(context, participant, "original");
+    const records = ["gpt-6.3-astra", "Future.v7:Demo_1", "unknown", "gpt-6.3-astra-extra"].map((modelId, i) =>
+      usage({ modelId, eventId: `event:v2:${String(i + 1).repeat(64)}`, tieOrder: i }));
+    const first = await stage(context, principal, DAY_ONE, "session", session());
+    const day = await stage(context, principal, DAY_TWO, "usage", records);
+    const original = await immutableOriginals(context, [first, day]);
+    await context.domain.activate(principal, await prepared(context, principal, [first, day]));
+    const rows = (await evidence(context, participant)).usage.get(DAY_TWO).map(r => JSON.parse(r.recordJson));
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(r => [r.modelId, r.provider]), [
+      ["gpt-6.3-astra", "openai_codex"], ["unknown", "unknown"], ["unknown", "unknown"], ["unknown", "unknown"],
+    ]);
+    assert.ok(rows.every(r => r.components.inputUncachedTokens === 100));
+    assert.deepEqual(await immutableOriginals(context, [first, day]), original);
+    assert.equal((await links(context)).length, 0);
+  });
+});
+
+for (const parserVersion of ["unified-rollout-typed-v23", "unified-rollout-typed-v24"]) {
+  test(`Astra Persistent reparse replaces one unknown event once without losing its original (${parserVersion})`, {
+    skip: !PG_TEST_SOCKET, timeout: 120_000,
+  }, async () => {
+    await withSchema(async context => {
+      const participant = await seedParticipant(context, "owner");
+      const principal = await seedDevice(context, participant, "original");
+      const first = await stage(context, principal, DAY_ONE, "session", session());
+      const prior = usage({ reasoningEffort: "max" });
+      const day = await stage(context, principal, DAY_TWO, "usage", prior,
+        { parserVersion: "unified-rollout-typed-v20" });
+      await context.domain.activate(principal, await prepared(context, principal, [first, day]));
+      const originals = await immutableOriginals(context, [first, day]);
+      const replacement = { ...prior, provider: "openai_codex",
+        modelId: "gpt-6.3-astra", reasoningEffort: "persistent" };
+      const updatedSession = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+      const changed = await stage(context, principal, DAY_TWO, "usage",
+        { ...replacement, components: { ...prior.components, outputTextTokens: 51 } },
+        { parserVersion });
+      await refused(context, principal, await prepared(context, principal, [updatedSession, changed]));
+      const unproven = await stage(context, principal, DAY_TWO, "usage", replacement);
+      await refused(context, principal, await prepared(context, principal, [updatedSession, unproven]));
+      const updated = await stage(context, principal, DAY_TWO, "usage", replacement,
+        { parserVersion });
+      const manifest = await prepared(context, principal, [updatedSession, updated]);
+      const journal = await journalCount(context);
+      assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+      assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+      assert.equal(await journalCount(context), journal + 1);
+      const live = JSON.parse(only((await evidence(context, participant)).usage, DAY_TWO).recordJson);
+      assert.equal(live.modelId, replacement.modelId);
+      assert.equal(live.reasoningEffort, "persistent");
+      assert.deepEqual(live.components, prior.components);
+      assert.deepEqual((await links(context)).map(l => l.kind).sort(), ["session-provider", "usage-model-provider"]);
+      assert.deepEqual(await immutableOriginals(context, [first, day]), originals);
+    });
+  });
+}
+
 test("Astra 6.3 classification corrections activate atomically across session days and preserve original evidence", {
   skip: !PG_TEST_SOCKET, timeout: 120_000,
 }, async () => {
