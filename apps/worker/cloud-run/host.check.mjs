@@ -4048,8 +4048,22 @@ test("loopback device sync dispatch uses real PostgreSQL authority and never rea
     // Four concurrent first grants: ON CONFLICT arbitrates only the device
     // key, so without the per-owner grant lock some raced the participant
     // key and answered 503.
-    const concurrentV12Grants = await Promise.all(Array.from({ length: 4 }, () =>
-      dispatch(authorizationHttp(JSON.stringify(accountlessV12Body)))));
+    // Also force one earlier request to acquire its connection last. The grant
+    // committed while it waited is a valid replay, not a future authorization.
+    const grantPrincipal = await accountlessAdapter.authenticatePostgresAccountlessOwnerForV12Grant(
+      primaryPool, accountlessAuth, { schema: schemaOptions },
+    );
+    const connectionGate = Promise.withResolvers();
+    const queuedGrant = accountlessAdapter.grantPostgresTelemetryV12AccountlessAuthorization(
+      { connect: async () => { await connectionGate.promise; return primaryPool.connect(); } },
+      grantPrincipal, accountlessV12Body, { schema: schemaOptions },
+    );
+    const [concurrentV12Grants] = await Promise.all([
+      Promise.all(Array.from({ length: 4 }, () =>
+        dispatch(authorizationHttp(JSON.stringify(accountlessV12Body)))))
+        .finally(() => connectionGate.resolve()),
+      queuedGrant,
+    ]);
     assert.deepEqual(concurrentV12Grants.map((response) => response.status), [201, 201, 201, 201],
       `concurrent v1.2 grants must replay one stable active grant; received ${JSON.stringify(
         await Promise.all(concurrentV12Grants.map(async (response) => ({
@@ -4076,6 +4090,14 @@ test("loopback device sync dispatch uses real PostgreSQL authority and never rea
     assert.equal(accountlessGrant.rows[0].privacy_contract_version, TELEMETRY_V12_PRIVACY_CONTRACT_VERSION);
     assert.equal(Date.parse(accountlessGrant.rows[0].expires_at),
       Date.parse(accountlessOwner.rows[0].owner_expires_at));
+    for (const nowEpoch of [
+      Date.parse(accountlessGrant.rows[0].authorized_at) - 1,
+      Date.parse(accountlessGrant.rows[0].expires_at),
+    ]) {
+      await assert.rejects(accountlessAdapter.grantPostgresTelemetryV12AccountlessAuthorization(
+        primaryPool, grantPrincipal, accountlessV12Body, { schema: schemaOptions, nowEpoch },
+      ), (error) => error?.status === 403 && error?.code === "TELEMETRY_TRANSPORT_BLOCKED");
+    }
 
     await assertApiError(await dispatch(renewalHttp(undefined, {}, "GET")),
       405, "METHOD_NOT_ALLOWED");
