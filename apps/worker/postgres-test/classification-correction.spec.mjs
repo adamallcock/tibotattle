@@ -1199,6 +1199,134 @@ test("bounded proof reproduces the frozen edca848 proof across pages, devices, d
   });
 });
 
+test("v1.2 duplicate originals in one page see the first correction before preparing the next pair", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "siblings"), "siblings");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = (records, parserVersion) => stageScaleV12Day(modules, pool, context.schema,
+      context.options, principal, DAY_TWO, records, { parserVersion });
+    const count = 12;
+    await many(bulkUsage(DAY_TWO, count), "synthetic-older");
+    const unknown = await many(bulkUsage(DAY_TWO, count), "synthetic-newer");
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN), "synthetic-known");
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "two physical originals of every occurrence in the same page");
+    assert.equal(live.links.length, count);
+    assert.equal(live.statements.filter(sql => sql.includes("SELECT link.id::text")).length, 2 * count);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await links(context)).length, count);
+  });
+});
+
+test("v1.2 grouped links reconcile a partial conflict and roll back mismatches and later cancellations", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "link-writes"), "link-writes");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = records => stageScaleV12Day(modules, pool, context.schema, context.options, principal, DAY_TWO, records);
+    const count = 65;
+    const unknown = await many(bulkUsage(DAY_TWO, count));
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "ordered bounded link writes");
+    const isInsert = sql => sql.startsWith("INSERT INTO ") && sql.includes('"telemetry_classification_correction_links" (');
+    assert.equal(live.links.length, count);
+    assert.equal(live.statements.filter(isInsert).length, 3);
+    const before = await snapshot(context);
+    for (const mode of ["mismatch", "cancel", "same"]) {
+      const batches = [];
+      let reconciled = 0;
+      const domain = modules.createPostgresTypedV12Domain({
+        async connect() {
+          const db = await pool.connect();
+          return {
+            async query(sql, values) {
+              if (isInsert(sql)) {
+                const width = 35;
+                batches.push(values.length / width);
+                if (mode === "cancel" && batches.length === 2) {
+                  throw Object.assign(new Error("synthetic cancellation"), { code: "57014" });
+                }
+                if (mode !== "cancel" && batches.length === 1) {
+                  // Insert just the first key before the real grouped statement.
+                  // PostgreSQL omits that row from RETURNING on a conflict.
+                  const end = "clock_timestamp())";
+                  const one = sql.slice(0, sql.indexOf(end) + end.length);
+                  const prior = values.slice(0, width);
+                  if (mode === "mismatch") prior[27] = "0".repeat(64);
+                  await db.query(one, prior);
+                }
+              }
+              if (sql.startsWith("SELECT link_digest FROM ")) reconciled++;
+              return db.query(sql, values);
+            },
+            release(discard) { db.release(discard); },
+          };
+        },
+      }, context.options);
+      if (mode === "same") {
+        assert.equal((await domain.activate(principal, manifest)).replay, false);
+        assert.deepEqual(batches, [32, 32, 1]);
+        assert.ok(reconciled > 0);
+        assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+        assert.equal((await links(context)).length, count);
+      } else {
+        const events = [];
+        const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
+        await assert.rejects(observe("v1.2", () => domain.activate(principal, manifest)),
+          mode === "cancel" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
+        assert.deepEqual(batches, mode === "cancel" ? [32, 32] : [32]);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].failureStage, mode === "cancel" ? "pair_link_insert" : null);
+        assert.deepEqual(await snapshot(context), before);
+      }
+    }
+  });
+});
+
+test("v1.2 revalidates earlier corrections in bounded pages on the next append", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "appending"), "appending");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = records => stageScaleV12Day(modules, pool, context.schema, context.options, principal, DAY_TWO, records);
+    const count = 205;
+    const unknown = await many(bulkUsage(DAY_TWO, count));
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN));
+    await context.domain.activate(principal, await prepared(context, principal, [first, known]));
+    const originalLinks = await links(context);
+    assert.equal(originalLinks.length, count);
+
+    // The earliest READY history still contains the original unknowns. The
+    // append must prove every link and must not insert a second correction.
+    const append = await many(bulkUsage(DAY_TWO, count + 1, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, append]);
+    const { live, frozen } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "append after a committed classification change");
+    assert.equal(live.links.length, 0);
+    const lookups = proof => proof.statements.filter(sql => sql.includes("SELECT link.id::text")).length;
+    assert.ok(lookups(frozen) >= count, "exercises the retained originals");
+    assert.ok(lookups(live) >= 2 && lookups(live) <= 4, `expected paged link evidence, got ${lookups(live)} lookups`);
+    const reads = live.statements.filter(sql => sql.includes("SELECT r.id::text AS storage_row_id"));
+    assert.ok(reads.length <= 12, `expected paged terminal records, got ${reads.length} reads`);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await links(context), originalLinks);
+  });
+});
+
 test("v1.2 candidate and retained records span bounded batches and retry atomically", {
   skip: !PG_TEST_SOCKET, timeout: 180_000,
 }, async () => {

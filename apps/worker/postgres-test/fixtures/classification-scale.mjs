@@ -258,11 +258,11 @@ export function scaleV11DomainManifest(predecessor, days) {
   return value;
 }
 
-/** Keep synthetic statements in memory for EXPLAIN. The timing report
- * includes only operation families, counts and elapsed time. */
+/** Aggregate as each statement settles. Only explicit EXPLAIN steps need
+ * the synthetic SQL and bind values to reconstruct the temporary tables. */
 export function statementTimer(pool) {
-  const entries = [];
-  let active = false;
+  const entries = [], families = new Map();
+  let active = false, explain = false, statements = 0;
   pool.on("connect", (client) => {
     const query = client.query.bind(client);
     client.query = (...args) => {
@@ -270,19 +270,20 @@ export function statementTimer(pool) {
       const started = process.hrtime.bigint();
       const result = query(...args);
       if (!active || !result?.then) return result;
-      return result.then((value) => {
-        entries.push({ family: statementFamily(text), ms: Number(process.hrtime.bigint() - started) / 1e6, text,
-          values: Array.isArray(args[1]) ? args[1] : [] });
-        return value;
-      }, (error) => {
-        entries.push({ family: statementFamily(text), ms: Number(process.hrtime.bigint() - started) / 1e6, text, error: error.code ?? "error" });
-        throw error;
+      return result.finally(() => {
+        const ms = Number(process.hrtime.bigint() - started) / 1e6;
+        const family = statementFamily(text);
+        statements += 1;
+        const current = families.get(family) ?? { calls: 0, totalMs: 0, maxMs: 0 };
+        current.calls += 1; current.totalMs += ms; current.maxMs = Math.max(current.maxMs, ms);
+        families.set(family, current);
+        if (explain) entries.push({ family, ms, text, values: Array.isArray(args[1]) ? args[1] : [] });
       });
     };
   });
   return {
-    start() { entries.length = 0; active = true; },
-    stop() { active = false; return entries.splice(0); },
+    start(keepSql = false) { entries.length = 0; families.clear(); statements = 0; explain = keepSql; active = true; },
+    stop() { active = false; return { entries: entries.splice(0), statements, families: summarize(families) }; },
   };
 }
 
@@ -312,13 +313,7 @@ export function statementFamily(text) {
   for (const [pattern, name] of rules) { const match = pattern.exec(text); if (match) return name(match); }
   return "other";
 }
-export function summarize(entries) {
-  const families = new Map();
-  for (const entry of entries) {
-    const current = families.get(entry.family) ?? { calls: 0, totalMs: 0, maxMs: 0 };
-    current.calls += 1; current.totalMs += entry.ms; current.maxMs = Math.max(current.maxMs, entry.ms);
-    families.set(entry.family, current);
-  }
+function summarize(families) {
   return Object.fromEntries([...families].sort((a, b) => b[1].maxMs - a[1].maxMs)
     .map(([family, value]) => [family, { calls: value.calls, totalMs: Math.round(value.totalMs), maxMs: Math.round(value.maxMs) }]));
 }

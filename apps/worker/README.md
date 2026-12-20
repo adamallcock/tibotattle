@@ -521,6 +521,18 @@ The original chunk and usage indexes keep each pass local to that batch.
 The total must match the selected chunks’ declared record counts before
 comparison. Legacy-only storage contributes no typed rows.
 
+On the next append, a v1.2 correction can still need proof against the
+earliest READY original. Each page checks up to 200 pairs. Independent
+occurrences share the reads for prior links, terminal records and headers.
+Repeated occurrences within a page are checked in order so the next pair
+can see a link the previous pair just wrote. Pages with more than 200
+matching link variants in one stream use individual reads for that stream.
+
+Up to 32 independent links share one ordered insert, at most 1 MiB of
+canonical record JSON. A partial conflict requires a matching stored digest
+for every key. The proof still verifies each source, quantity, session,
+classification change and owner. It discards the page before continuing.
+
 All batches share the activation transaction. The 60-second limit still
 applies to each statement. A timeout or a count mismatch rolls back the
 activation, including the head change, any correction links and predecessor
@@ -710,10 +722,19 @@ device's, including a revoked device's v1.2 generation that is no longer the
 head; it is reproduced through domains running the frozen proof. Every history
 probe is planned without a correlated subplan and without the twin set on the
 inner side of a nested loop.
-`scripts/classification-activation-scale-bench.mjs` reports
-local, aggregate-only statement timings at synthetic scale; it is evidence, not
-a gate. Migration, image rollout and installed-client acceptance remain separate
-operational gates.
+
+The synthetic PostgreSQL tests compare ordered link contents with the
+frozen proof apart from row IDs and creation times. They cover duplicate
+originals within one page, a mismatched digest in a group, an interrupted
+insert, rollback, replay and the number of reads on the following append.
+
+`scripts/classification-activation-scale-bench.mjs` reports aggregate local
+timings on synthetic data. A run with `--format 12 --days 20 --per-day 6000
+--steps baseline,append,correct,after` exercises 120,001 usage events at the
+correction step and then appends another event. Only explicit `--explain`
+steps retain SQL and bind values for plan reconstruction. Timings depend on
+the machine. Migration, image rollout and installed-client acceptance remain
+separate operational gates.
 
 ## GCP primary migrations 0077 to 0080
 
