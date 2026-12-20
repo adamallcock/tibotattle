@@ -154,6 +154,20 @@ function emitRefresh(cdp, { origin, requestId, loaderId }) {
   });
 }
 
+test("both Mac probes recognize the dashboard sharing bridge independently of presentation classes", async () => {
+  for (const script of ["smoke-electron-macos", "qa-electron-macos-real-history"]) {
+    const source = await readFile(`scripts/${script}.mjs`, "utf8");
+    const predicate = source.match(/const accountlessMode = ([^;]+);/u)?.[1];
+    assert.ok(predicate, script);
+    assert.match(predicate, /bridge\?\.version === 'v1'/u);
+    for (const method of ["getSharingPreference", "setSharingEnabled", "sharingNoticePresented"]) {
+      assert.ok(predicate.includes(`typeof bridge.${method} === 'function'`), method);
+    }
+    assert.doesNotMatch(predicate, /classList/u);
+    assert.match(source, /accountlessPanel: visible\(document\.querySelector\('#electron-accountless-community'\)\)/u);
+  }
+});
+
 test("macOS Electron smoke is an explicit packaged arm64 lane", async () => {
   const source = await readFile("scripts/smoke-electron-macos.mjs", "utf8");
   const packageJson = JSON.parse(await readFile("package.json", "utf8"));
