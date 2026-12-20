@@ -1272,6 +1272,14 @@ test("checked-in public source satisfies the complete release contract", async (
   assert.match(html, /id="release-notes-link"/u);
   assert.match(html, /href="\.\/docs\.html"/u);
   assert.match(html, /href="\.\/privacy\.html"/u);
+  const guide = docsHtml.replace(/\s+/gu, " ");
+  const privacy = privacyHtml.replace(/\s+/gu, " ");
+  assert.match(guide, /id="unknown-model"/u);
+  assert.match(guide, /Update local usage/u);
+  assert.match(guide, /only “unknown” was saved, the name cannot be recovered/u);
+  assert.match(privacy, /sharing can include model names in plain text/u);
+  assert.match(privacy, /including names you give custom deployments/u);
+  assert.match(privacy, /Only reviewed model names appear in public charts/u);
   for (const auxiliaryHtml of [docsHtml, privacyHtml]) {
     assert.match(auxiliaryHtml, /href="\.\/index\.html#download"/u);
     assert.doesNotMatch(auxiliaryHtml, /href="\.\/community\.html/u);
