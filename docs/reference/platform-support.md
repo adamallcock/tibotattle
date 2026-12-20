@@ -1,18 +1,47 @@
 ---
 title: Platform support and qualification
-date: 2026-11-27
+date: 2026-12-20
 type: reference
 status: maintained
 ---
 
 # Platform support and qualification
 
-[TiboTattle 0.1.32](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32)
+[TiboTattle 0.1.33](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33)
 ships Electron installers for macOS Apple silicon, macOS Intel, Windows x64 and
 Linux x86_64. [Current status](../current-status.md) ·
-[0.1.32 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.32/release-manifest.json)
+[0.1.33 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.33/release-manifest.json)
 
 ## Status matrix
+
+### 0.1.33 artifact qualification
+
+The four installers bind to source
+`cf09da61432c54edae1a1a18afbc8e30f37d1d4c` and build `2026122001`.
+Both Mac installers use bundle version `1041`. Developer ID signing,
+hardened runtime, notarization, stapling and Gatekeeper checks passed on
+both architectures.
+
+| Target | Verified route | Scope and limitations |
+| --- | --- | --- |
+| macOS 14+ Apple silicon | [Clean install](https://github.com/adamallcock/tibotattle/actions/runs/50578612801), [isolated native Sparkle upgrade](https://github.com/adamallcock/tibotattle/actions/runs/50578616081) and [Keychain tests](https://github.com/adamallcock/tibotattle/actions/runs/50578619116) | The modern, invalid and locked credential fixtures passed. |
+| macOS 14+ Intel | [Clean install](https://github.com/adamallcock/tibotattle/actions/runs/50578854748) and [isolated native Sparkle upgrade](https://github.com/adamallcock/tibotattle/actions/runs/50578857518) | Existing Keychain scenarios remain unqualified on Intel. |
+| Windows x64 | [Authenticode, timestamp and clean install](https://github.com/adamallcock/tibotattle/actions/runs/50571905498) and [signed installer upgrade from 0.1.32](https://github.com/adamallcock/tibotattle/actions/runs/50573703508) | Replacement retained history, settings and the opt-out through restart. This run did not cover automatic updater replacement, credential continuity, hosted enrollment or notifications. |
+| Linux x86_64 | [AppImage package and extracted runtime](https://github.com/adamallcock/tibotattle/actions/runs/50571902968) and [upgrade from 0.1.32](https://github.com/adamallcock/tibotattle/actions/runs/50574011762) | The disposable Ubuntu runner rejected a bad checksum and verified replacement, restart, retained credentials and settings, and cleanup. The test used an isolated feed and Xvfb with FUSE. Production-feed replacement on a physical desktop remains unqualified. |
+
+The [release receipt](../receipts/2026-12-20-v0-1-33-release-publication.md#release-qualification)
+also records the model recovery and repeat-scan checks with the signed Mac
+archives.
+
+Both Macs passed production updates from Electron 0.1.32
+([Apple silicon](https://github.com/adamallcock/tibotattle/actions/runs/50587283731),
+[Intel](https://github.com/adamallcock/tibotattle/actions/runs/50587285927)) and native Sparkle 0.1.18
+([Apple silicon](https://github.com/adamallcock/tibotattle/actions/runs/50584625702),
+[Intel](https://github.com/adamallcock/tibotattle/actions/runs/50584633025)).
+The [installed update record](../receipts/2026-12-20-v0-1-33-release-publication.md#installed-mac-updates)
+explains the first Electron runs and the corrected format 14 check.
+The same installers passed with complete expected rows, including the new
+nullable column. The fixtures verify the named update paths only.
 
 ### 0.1.32 artifact qualification
 
