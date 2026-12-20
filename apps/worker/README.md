@@ -506,16 +506,26 @@ analytics show it as unknown. The private submitted name stays intact so a
 later computation can recognize it. A literal `unknown` still requires a
 qualified replacement from the contributing device.
 
-The activation proof builds the candidate set and each history format once per
-activation, as `ON COMMIT DROP` temporary tables, and pages indexed pair sets;
-it never rebuilds them per page. The origin's runtime role therefore needs the
-database `TEMPORARY` privilege, which PostgreSQL grants by default. The v1.1
-closure probes (typed v1 transition, legacy gap, previous-generation gap) are
-hash anti-joins over the candidate's decoded admissions, not per-row manifest
-rescans. Set builds decide v1.1 acceptance once per manifest and device, decode
-each device id once, and join the device's chunks as a set. The proof raises
-`work_mem` to 64MB transaction-locally and restores it before returning, so
-multi-million-row histories hash in memory within the 60 s statement budget.
+The activation proof builds one temporary candidate set and one set for
+each retained format. The pair checks page through indexed results. The
+origin role needs PostgreSQL’s `TEMPORARY` privilege. The transaction uses
+64 MB of `work_mem` during the proof and restores the previous value
+afterwards. The v1.1 closure checks still use set joins and decide acceptance
+once per manifest and device.
+
+Large v1.2 histories can exceed the 60-second statement limit while copying
+records for the candidate or retained history. For each set, the proof
+selects the eligible typed chunks once. It copies at most 512 chunks per
+statement, up to 102,400 records even if all the records are from one day.
+The original chunk and usage indexes keep each pass local to that batch.
+The total must match the selected chunks’ declared record counts before
+comparison. Legacy-only storage contributes no typed rows.
+
+All batches share the activation transaction. The 60-second limit still
+applies to each statement. A timeout or a count mismatch rolls back the
+activation, including the head change, any correction links and predecessor
+consumption. A retry must pass the same checks. The complete activation can
+take longer than any one statement.
 
 Client occurrence ids are positional, so a re-parsed rollout can re-emit an
 event at the same instant under a new id. The effective readers union a

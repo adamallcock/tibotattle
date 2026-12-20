@@ -129,18 +129,19 @@ async function v12Authorization(pool, schema, principal, chunkRowId, r2Key, nowE
   return { envelopeDigest, authorizationId };
 }
 
-/** Stage one READY v1.2 day of `records` (any streams) in 200-record chunks. */
+/** Stage one READY v1.2 day of `records` (any streams) in chunks of up to 200 records. */
 export async function stageScaleV12Day(modules, pool, schema, options, principal, day, records,
-  { parserVersion = "synthetic-scale-pg17" } = {}) {
+  { parserVersion = "synthetic-scale-pg17", recordsPerChunk = 200 } = {}) {
+  if (!Number.isInteger(recordsPerChunk) || recordsPerChunk < 1 || recordsPerChunk > 200) throw new RangeError("recordsPerChunk");
   const consent = telemetryV12RequiredConsent();
   const byStream = { quota: [], session: [], usage: [] };
   for (const record of records) byStream[recordStream(record)].push(record);
   const chunks = [];
   for (const stream of ["quota", "session", "usage"]) {
-    for (let offset = 0; offset < byStream[stream].length; offset += 200) {
-      const slice = byStream[stream].slice(offset, offset + 200);
+    for (let offset = 0; offset < byStream[stream].length; offset += recordsPerChunk) {
+      const slice = byStream[stream].slice(offset, offset + recordsPerChunk);
       chunks.push({ schemaVersion: "telemetry-contribution-v1.2", manifestDigest: "0".repeat(64),
-        chunkId: `${stream}:${day}:${offset / 200}`, chunkRevision: 1, parserVersion,
+        chunkId: `${stream}:${day}:${offset / recordsPerChunk}`, chunkRevision: 1, parserVersion,
         consent, records: slice, chunkDigest: sha256Hex(canonicalTelemetryV12Json(slice)) });
     }
   }
@@ -257,7 +258,8 @@ export function scaleV11DomainManifest(predecessor, days) {
   return value;
 }
 
-/** Wrap a pool so every statement's family and server-observed duration is recorded (no SQL or values kept). */
+/** Keep synthetic statements in memory for EXPLAIN. The timing report
+ * includes only operation families, counts and elapsed time. */
 export function statementTimer(pool) {
   const entries = [];
   let active = false;
@@ -288,6 +290,7 @@ export function statementTimer(pool) {
 export function statementFamily(text) {
   const rules = [
     [/^CREATE TEMP TABLE pg_temp\."classification_rekey_twins"/u, () => "proof:rekeyed"],
+    [/^INSERT INTO (pg_temp\."classification_(?:candidate|source_12)") /u, (m) => `temp:${m[1]}`],
     [/^CREATE TEMP TABLE\s+(\S+)/u, (m) => `temp:${m[1]}`],
     [/^CREATE INDEX\s+ON\s+(\S+)/u, (m) => `temp_index:${m[1]}`],
     [/^ANALYZE\s+(\S+)/u, (m) => `temp_analyze:${m[1]}`],

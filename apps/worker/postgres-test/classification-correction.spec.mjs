@@ -1199,6 +1199,72 @@ test("bounded proof reproduces the frozen edca848 proof across pages, devices, d
   });
 });
 
+test("v1.2 candidate and retained records span bounded batches and retry atomically", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "multi-batch");
+    const principal = await seedDevice(context, participant, "multi-batch");
+    // One day alone crosses the chunk limit. Use real admissions with small
+    // chunks to keep this as a regression case, not a machine-speed gate.
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = await stageScaleV12Day(modules, pool, context.schema, context.options, principal,
+      DAY_TWO, bulkUsage(DAY_TWO, 513, KNOWN), { recordsPerChunk: 1 });
+    const original = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0));
+    const initial = await prepared(context, principal, [first, many, original]);
+    assert.equal((await context.domain.activate(principal, initial)).replay, false);
+
+    const known = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, many, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "new classification on the last page of both sets");
+    assert.equal(live.links.length, 1);
+    assert.equal(candidateBuilds(live.statements), 1);
+    for (const name of ["candidate", "source_12"]) {
+      const target = `pg_temp."classification_${name}"`;
+      assert.equal(live.statements.filter(sql => sql.startsWith(`CREATE TEMP TABLE ${target}`)).length, 1);
+      assert.equal(live.statements.filter(sql => sql.startsWith(`INSERT INTO ${target}`)).length, 1);
+    }
+
+    const before = await snapshot(context);
+    for (const [name, mode] of [["candidate", "timeout"], ["source_12", "timeout"], ["source_12", "short"]]) {
+      let attempts = 0;
+      const failing = modules.createPostgresTypedV12Domain({
+        async connect() {
+          const db = await pool.connect();
+          return {
+            async query(sql, values) {
+              if (sql.startsWith(`INSERT INTO pg_temp."classification_${name}"`)) {
+                attempts++;
+                assert.deepEqual(values, [1]);
+                if (mode === "timeout") throw Object.assign(new Error("synthetic cancellation"), { code: "57014" });
+                // A successful SQL call that reads an empty page must fail closed.
+                return db.query(sql, [2]);
+              }
+              return db.query(sql, values);
+            },
+            release(discard) { db.release(discard); },
+          };
+        },
+      }, context.options);
+      const events = [];
+      const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
+      await assert.rejects(observe("v1.2", () => failing.activate(principal, manifest)),
+        mode === "timeout" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
+      assert.equal(attempts, 1);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].failureStage, mode === "timeout" ? `${name}_ctas` : null);
+      assert.deepEqual(await snapshot(context), before, "no new links, journal, published head or consumed predecessor");
+    }
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await links(context)).length, 1);
+    const after = await snapshot(context);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await snapshot(context), after, "a retry after commit must not count the correction twice");
+  });
+});
+
 test("an unchanged v1.2 day is re-checked against v1.1 evidence a later v1.1 activation admitted", {
   skip: !PG_TEST_SOCKET, timeout: 120_000,
 }, async () => {

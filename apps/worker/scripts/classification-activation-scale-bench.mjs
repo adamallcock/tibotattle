@@ -105,6 +105,20 @@ try {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          // The activation dropped its transaction-local chunk selection.
+          // Recreate just the selected batch's prerequisites in this rollback.
+          const chunks = 'pg_temp."classification_v12_chunks"';
+          if (entry.text.includes(`FROM ${chunks} chunk`)) {
+            const prior = entries.slice(0, entries.indexOf(entry));
+            const start = prior.findLastIndex(item => item.text.startsWith(`CREATE TEMP TABLE ${chunks} `));
+            assert.ok(start >= 0, "missing v1.2 chunk selection");
+            for (const setup of prior.slice(start)) {
+              if (setup === prior[start] || setup.text.startsWith(`CREATE INDEX ON ${chunks}(`)
+                || (setup.family === family && setup.text.startsWith("CREATE TEMP TABLE "))) {
+                await client.query(setup.text, setup.values);
+              }
+            }
+          }
           const plan = (await client.query(`EXPLAIN (ANALYZE, BUFFERS, COSTS, TIMING OFF) ${entry.text}`, entry.values)).rows
             .map((row) => row["QUERY PLAN"]).join("\n");
           console.error(`---- ${name} ${family} (${Math.round(entry.ms)} ms) ----\n${plan}`);
