@@ -477,8 +477,10 @@ it('reopens one repaired direct attempt, serializes concurrent claims, then fall
  const directWork=observeDirectAttempts(source(),true);
  await target().prepare(`INSERT INTO analytics_community_graph_scan(source_id,revision,tick,current_position,history_position)
   VALUES(?,1,1,0,0) ON CONFLICT(source_id) DO UPDATE SET revision=revision+1,tick=1`).bind(sourceId).run();
- const work=await advanceStorageCommunityGraphWork({...bindings(),source:directWork.database});
- expect(work).toMatchObject({state:'deferred',metric:'model',reason:'direct_read_unavailable',
+ // Yesterday must be uncached and still include the fixture's usage in its history window.
+ const nowMs=Date.parse(day)+2*86_400_000;
+ const work=await advanceStorageCommunityGraphWork({...bindings(),source:directWork.database,nowMs});
+ expect(work).toMatchObject({state:'deferred',metric:'model',day:'2026-09-06',reason:'direct_read_unavailable',
   failure:{phase:'graph_history_direct_read',reason:'application'}});
  expect(directWork.attempts()).toBe(1);
 
@@ -486,12 +488,15 @@ it('reopens one repaired direct attempt, serializes concurrent claims, then fall
   .bind('0'.repeat(64),sourceId,work.day).run();
  await target().prepare('UPDATE analytics_community_graph_scan SET revision=revision+1,tick=1').run();
  const scheduledDirect=observeDirectAttempts(source(),true);
- const pass=await runStorageAnalyticsPass({...bindings(),source:scheduledDirect.database,publishCommunity:true,maxSteps:1,
-  deadlineMs:Date.now()+20_000});
- expect(pass.graphFailure).toEqual({phase:'graph_history_direct_read',reason:'application'});
- expect(JSON.parse(JSON.stringify({event:'storage_analytics_schedule',...pass}))).toMatchObject({
-  event:'storage_analytics_schedule',graphFailure:{phase:'graph_history_direct_read',reason:'application'}});
- expect(scheduledDirect.attempts()).toBe(1);
+ const clock=vi.spyOn(Date,'now').mockReturnValue(nowMs);
+ try {
+  const pass=await runStorageAnalyticsPass({...bindings(),source:scheduledDirect.database,publishCommunity:true,maxSteps:1,
+   deadlineMs:nowMs+20_000});
+  expect(pass.graphFailure).toEqual({phase:'graph_history_direct_read',reason:'application'});
+  expect(JSON.parse(JSON.stringify({event:'storage_analytics_schedule',...pass}))).toMatchObject({
+   event:'storage_analytics_schedule',graphFailure:{phase:'graph_history_direct_read',reason:'application'}});
+  expect(scheduledDirect.attempts()).toBe(1);
+ } finally { clock.mockRestore(); }
 },60000);
 
 it('rethrows an unavailable checkpoint failure when the exact head is still absent',async()=>{

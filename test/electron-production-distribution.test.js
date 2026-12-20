@@ -177,15 +177,26 @@ test("historical Electron receipts keep their frozen bundle ordering without all
   assert.equal(resolveSignedMacOSBundleVersion("0.1.19", "stable"), null);
   assert.equal(resolveSignedMacOSBundleVersion("0.1.20", "stable"), null);
   assert.equal(resolveSignedMacOSBundleVersion("9999.99.99", "stable"), null);
+});
+
+test("the updater uses the pinned SemVer implementation for stable and prerelease ordering", async () => {
   const { AppUpdater } = require("electron-updater/out/AppUpdater");
   const updaterRequire = createRequire(require.resolve("electron-updater/package.json"));
   const updaterSemver = updaterRequire("semver");
-  return AppUpdater.prototype.isUpdateAvailable.call({
-    currentVersion: updaterSemver.parse("0.1.20"),
+  assert.equal(updaterRequire("semver/package.json").version, ELECTRON_UPDATER_RUNTIME_PACKAGE_PINS.semver.version);
+  const available = (current, version) => AppUpdater.prototype.isUpdateAvailable.call({
+    currentVersion: updaterSemver.parse(current),
     allowDowngrade: false,
     isUpdateSupported: async () => true,
     isUserWithinRollout: async () => true,
-  }, { version: "0.1.21" }).then((available) => assert.equal(available, true));
+  }, { version });
+  assert.equal(await available("0.1.20", "0.1.21"), true);
+  assert.equal(await available("0.1.21", "0.1.21+build.2"), false);
+  assert.equal(await available("0.1.21", "0.1.20"), false);
+  assert.equal(await available("0.1.21-rc.2", "0.1.21-rc.10"), true);
+  assert.equal(await available("0.1.21-rc.10", "0.1.21"), true);
+  assert.equal(await available("0.1.21", "0.1.21-rc.10"), false);
+  await assert.rejects(available("0.1.21", "invalid"), { code: "ERR_UPDATER_INVALID_VERSION" });
 });
 
 async function withTemporaryDirectory(run) {

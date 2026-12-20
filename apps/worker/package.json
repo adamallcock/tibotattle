@@ -87,6 +87,6 @@
     "@cloudflare/vitest-pool-workers": {
       "zod": "4.6.7"
     },
-    "vite": "8.2.4"
+    "vite": "8.2.6"
   }
 }
