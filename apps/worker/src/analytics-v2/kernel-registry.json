@@ -298,6 +298,24 @@
       "priceRegistrySha256": "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
       "priceRegistryVersion": "app-official-api-prices-v0.12",
       "methodVersion": "analytics-v2-method-v2"
+    },
+    {
+      "kernelId": 34,
+      "productionCommit": "b7e64b65304dbd66c81aaaa313a35ac4a6154835",
+      "vendorManifestSha256": "d0ba2d775f76beb973c4a08e073f1f028c4aae9c29a6ae219ad1a9a00e9d279d",
+      "computeClosureSha256": "c41f83e8bf00fb373f78f0fe1b759bffa66c505af825ffb6a6c1c62c9a0c1c3f",
+      "priceRegistrySha256": "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+      "priceRegistryVersion": "app-official-api-prices-v0.12",
+      "methodVersion": "analytics-v2-method-v2"
+    },
+    {
+      "kernelId": 35,
+      "productionCommit": "b7e64b65304dbd66c81aaaa313a35ac4a6154835",
+      "vendorManifestSha256": "d0ba2d775f76beb973c4a08e073f1f028c4aae9c29a6ae219ad1a9a00e9d279d",
+      "computeClosureSha256": "e3e94a7a4e68791598b4783989f4120aa482b2dd8a1bbabc592bb3dcd85b2e42",
+      "priceRegistrySha256": "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+      "priceRegistryVersion": "app-official-api-prices-v0.12",
+      "methodVersion": "analytics-v2-method-v2"
     }
   ]
 }

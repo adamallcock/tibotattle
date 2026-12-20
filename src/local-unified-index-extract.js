@@ -557,6 +557,12 @@ export async function extractRolloutUsage(path, {
     if (event.model === null && parentModelAt !== null) {
       event.model = parentModelAt(event.observedAtMs);
       event.modelInherited = event.model !== null;
+      // `event.model` stays the reviewed id (the pre-v24 identity); the
+      // parent's declared name, already guarded, travels beside it so the row
+      // keeps that name under the same rule as a direct declaration.
+      if (event.modelInherited) {
+        event.inheritedModelToken = parentModelAt.declaredAt?.(event.observedAtMs) ?? null;
+      }
     }
     if (event.model === null) diagnostics.modelMissing += 1;
     const finish = () => {

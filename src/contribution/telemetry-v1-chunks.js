@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 
 import {
   TELEMETRY_PLAN_TYPES,
+  isTelemetryV11ShareableToken,
 } from "@app-usagemonitor/telemetry-contract";
 
 import {
   exportLimitProvider,
   exportModelProvider,
+  recognizedExportModelId,
 } from "../export/index.js";
 
 // telemetry-contribution-v1.0 chunk derivation over the local unified index.
@@ -67,6 +69,18 @@ const FORBIDDEN_TRANSPORT_KEYS = Object.freeze([
   "\"participantId\"",
   "\"providerStateId\"",
 ]);
+// A model token is a bare string value, so the transport canary can match it
+// only by exact serialized equality (its grammar admits no quote).
+const FORBIDDEN_TRANSPORT_VALUES = new Set(FORBIDDEN_TRANSPORT_KEYS);
+// The per-row guarded declared model name (KC-3). Same text as the local
+// index's UNIFIED_MODEL_EVIDENCE_JOIN (aliases `u` = usage_event,
+// `mt` = model_token); a test pins the equality.
+const MODEL_TOKEN_JOIN = "LEFT JOIN model_token mt ON mt.id = u.model_token_id";
+const MODEL_TOKEN_DISPOSITIONS = new Set(["wire_token", "out_of_grammar"]);
+const UNRECOGNIZED_MODEL = Object.freeze({
+  modelId: "unrecognized",
+  provider: "unknown",
+});
 
 const ERROR_CODES = new Set([
   "index_unavailable",
@@ -154,6 +168,13 @@ function instant(milliseconds) {
   return new Date(Number(milliseconds)).toISOString();
 }
 
+function utcDay(milliseconds) {
+  const value = Number(milliseconds);
+  if (!Number.isSafeInteger(value)) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+}
+
 function tokenComponent(value) {
   if (value === null || value === undefined) return null;
   const selected = Number(value);
@@ -167,6 +188,54 @@ function tokenComponent(value) {
 
 function boundedToken(value) {
   return typeof value === "string" && BOUNDED_TOKEN.test(value) ? value : null;
+}
+
+/**
+ * True when a stored model token may leave the device as itself: inside the
+ * v1.x token grammar, clear of the contract's privacy canary, and not one of
+ * v1.0's forbidden transport values. Anything else ships as `unrecognized`.
+ */
+function shareableTelemetryModelToken(token) {
+  return isTelemetryV11ShareableToken(token)
+    && !FORBIDDEN_TRANSPORT_VALUES.has(JSON.stringify(token));
+}
+
+/**
+ * The one model-identity rule of the v1.0, v1.1 and v1.2 usage projection
+ * (C-KC3 §2.4; docs/decisions/2026-10-02-catalog-vocabulary-plain-text.md).
+ *
+ * Legacy mode (a day before this device's pass-through day, or a reader
+ * built without one) never reads the token: it projects the stored catalog
+ * id exactly as 0.1.28 did, so a later catalog edit cannot relabel a legacy
+ * day; only a reviewed parser bump changes `m.model_id`.
+ *
+ * Pass-through mode ships the stored token verbatim. Recognition decides only
+ * the provider, and only for a token byte-equal to a compiled catalog id; a
+ * case variant or an unreviewed name carries `unknown`. Out-of-grammar
+ * declarations, and tokens the privacy canary or the v1.0 transport check
+ * would refuse, ship as `unrecognized`. Rows without a token (written before
+ * v24, or with no declared model) project from `m.model_id` in both modes.
+ */
+export function projectTelemetryModelIdentity(row, {
+  passThrough = false,
+  shareable = shareableTelemetryModelToken,
+} = {}) {
+  const disposition = row?.model_token_disposition ?? null;
+  if (passThrough !== true || disposition === null) {
+    const modelId = boundedToken(row?.model_id);
+    return { modelId, provider: exportModelProvider(modelId) };
+  }
+  if (!MODEL_TOKEN_DISPOSITIONS.has(disposition)) fail("derivation_invalid");
+  if (disposition === "out_of_grammar") return UNRECOGNIZED_MODEL;
+  const token = boundedToken(row.model_token);
+  if (token === null) fail("derivation_invalid");
+  if (!shareable(token)) return UNRECOGNIZED_MODEL;
+  return {
+    modelId: token,
+    provider: recognizedExportModelId(token) === token
+      ? exportModelProvider(token)
+      : "unknown",
+  };
 }
 
 function tableExists(database, name) {
@@ -226,17 +295,27 @@ function splitIntoChunks(stream, day, records, parserVersions, fallbackParserVer
  * ordinal decoders and the fallback parser stamp — supplied by the
  * composition root that owns the index module. The contribution owner never
  * reaches back into legacy flat source for them.
+ *
+ * `modelTokenPassThroughFromDay` is this device's pass-through day E, read by
+ * the composition root from the published index through the fail-closed
+ * epoch authority: days on or after E project guarded model tokens
+ * (`projectTelemetryModelIdentity`). Its `null` default (every day legacy)
+ * exists only for fixtures that call the reader directly; every production
+ * call site passes the authority value (a source ratchet enforces it).
  */
 export function createTelemetryV1IndexReader(database, {
   outcomeName,
   reasoningEffortName,
   fallbackParserVersion,
+  modelTokenPassThroughFromDay = null,
 } = {}) {
   if (!database || typeof database.prepare !== "function"
       || typeof outcomeName !== "function"
       || typeof reasoningEffortName !== "function"
       || typeof fallbackParserVersion !== "string"
-      || !PARSER_VERSION.test(fallbackParserVersion)) {
+      || !PARSER_VERSION.test(fallbackParserVersion)
+      || (modelTokenPassThroughFromDay !== null
+        && !isUtcDay(modelTokenPassThroughFromDay))) {
     fail("index_unavailable");
   }
   const identityAvailable = tableExists(database, "session_identity");
@@ -247,6 +326,29 @@ export function createTelemetryV1IndexReader(database, {
   const identityColumn = identityAvailable
     ? "si.session_uuid"
     : "NULL";
+  // Indexes older than user_version 14 have no token table or column; their
+  // rows project exactly like token-less v14 rows (from `m.model_id`).
+  const modelTokenAvailable = tableExists(database, "model_token")
+    && database.prepare(
+      "SELECT 1 AS present FROM pragma_table_info('usage_event') WHERE name = 'model_token_id'",
+    ).get() !== undefined;
+  const modelTokenJoin = modelTokenAvailable ? MODEL_TOKEN_JOIN : "";
+  const modelTokenColumns = modelTokenAvailable
+    ? "mt.disposition AS model_token_disposition, mt.token AS model_token"
+    : "NULL AS model_token_disposition, NULL AS model_token";
+  const passThroughDay = (day) => modelTokenPassThroughFromDay !== null
+    && typeof day === "string"
+    && day >= modelTokenPassThroughFromDay;
+  // Withholding is decided once per distinct token for this reader.
+  const shareableCache = new Map();
+  const shareable = (token) => {
+    let result = shareableCache.get(token);
+    if (result === undefined) {
+      result = shareableTelemetryModelToken(token);
+      shareableCache.set(token, result);
+    }
+    return result;
+  };
 
   const usageStatement = database.prepare(`
     SELECT u.event_key AS event_key,
@@ -254,6 +356,7 @@ export function createTelemetryV1IndexReader(database, {
            u.session_local AS session_local,
            ${identityColumn} AS session_uuid,
            m.model_id AS model_id,
+           ${modelTokenColumns},
            t.api_service_tier AS api_service_tier,
            t.billing_surface AS billing_surface,
            t.codex_speed_mode AS codex_speed_mode,
@@ -275,6 +378,7 @@ export function createTelemetryV1IndexReader(database, {
     JOIN surface_class s ON s.id = u.surface_id
     JOIN parser_version p ON p.id = u.parser_version_id
     ${identityJoin}
+    ${modelTokenJoin}
     WHERE u.observed_at_ms >= ? AND u.observed_at_ms < ?
     ORDER BY u.observed_at_ms, u.event_key`);
   const quotaStatement = database.prepare(`
@@ -317,20 +421,38 @@ export function createTelemetryV1IndexReader(database, {
   // its own events agree on. A session spanning two vendors has no single
   // honest answer, so it reports "unknown" rather than picking a winner.
   // One ordered corpus-wide scan, same shape as the tool-class map below.
+  // Each event's provider is projected in the mode of the session's first
+  // day (the day its record ships on), so a session uploaded under legacy
+  // rules keeps a byte-identical record.
+  const sessionProviderGroup = modelTokenAvailable
+    ? "u.session_local, m.model_id, u.model_token_id"
+    : "u.session_local, m.model_id";
   const allSessionProviderStatement = database.prepare(`
-    SELECT u.session_local AS session_local, m.model_id AS model_id
+    SELECT u.session_local AS session_local, m.model_id AS model_id,
+           ${modelTokenColumns}
     FROM usage_event u
     JOIN model m ON m.id = u.model_id
-    GROUP BY u.session_local, m.model_id
-    ORDER BY u.session_local, m.model_id`);
+    ${modelTokenJoin}
+    GROUP BY ${sessionProviderGroup}
+    ORDER BY ${sessionProviderGroup}`);
   let sessionProviderCache = null;
   function providerBySession() {
     if (sessionProviderCache === null) {
+      const passThroughBySession = new Map();
+      for (const row of sessionFirsts()) {
+        passThroughBySession.set(
+          sessionKey(row.session_local),
+          passThroughDay(utcDay(row.first_ms)),
+        );
+      }
       sessionProviderCache = new Map();
       for (const row of allSessionProviderStatement.all()) {
         const key = sessionKey(row.session_local);
         const providers = sessionProviderCache.get(key);
-        const provider = exportModelProvider(boundedToken(row.model_id));
+        const { provider } = projectTelemetryModelIdentity(row, {
+          passThrough: passThroughBySession.get(key) === true,
+          shareable,
+        });
         if (providers === undefined) {
           sessionProviderCache.set(key, new Set([provider]));
         } else {
@@ -388,19 +510,23 @@ export function createTelemetryV1IndexReader(database, {
 
   function usageRecords(day) {
     const { startMs, endMs } = dayBounds(day);
+    const passThrough = passThroughDay(day);
     const records = [];
     const parserVersions = [];
     let excluded = 0;
     for (const row of usageStatement.iterate(startMs, endMs)) {
       const sessionUuid = sessionUuidFor(row);
-      // Model identities are carried as bounded tokens, not against a closed
-      // list. A transport allowlist here was a second copy of the reviewed
-      // registry in src/export/registries.js and had already drifted behind
-      // it, silently withholding whole models from every community estimate.
-      // Shape is still enforced; membership is the registry's job, and an
-      // unreviewed identity ships labelled provider "unknown" rather than
-      // being dropped or attributed by guess.
-      const modelId = boundedToken(row.model_id);
+      // Model names are vocabulary, not account identifiers
+      // (docs/decisions/2026-10-02-catalog-vocabulary-plain-text.md). Days
+      // before this device's pass-through day keep the stored catalog id or
+      // `unknown`; days on or after it carry the guarded declared name as
+      // stored, or `unrecognized` when it is out of grammar or trips the
+      // privacy canary. The provider is `openai_codex` only for a name
+      // byte-equal to a compiled catalog id. Nothing logs or lists names.
+      const { modelId, provider } = projectTelemetryModelIdentity(row, {
+        passThrough,
+        shareable,
+      });
       const eventId = Buffer.from(row.event_key).toString("hex");
       const components = {
         inputUncachedTokens: tokenComponent(row.tokens_in_uncached),
@@ -432,7 +558,7 @@ export function createTelemetryV1IndexReader(database, {
         eventId,
         eventTime: instant(row.observed_at_ms),
         sessionUuid,
-        provider: exportModelProvider(modelId),
+        provider,
         modelId,
         speedMode: bounded.speedMode,
         apiServiceTier: bounded.apiServiceTier,

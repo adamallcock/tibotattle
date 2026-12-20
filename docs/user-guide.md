@@ -101,7 +101,18 @@ gone, the app cannot safely reconstruct that identity; missing evidence and
 unsupported historical prices remain explicit. These are local analysis
 updates. A repaired model identity does not automatically replace an already
 accepted hosted contribution; hosted synchronization requires a compatible
-correction contract.
+correction contract. Choose **Update local usage** to look again for model
+names in logs that still exist. When an old record says only `unknown` and its
+log has gone, the app has no name to recover.
+
+The app now keeps model names of up to 64 letters (A–Z or a–z), digits,
+periods, underscores, colons and hyphens. With sharing enabled, usage from
+the first eligible UTC day includes these names in plain text, even for
+custom deployments and models awaiting review. That day normally starts at
+the next UTC midnight after upgrade, and always follows the latest usage or
+quota day already indexed. Earlier usage keeps reviewed labels or `unknown`.
+Names outside the allowed format or blocked by privacy checks are shared
+as `unrecognized`. Only reviewed names appear in public model breakdowns.
 
 For GPT-6.2 Astra and GPT-6.2 Sol, the API-equivalent Ultrafast price uses
 the date of the activity. It is 3× Standard through February 28, 2027,

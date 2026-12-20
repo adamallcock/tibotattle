@@ -24,13 +24,14 @@ const SAFE_TOKEN = /^[A-Za-z0-9._:-]{1,64}$/u;
 const GENERATION_FINGERPRINT = /^generation-v2-[a-f0-9]{64}$/u;
 const TOOL_FACT_FINGERPRINT = /^tool-facts-v1-[a-f0-9]{64}$/u;
 const QUOTA_SLOTS = new Set(["primary", "secondary"]);
-// v23 adds model and effort identity without changing token, replay, or
-// cache-write provenance. A missing rollout can retain its exact v22 stamp.
+// v24 keeps the declared name separately. v23 added reviewed identity and
+// effort. Neither changed token, replay or cache-write provenance.
 const COMPATIBLE_MIXED_USAGE_PARSERS = new Set([
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
   LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION,
-  ...(LOCAL_UNIFIED_INDEX_PARSER_VERSION === "unified-rollout-typed-v23"
-    ? ["unified-rollout-typed-v22", "unified-rollout-typed-v22-parent-model"] : []),
+  ...(LOCAL_UNIFIED_INDEX_PARSER_VERSION === "unified-rollout-typed-v24"
+    ? ["unified-rollout-typed-v22", "unified-rollout-typed-v22-parent-model",
+      "unified-rollout-typed-v23", "unified-rollout-typed-v23-parent-model"] : []),
 ].flatMap(version => [version, `${version}-cache-write-zero`]));
 const REQUIRED_META_KEYS = Object.freeze([
   "schema_version",

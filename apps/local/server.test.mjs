@@ -369,11 +369,11 @@ test("refresh timeout classifier grants the cold window only to missing or prove
   }
 });
 
-test("published v10 through v22 upgrades to v23 receive a cold deadline without extending current or uncertain state", async () => {
+test("published v10 through v23 upgrades to v24 receive a cold deadline without extending current or uncertain state", async () => {
   const root = await mkdtemp(join(tmpdir(), "local-timeout-parser-upgrade-"));
   // Deliberately pin the target: another parser release must review its
   // predecessor set, not silently keep passing a generic mismatch test.
-  assert.equal(LOCAL_UNIFIED_INDEX_PARSER_VERSION, "unified-rollout-typed-v23");
+  assert.equal(LOCAL_UNIFIED_INDEX_PARSER_VERSION, "unified-rollout-typed-v24");
   const fixtures = [
     { name: "complete", cold: true },
     { name: "quarantine-partial", cold: true, generation: {
@@ -385,7 +385,7 @@ test("published v10 through v22 upgrades to v23 receive a cold deadline without 
     // Every fixture retains an older parser/generation row. Only publication
     // provenance may select the deadline, so this stays an ordinary refresh.
     { name: "current-with-old-history", parserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION },
-    { name: "future", parserVersion: "unified-rollout-typed-v24" },
+    { name: "future", parserVersion: "unified-rollout-typed-v25" },
     { name: "unknown", parserVersion: "unknown-parser" },
     { name: "empty", parserVersion: "" },
     { name: "malformed-version", parserVersion: "unified-rollout-typed-v011" },
@@ -412,8 +412,10 @@ test("published v10 through v22 upgrades to v23 receive a cold deadline without 
     { name: "v21-assumed-parser", parserVersion: "unified-rollout-typed-v21-cache-write-zero" },
     { name: "v22-partial-parser", parserVersion: "unified-rollout-typed-v22-partial" },
     { name: "v22-assumed-parser", parserVersion: "unified-rollout-typed-v22-cache-write-zero" },
-    { name: "current-partial-parser", parserVersion: "unified-rollout-typed-v23-partial" },
-    { name: "current-assumed-parser", parserVersion: "unified-rollout-typed-v23-cache-write-zero" },
+    { name: "v23-partial-parser", parserVersion: "unified-rollout-typed-v23-partial" },
+    { name: "v23-assumed-parser", parserVersion: "unified-rollout-typed-v23-cache-write-zero" },
+    { name: "current-partial-parser", parserVersion: "unified-rollout-typed-v24-partial" },
+    { name: "current-assumed-parser", parserVersion: "unified-rollout-typed-v24-cache-write-zero" },
     { name: "unreviewed-predecessor", parserVersion: "unified-rollout-typed-v9" },
     { name: "missing-publication", metadata: { current_generation_id: undefined } },
     { name: "unknown-publication", metadata: { current_generation_id: "99" } },
@@ -444,7 +446,7 @@ test("published v10 through v22 upgrades to v23 receive a cold deadline without 
       .map((key) => ({ name: `incomplete-${key}`, generation: { [key]: 0 } })),
   ];
   try {
-    for (const predecessor of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]) {
+    for (const predecessor of [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]) {
       for (const fixture of fixtures) {
         const name = `v${predecessor}-${fixture.name}`;
         const indexFile = join(root, `${name}.sqlite`);
@@ -461,6 +463,48 @@ test("published v10 through v22 upgrades to v23 receive a cold deadline without 
         assert.deepEqual(await readFile(indexFile), beforeBytes, name);
         assert.deepEqual(await readdir(root), beforeNames, name);
       }
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("cold refresh window admits v23 predecessors and the v12 to v14 upgrade", async () => {
+  const root = await mkdtemp(join(tmpdir(), "local-timeout-v24-upgrade-"));
+  assert.equal(LOCAL_UNIFIED_INDEX_USER_VERSION, 14);
+  assert.equal(LOCAL_UNIFIED_INDEX_PARSER_VERSION, "unified-rollout-typed-v24");
+  try {
+    // The 0.1.32 physical format: v12 with its own fenced compatibility.
+    const schema12 = join(root, "schema12-v2.sqlite");
+    writeTimeoutClassifierIndex(schema12, {
+      userVersion: 12,
+      schemaVersion: LOCAL_UNIFIED_INDEX_SCHEMA_VERSION,
+      compatibility: {
+        compatibility_format_user_version: "12",
+        compatibility_minimum_reader_user_version: "12",
+        compatibility_minimum_writer_user_version: "12",
+      },
+    });
+    // A current-format index whose published generation is still v23.
+    const parser23 = join(root, "schema14-parser23.sqlite");
+    writeParserUpgradeTimeoutIndex(parser23, {
+      parserVersion: "unified-rollout-typed-v23",
+    });
+    const current = join(root, "schema14-parser24.sqlite");
+    writeParserUpgradeTimeoutIndex(current, {
+      parserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+    });
+    for (const [indexFile, expected] of [
+      [schema12, 14_400_000],
+      [parser23, 14_400_000],
+      [current, LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS],
+    ]) {
+      await chmod(indexFile, 0o600);
+      const beforeBytes = await readFile(indexFile);
+      const beforeNames = await readdir(root);
+      assert.equal(localCompanionRefreshTimeoutForUnifiedIndex(indexFile), expected, indexFile);
+      assert.deepEqual(await readFile(indexFile), beforeBytes);
+      assert.deepEqual(await readdir(root), beforeNames);
     }
   } finally {
     await rm(root, { recursive: true });

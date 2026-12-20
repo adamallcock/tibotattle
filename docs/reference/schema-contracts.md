@@ -24,7 +24,7 @@ versioning, and retirement rules.
 | Daily model performance (staged) | `packages/telemetry-contract/src/performance-histogram.js`, `telemetry-performance-v1.js`, and `telemetry-performance-v1-schemas.js` | Two package JSON Schemas and two root mirrors in `schemas/telemetry-performance-v1/` | Histogram/record tests and schema/browser parity; no transport or source-coverage authority |
 | Telemetry browser mirror | Telemetry contract package/source | Browser-consumable generated mirror | `npm run telemetry:browser:check` |
 | Public model identity mirror | `packages/telemetry-contract/src/model-catalog.js` only | `apps/web/public/model-catalog.generated.js`; excludes telemetry and admin-history contracts | `npm run telemetry:browser:check` and browser parity/public-asset isolation tests |
-| Reviewed model identities and admin history | `packages/telemetry-contract/src/model-catalog.js` and `admin-model-history.js` | Public package exports and the telemetry browser mirror; closed export/upload model enums checked against the catalog | Catalog tests, `npm run telemetry:check`, browser and upload mirror checks |
+| Reviewed model identities and admin history | `packages/telemetry-contract/src/model-catalog.js` and `admin-model-history.js` | Public package exports and the telemetry browser mirror; closed v0.x export and v0.2 upload model enums checked against the catalog; v1.x usage `modelId` is an open guarded token | Catalog tests, `npm run telemetry:check`, browser and upload mirror checks |
 | Export set v0.1/v0.2/v0.3 | `schemas/export-set-v0.1/`, `schemas/export-set-v0.2/` and `schemas/export-set-v0.3/` | None; controllers/verifiers consume the schemas. | Export schema/controller tests |
 | Export deletion | `schemas/export-deletion-v0.1/` and `schemas/export-deletion-v0.2/journal.schema.json` | v0.2 journal admits the current manifest; retained preflight, commit marker and receipt stay v0.1. | Export deletion tests |
 | Workspace discard v0.1 | `schemas/export-workspace-discard-v0.1/` | Journal, preflight, commit marker, and receipt are one transaction family. | Workspace discard tests |
@@ -103,9 +103,9 @@ explicit Codex aliases, Spark and the existing Claude identities. It is an exact
 allowlist, not a model-prefix rule or a claim of account availability. The
 catalog records display label, provider, price identity/status and allowance
 track. Aliases stay distinct identities; Spark stays unpriced and on its separate
-allowance. Unknown labels are withheld or fingerprinted at the existing export
-boundary, never copied into admin labels. Legacy telemetry enum positions remain
-stable; newly reviewed values append.
+allowance. Unknown labels are withheld or fingerprinted at the existing v0.x
+export boundary, never copied into admin labels. Legacy telemetry enum positions
+remain stable; newly reviewed values append.
 
 The export registry `telemetry-v0.1-registry-2026-11-17.1` appends the exact
 `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.2-astra-law` model IDs. Each maps to
@@ -134,6 +134,33 @@ versions. Reparse retained source to recover an identity an older extractor
 normalized to unknown. Admin history preserves the October 26 catalog's
 44-model roster and November 17 catalog's 47-model roster with their original
 tuple coverage.
+
+### Contribution of model names
+
+The [vocabulary decision](../decisions/2026-10-02-catalog-vocabulary-plain-text.md)
+covers model, provider, speed, tier and plan names. The v1.0, v1.1 and v1.2
+usage projections share these rules for `modelId`.
+
+- Before the installation’s first eligible UTC day, use the stored reviewed
+  ID or `unknown`. Only reparsing can change an older classification.
+- From that day, send a declared name exactly as stored if it passes
+  `guardCatalogToken`, the privacy canary and the v1.0 transport checks.
+  Use `unrecognized` if it fails a check. If there is no stored declaration,
+  use the stored model identity or `unknown`.
+- A declared name must match a compiled catalog ID byte for byte to carry
+  provider `openai_codex`. Case variants and other names carry `unknown`.
+  The reviewed catalog tests require append-only, lowercase IDs with stable
+  providers.
+
+The existing open token field admits these values. The wire grammar,
+consent and privacy-contract versions stay unchanged. The new parser
+version changes the v1.1 and v1.2 day manifest digests. A corrected model
+can also change a chunk digest. Replays preserve event identity.
+
+Contribution waits for a recorded day, reporting `index_unavailable` while
+retry is possible. An invalid or conflicting value produces
+`model_token_epoch_unavailable` until an operator resolves it. Local analysis
+continues in both cases. See the [recovery procedure](../runbooks/unified-index-recovery.md#model-name-pass-through-day).
 
 ### Performance speed vocabulary and retained authorization
 

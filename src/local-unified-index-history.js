@@ -3,13 +3,45 @@ import {
   inheritedTierSeed,
   resolveLogicalRolloutHeads,
 } from "./local-unified-index-extract.js";
-import { reviewedModelIdentity } from "@app-usagemonitor/telemetry-contract";
+import {
+  guardCatalogToken,
+  reviewedModelIdentity,
+} from "@app-usagemonitor/telemetry-contract";
 import { forEachRolloutLine, ROLLOUT_LINE_BYTES } from "./rollout-line-reader.js";
 import { withStableRolloutSource } from "./rollout-source-snapshot.js";
 
 const MODEL_CONTEXT_MARKER = Buffer.from('"turn_context"');
 const MODEL_SETTINGS_MARKER = Buffer.from('"thread_settings_applied"');
 const MODEL_META_MARKER = Buffer.from('"session_meta"');
+
+// Bounds for one parent timeline: model switches (unchanged since before
+// parser v24) and every retained entry, including same-model name changes.
+const PARENT_MODEL_SWITCH_LIMIT = 4096;
+const PARENT_MODEL_ENTRY_LIMIT = 8192;
+const OUT_OF_GRAMMAR_DECLARATION = Object.freeze({
+  tokenDisposition: "out_of_grammar",
+  token: null,
+});
+
+/**
+ * A declared model name as the shared guard classifies it: the in-grammar
+ * name (case preserved), the out-of-grammar marker (no text), or null when
+ * nothing was declared. The shape matches `modelDeclaration`'s token fields.
+ */
+function guardedModelTokenDeclaration(value) {
+  const guarded = guardCatalogToken(value);
+  if (guarded.status === "token") {
+    return Object.freeze({ tokenDisposition: "wire_token", token: guarded.token });
+  }
+  return guarded.status === "missing" ? null : OUT_OF_GRAMMAR_DECLARATION;
+}
+
+function sameTokenDeclaration(left, right) {
+  return left === right
+    || (left !== null && right !== null
+      && left.tokenDisposition === right.tokenDisposition
+      && left.token === right.token);
+}
 
 function fixedError(code) {
   const error = new Error(code);
@@ -50,9 +82,21 @@ export function selectRolloutUsageSeed(info, {
  * follows the original model switches, while later parent switches cannot
  * change new child work. No counters, tier, effort or replay state is inherited.
  *
- * The cache retains only reviewed model IDs and timestamps, with explicit
- * bounds on both timeline size and ancestry. It is scoped to one discovery
- * snapshot; every read uses the same physical-source guard as normal ingest.
+ * The returned function answers with the reviewed model ID (or "unknown"),
+ * exactly as before parser v24. Its `declaredAt` companion answers with the
+ * same declaration classified by the shared guard (`guardCatalogToken`,
+ * catalog contract M1), so an inherited row stores the parent's declared
+ * name under the same rule as a direct row: the in-grammar name with its case
+ * preserved, an out-of-grammar marker without text, or null when nothing was
+ * declared or the declared names are unavailable.
+ *
+ * The cache retains only reviewed model IDs, guarded names (at most 64 bytes
+ * of the v1.x wire grammar, never out-of-grammar text) and timestamps, with
+ * explicit bounds on timeline size and ancestry. Model switches keep their
+ * pre-v24 bound; a timeline whose declared names alone exceed their own bound
+ * keeps its model IDs and reports its names as unavailable. It is scoped to
+ * one discovery snapshot; every read uses the same physical-source guard as
+ * normal ingest.
  */
 export function createParentModelResolver(infos, {
   maximumLineBytes = ROLLOUT_LINE_BYTES,
@@ -62,7 +106,7 @@ export function createParentModelResolver(infos, {
   const byRollout = new Map(infos.filter((info) => info.rolloutId)
     .map((info) => [info.rolloutId, info]));
   const cache = new Map();
-  const none = () => null;
+  const none = Object.freeze(Object.assign(() => null, { declaredAt: () => null }));
 
   async function timeline(info, end = info.size) {
     const key = `${info.rolloutKey}\0${end}`;
@@ -75,6 +119,8 @@ export function createParentModelResolver(infos, {
     const entries = [];
     let createdAt = null;
     let valid = true;
+    let declaredValid = true;
+    let modelSwitches = 0;
     let lastDeclarationAt = -Infinity;
     const read = await withStableRolloutSource(info, (source) => forEachRolloutLine(source, {
       end: Number(end), maximumLineBytes, signal,
@@ -112,15 +158,30 @@ export function createParentModelResolver(infos, {
         lastDeclarationAt = at;
         // An explicit unreviewed selection blocks the previous known model.
         const model = reviewedModelIdentity(payload.model)?.id ?? "unknown";
-        if (entries.at(-1)?.model === model && entries.at(-1).at <= at) return;
-        if (entries.length >= 4096) { valid = false; return; }
-        entries.push({ at, model, offset });
+        const declared = guardedModelTokenDeclaration(payload.model);
+        const last = entries.at(-1);
+        const sameModel = last?.model === model && last.at <= at;
+        if (sameModel && (!declaredValid || sameTokenDeclaration(last.declared, declared))) {
+          return;
+        }
+        if (!sameModel) {
+          // The model-switch bound is exactly the pre-v24 timeline bound, so
+          // a declared-name change never decides whether a model is inherited.
+          if (modelSwitches >= PARENT_MODEL_SWITCH_LIMIT) { valid = false; return; }
+          modelSwitches += 1;
+        } else if (entries.length >= PARENT_MODEL_ENTRY_LIMIT) {
+          // Too many same-model name changes: keep the model timeline and
+          // report this timeline's declared names as unavailable.
+          declaredValid = false;
+          return;
+        }
+        entries.push({ at, model, declared, offset });
       },
     }));
     if (read.aborted) signal?.throwIfAborted();
     valid &&= !read.aborted && read.nextOffset === Number(end);
     entries.sort((a, b) => a.at - b.at || a.offset - b.offset);
-    const value = { entries: valid ? entries : [], createdAt, valid };
+    const value = { entries: valid ? entries : [], createdAt, valid, declaredValid };
     cache.set(key, value);
     if (cache.size > 128) cache.delete(cache.keys().next().value);
     return value;
@@ -159,7 +220,7 @@ export function createParentModelResolver(infos, {
       seen.add(parent.rolloutKey);
       const state = await timeline(parent, end);
       if (!state.valid) return none;
-      chain.push({ entries: state.entries, ceiling });
+      chain.push({ entries: state.entries, declaredValid: state.declaredValid, ceiling });
       const base = parent.lineage?.historyBase;
       if (base != null) {
         parent = byRollout.get(base.rolloutId);
@@ -172,9 +233,9 @@ export function createParentModelResolver(infos, {
       }
     }
     if (parent && chain.length === 128) return none;
-    return (observedAtMs) => {
+    const lookup = (observedAtMs) => {
       if (!Number.isFinite(observedAtMs)) return null;
-      for (const { entries, ceiling: limit } of chain) {
+      for (const { entries, declaredValid, ceiling: limit } of chain) {
         const cutoff = Math.min(observedAtMs, limit);
         let low = 0;
         let high = entries.length;
@@ -183,10 +244,16 @@ export function createParentModelResolver(infos, {
           if (entries[mid].at <= cutoff) low = mid + 1;
           else high = mid;
         }
-        if (low > 0) return entries[low - 1].model;
+        if (low > 0) {
+          const entry = entries[low - 1];
+          return { model: entry.model, declared: declaredValid ? entry.declared : null };
+        }
       }
       return null;
     };
+    const modelAt = (observedAtMs) => lookup(observedAtMs)?.model ?? null;
+    modelAt.declaredAt = (observedAtMs) => lookup(observedAtMs)?.declared ?? null;
+    return Object.freeze(modelAt);
   }
   return Object.freeze({ forSource });
 }

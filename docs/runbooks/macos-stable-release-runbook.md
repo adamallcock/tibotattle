@@ -83,49 +83,49 @@ compatibility value; it does not run a second updater.
 
 ## Current Electron production-update acceptance
 
-After the exact 0.1.32 GitHub artifacts and ordinary Electron stable feeds are
+After the exact 0.1.33 GitHub artifacts and ordinary Electron stable feeds are
 published, run `electron-macos-production-update.yml` in `plan` then `execute`
 mode for both `darwin-arm64` and `darwin-x64`. Use
-`tibotattle-production-electron-update-intake-v7` in `identity_json` together
+`tibotattle-production-electron-update-intake-v8` in `identity_json` together
 with the unchanged candidate `sourceCandidate` receipt. The closed fields are
 `schemaVersion`, `target`, `sourceRevision`, `buildNumber`, `version`,
 `bundleVersion`, `dmgSha256`, `asarSha256`, `zipSha256`, `feedSha256`, and
 `predecessorAsarSha256`. The workflow supplies `directory` and uses the
-fixed predecessor and feed URLs. V7 admits only 0.1.31 → 0.1.32 (bundle 1039 → 1040)
-with provenance build `2026121101`. The unchanged source receipt independently
+fixed predecessor and feed URLs. V8 admits only 0.1.32 → 0.1.33 (bundle 1040 → 1041)
+with provenance build `2026122001`. The unchanged source receipt independently
 binds the successor source and build. Execute requires
 `RUN_DISPOSABLE_PRODUCTION_ELECTRON_UPDATE`. Historical routes retain their
 original pairs, including v2 0.1.26 → 0.1.27, v3 0.1.26 → 0.1.28,
-v4 0.1.28 → 0.1.29, v5 0.1.29 → 0.1.30, and v6 0.1.30 → 0.1.31.
+v4 0.1.28 → 0.1.29, v5 0.1.29 → 0.1.30, v6 0.1.30 → 0.1.31 and v7 0.1.31 → 0.1.32.
 
-The published 0.1.31 manifest binds source
-`a8a650092ca371db9df54279b86c34b947636909` and the DMG digests. Its SHA-256 is
-`b3cbec0c09dcb1920022f801dfb27d5d0b24f163489666433f844a983a6ee402`. The
-installed 0.1.31 production-update receipts bind the ASAR hashes to those
-DMGs. [Published manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.31/release-manifest.json) ·
-[Apple silicon run](https://github.com/adamallcock/tibotattle/actions/runs/45927636861) ·
-[Intel run](https://github.com/adamallcock/tibotattle/actions/runs/45927662967)
+The published 0.1.32 manifest binds source
+`fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5` and the DMG digests. Its SHA-256 is
+`7253c882b48cb35d9ddf840dfd9800f09adeaf930332b998f53681ff2683efb1`. The
+installed 0.1.32 production-update receipts bind the ASAR hashes to those
+DMGs. [Published manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.32/release-manifest.json) ·
+[Apple silicon run](https://github.com/adamallcock/tibotattle/actions/runs/48913166527) ·
+[Intel run](https://github.com/adamallcock/tibotattle/actions/runs/48913196621)
 
 | Architecture | DMG SHA-256 | ASAR SHA-256 |
 | --- | --- | --- |
-| Apple silicon | `3df9846309d1cbb775d05e3b3cb7621544be60c05fcb7c7b8d4190f193c25322` | `1d099315ffc01c9d162020337fb42861a4552b302ce115ab26de03076c7d8df5` |
-| Intel | `1492b6bdc4b867d52fe54675b93179e0129681ed434f95530859009c4d5ee8a8` | `ce1d0b7ffd8f0cf42707adfbf0e4c073058bcb1adcbc7219b83109992dfc13ab` |
+| Apple silicon | `b5cb0e9853c6f577baa0e761f3dbd708ec338250482dc9cfc7f6007f2022ac88` | `f46d49186bfeb5db976e0cd915ff3dd369e0a0ef62bfd4e2d6809ab56e2f40f5` |
+| Intel | `fea1e72a6599e1a0e69b0fefa17742c5f4f72254de3b01e6ec8c556add9149fc` | `84e424d46d8ec8fa9b103c6c08d46fa845c5adda4c3ae7ff8da7ba969c8396cc` |
 
 Admission requires the pinned predecessor ASAR hash for the selected
 architecture. Execute verifies the downloaded DMG, installed ASAR, signed
-bundle, architecture, 0.1.31 package and source, provenance build
-`2026112701`, and bundle version `1039` before launching the predecessor.
+bundle, architecture, 0.1.32 package and source, provenance build
+`2026121101`, and bundle version `1040` before launching the predecessor.
 
 Before launching the predecessor, the runner snapshots that verified archive
 into private scratch and uses its public local-index API to create synthetic
-retained state and read the baseline. V4 through v7 seed from their respective
+retained state and read the baseline. V4 through v8 seed from their respective
 published format-12 predecessors. Historical v3 keeps 0.1.26 at format 11 until
 the installed successor performs its real forward migration to format 12.
 Post-update continuity reads use the current API; neither database version labels nor the
 signed application are modified to make the predecessor accept newer state.
 The scratch snapshot is removed after baseline inspection, including on failure.
 
-For v3 through v7, the verified predecessor's normal ingestion API builds the retained
+For v3 through v8, the verified predecessor's normal ingestion API builds the retained
 index from a synthetic usage source. The fixture then retires only that owned
 source and keeps a separate metadata-only rollout discoverable. This makes
 ordinary startup refresh eligible without adding usage or quota observations.
@@ -134,7 +134,13 @@ refreshes, including retained rows and the explicit partial-provenance state. Th
 qualifies an upgrade with a discoverable source; profiles with no surviving
 source files require separate qualification.
 
-V4 through v7 require intact format-12 metadata and read-only continuity reads, checking
+For v8 the signed 0.1.32 installation seeds an intact format-12 index.
+The runner waits for the updater-created 0.1.33 process to publish format 14.
+It checks the earlier reader's exact refusal and the new reader's ability to
+read the same history. No intermediate format or altered metadata qualifies.
+Each poll binds the same process and the same readiness deadline.
+
+Historical v4 through v7 require intact format-12 metadata and read-only continuity reads, checking
 the same updater-created process identity before and after each read. It does
 not accept another format or a current-format integrity failure. The same fixed
 readiness deadline and owned cleanup rules apply.
@@ -149,7 +155,7 @@ app to manufacture first-launch readiness.
 
 The ordinary Settings check/download/install/restart path must replace the
 app with the exact published candidate and preserve rows, settings, salt and
-recorded opt-out. V2 through v7 require every captured predecessor process identity,
+recorded opt-out. V2 through v8 require every captured predecessor process identity,
 including an orphaned companion, to exit before accepting the updater-created
 successor; later cleanup cannot satisfy that observation. Capture binds each
 process command and start time from one bounded inventory sample. The complete
@@ -167,7 +173,7 @@ reuse. Cleanup succeeds only after a fresh inventory proves absence and the
 final application/helper absence checks pass. Persistent uncertainty at the
 deadline, unavailable inventory, and initial or pre-signal identity failures
 remain fatal.
-V6 and v7 check retained history on the updater-created launch and after a
+V6 through v8 check retained history on the updater-created launch and after a
 controlled restart. The runner waits for startup refresh to finish before
 adding one synthetic usage and quota observation to the disposable Codex home.
 For each of two ordinary **Update local usage** actions,
@@ -180,11 +186,11 @@ quota occurrence rows. This installed journey covers continuity
 and repeated refresh. Checkpoint interruption and recovery have their own
 [source tests](../../test/local-unified-index-checkpoint-batches.test.js).
 
-Retain the separate `tibotattle-signed-macos-production-update-v7` receipt for
+Retain the separate `tibotattle-signed-macos-production-update-v8` receipt for
 each architecture. In an executed pass, both `postRestartActivityIndexed`
 and `postRestartRefreshNoDuplicates` must be true.
 The receipt records `existingCredentialFixture: false` because the signed
-credential fixture runs separately. Historical v1 through v6 receipts remain
+credential fixture runs separately. Historical v1 through v7 receipts remain
 bound to their original predecessors and artifacts.
 
 This is post-activation acceptance of the real production feed. It does not
@@ -202,7 +208,7 @@ and `electron-macos-credentials.yml` exercise existing credentials on a signed
 installed Electron replacement. A passing synthetic journey does not prove all
 failure paths or every user Keychain state. Unexpected Keychain prompts block
 release. Keep the existing key access and owner approval requirements. The
-0.1.32 credential lane uses its established disposable 0.1.20 predecessor and
+0.1.33 credential lane uses its established disposable 0.1.20 predecessor and
 requires a new receipt for the exact replacement bytes. The runner enables the
 additional historical GPT-6.1 Sol fixture only for 0.1.27 and 0.1.28. Any
 retained historical repair receipt applies to its own build and parser.

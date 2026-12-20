@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY,
   createUnifiedIndexWriter,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
+  defaultLocalUnifiedIndexSecretPath,
+  localUnifiedIndexModelTokenEpochFileBytes,
   openLocalUnifiedIndex,
   outcomeOrdinal,
   reasoningEffortOrdinal,
@@ -37,7 +41,11 @@ function eventKey(index) {
   return key;
 }
 
-async function writeEvents(file, events, { create }) {
+// A pass-through day no fixture day reaches: every day projects in legacy
+// mode, exactly as a token-less index would (C-KC3 §6 fixture rule).
+const LEGACY_EPOCH = "9999-12-31";
+
+async function writeEvents(file, events, { create, epoch = LEGACY_EPOCH }) {
   const database = openLocalUnifiedIndex(file, { readOnly: false, create });
   const writer = createUnifiedIndexWriter(database, {
     contractVersion: "telemetry-contribution-v0.1",
@@ -54,7 +62,11 @@ async function writeEvents(file, events, { create }) {
       observedAtMs: event.observedAtMs,
       sessionLocal: SESSION_LOCAL,
       accountScopeId,
-      modelId: writer.internModel("gpt-5.6-sol", "recognized"),
+      modelId: writer.internModel(event.model ?? "gpt-5.6-sol", event.recognition ?? "recognized"),
+      // The per-row guarded declared name v24 ingest records, if any.
+      modelTokenId: event.token === undefined
+        ? null
+        : writer.internModelToken(event.token.disposition, event.token.token ?? null),
       tierId: writer.internTier({
         apiServiceTier: "unknown",
         billingSurface: "chatgpt_subscription",
@@ -82,6 +94,9 @@ async function writeEvents(file, events, { create }) {
       totalInputContext: null,
     });
   }
+  // These fixtures publish no generation, so the meta value the epoch
+  // authority reads is written directly.
+  if (epoch !== null) writer.writeMeta(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY, epoch);
   await writer.close({ integrityCheck: true, fsyncPath: null });
 }
 
@@ -664,4 +679,133 @@ test("v1 body IO retries while invalid UTF8, truncated JSON, oversized bodies an
       assert.equal(JSON.stringify(result).includes("synthetic-private"), false);
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// KC-3 model-name pass-through at the v1.0 root. Synthetic names only.
+// ---------------------------------------------------------------------------
+
+const DAY_THREE = "2026-08-03";
+const epochFileFor = (file) => defaultLocalUnifiedIndexModelTokenEpochPath(
+  defaultLocalUnifiedIndexSecretPath(file),
+);
+const uploadedPlaintexts = (service) => service.calls
+  .filter((call) => call.path === "/api/v1/contributions")
+  .map((call) => JSON.parse(call.options.body).plaintext);
+
+test("a pass-through upgrade re-stages earlier days with unchanged chunk digests and uploads tokens only for new days", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telemetry-v1-engine-passthrough-"));
+  try {
+    const service = createFakeService();
+    // Before the upgrade: the token-less rows a 0.1.28 index holds.
+    const before = join(root, "before", "index.sqlite");
+    await mkdir(join(root, "before"), { mode: 0o700 });
+    await writeEvents(before, [
+      { eventKey: eventKey(1), observedAtMs: dayMs(DAY_ONE, 1_000) },
+      { eventKey: eventKey(2), observedAtMs: dayMs(DAY_ONE, 2_000), model: "unknown", recognition: "unrecognized" },
+      { eventKey: eventKey(3), observedAtMs: dayMs(DAY_TWO, 1_000), model: "unknown", recognition: "unrecognized" },
+    ], { create: true });
+    const first = await runIncrementalContributionSyncOnce(engineOptions(before, service));
+    assert.equal(first.status, "complete");
+    const firstDigests = new Map([...service.journal.values()]
+      .map((chunk) => [chunk.chunkId, chunk.chunkDigest]));
+    // After the upgrade: the v24 reparse records the declared names, a later
+    // day arrives, and the pass-through day is the first day after the
+    // latest indexed day at the first v14 publication.
+    const after = join(root, "after", "index.sqlite");
+    await mkdir(join(root, "after"), { mode: 0o700 });
+    await writeEvents(after, [
+      { eventKey: eventKey(1), observedAtMs: dayMs(DAY_ONE, 1_000), token: { disposition: "wire_token", token: "GPT-5.6-SOL" } },
+      { eventKey: eventKey(2), observedAtMs: dayMs(DAY_ONE, 2_000), model: "unknown", recognition: "unrecognized",
+        token: { disposition: "wire_token", token: "Nova-9:preview" } },
+      { eventKey: eventKey(3), observedAtMs: dayMs(DAY_TWO, 1_000), model: "unknown", recognition: "unrecognized",
+        token: { disposition: "out_of_grammar" } },
+      { eventKey: eventKey(4), observedAtMs: dayMs(DAY_THREE, 1_000), model: "unknown", recognition: "unrecognized",
+        token: { disposition: "wire_token", token: "Nova-9:preview" } },
+    ], { create: true, epoch: DAY_THREE });
+    service.calls.length = 0;
+    const second = await runIncrementalContributionSyncOnce(engineOptions(after, service));
+    assert.equal(second.status, "complete");
+    assert.equal(second.daysTotal, 3);
+    // Earlier days re-derive to the chunk digests the service already holds.
+    for (const [chunkId, digest] of firstDigests) {
+      assert.equal(service.journal.get(chunkId).chunkDigest, digest, chunkId);
+      assert.equal(service.journal.get(chunkId).revision, 1, chunkId);
+    }
+    const uploads = uploadedPlaintexts(service);
+    assert.deepEqual(uploads.map((chunk) => chunk.chunkId), [`usage:${DAY_THREE}:0`]);
+    assert.deepEqual(uploads[0].records.map((record) => [record.modelId, record.provider]),
+      [["Nova-9:preview", "unknown"]]);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("contribution refuses an unavailable epoch and never falls back to legacy", async () => {
+  const cases = [
+    // A v14 index whose meta has no pass-through day yet: the next ingest
+    // stamps or mints it, so the pass simply retries.
+    ["meta_missing", { epoch: null }, async () => {}, "index_unavailable", true],
+    ["meta_invalid", { epoch: "2026-13-40" }, async () => {}, "model_token_epoch_unavailable", false],
+    ["file_invalid", {}, async (file) => writeFile(epochFileFor(file), "{}\n", { mode: 0o600 }),
+      "model_token_epoch_unavailable", false],
+    ["file_unsafe_mode", {}, async (file) => {
+      await writeFile(epochFileFor(file), localUnifiedIndexModelTokenEpochFileBytes(LEGACY_EPOCH));
+      await chmod(epochFileFor(file), 0o644);
+    }, "model_token_epoch_unavailable", false],
+    ["file_conflict", {}, async (file) => writeFile(epochFileFor(file),
+      localUnifiedIndexModelTokenEpochFileBytes("2026-01-01"), { mode: 0o600 }),
+    "model_token_epoch_unavailable", false],
+  ];
+  for (const [label, writeOptions, prepare, code, retryable] of cases) {
+    const root = await mkdtemp(join(tmpdir(), "telemetry-v1-engine-epoch-"));
+    const file = join(root, "index.sqlite");
+    try {
+      await writeEvents(file, [
+        { eventKey: eventKey(1), observedAtMs: dayMs(DAY_ONE, 1_000) },
+      ], { create: true, ...writeOptions });
+      await prepare(file);
+      const service = createFakeService();
+      const outcome = await runIncrementalContributionSyncOnce(engineOptions(file, service));
+      assert.equal(outcome.status, "failed", label);
+      assert.deepEqual(outcome.failure, {
+        code, retryable, deviceUnavailable: false, retryAfterMilliseconds: null,
+      }, label);
+      assert.equal(outcome.networkActivity, false, label);
+      assert.equal(outcome.chunksUploaded, 0, label);
+      assert.equal(service.calls.length, 0, label);
+    } finally {
+      await rm(root, { recursive: true });
+    }
+  }
+});
+
+test("the epoch file defaults beside the device salt and can be named explicitly", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telemetry-v1-engine-epoch-file-"));
+  const file = join(root, "index.sqlite");
+  try {
+    await writeEvents(file, [
+      { eventKey: eventKey(1), observedAtMs: dayMs(DAY_ONE, 1_000) },
+    ], { create: true });
+    assert.equal(epochFileFor(file), join(root, "local-unified-index-model-token-epoch-v1"));
+    // A matching durable file beside the salt is accepted.
+    await writeFile(epochFileFor(file), localUnifiedIndexModelTokenEpochFileBytes(LEGACY_EPOCH), { mode: 0o600 });
+    assert.equal((await runIncrementalContributionSyncOnce(engineOptions(file, createFakeService()))).status,
+      "complete");
+    // An explicitly named file is the one consulted.
+    const elsewhere = join(root, "elsewhere-epoch");
+    await writeFile(elsewhere, localUnifiedIndexModelTokenEpochFileBytes("2026-01-01"), { mode: 0o600 });
+    const conflicted = await runIncrementalContributionSyncOnce(engineOptions(file, createFakeService(), {
+      modelTokenEpochFile: elsewhere,
+    }));
+    assert.equal(conflicted.failure.code, "model_token_epoch_unavailable");
+    for (const modelTokenEpochFile of ["", 7, {}]) {
+      await assert.rejects(
+        runIncrementalContributionSyncOnce(engineOptions(file, createFakeService(), { modelTokenEpochFile })),
+        (error) => error.code === "contribution_incremental_sync_invalid_configuration",
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
 });

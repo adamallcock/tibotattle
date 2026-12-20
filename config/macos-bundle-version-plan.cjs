@@ -56,6 +56,8 @@ const SIGNED_MACOS_BUNDLE_VERSION_PLAN = Object.freeze({
   "0.1.31": Object.freeze({ stable: "1039" }),
   // GPT-6.3 Astra candidate with independent provenance build 2026121101.
   "0.1.32": Object.freeze({ stable: "1040" }),
+  // Guarded model history with independent provenance build 2026122001.
+  "0.1.33": Object.freeze({ stable: "1041" }),
 });
 
 module.exports = { SIGNED_MACOS_BUNDLE_VERSION_PLAN };

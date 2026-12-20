@@ -78,11 +78,22 @@ const astraFixture = target => ({ ...fixture(target),
   buildNumber: '2026121101', bundleVersion: '1040', predecessorAsarSha256: published031Asars[target] });
 const published031 = { version: '0.1.31', sourceRevision: 'a8a650092ca371db9df54279b86c34b947636909',
   buildNumber: '2026112701', bundleVersion: '1039' };
+const published032Asars = {
+  'darwin-arm64': 'f46d49186bfeb5db976e0cd915ff3dd369e0a0ef62bfd4e2d6809ab56e2f40f5',
+  'darwin-x64': '84e424d46d8ec8fa9b103c6c08d46fa845c5adda4c3ae7ff8da7ba969c8396cc',
+};
+const recoveryFixture = target => ({ ...fixture(target),
+  schemaVersion: 'tibotattle-production-electron-update-intake-v8', version: '0.1.33',
+  buildNumber: '2026122001', bundleVersion: '1041', predecessorAsarSha256: published032Asars[target] });
+const published032 = { version: '0.1.32', sourceRevision: 'fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5',
+  buildNumber: '2026121101', bundleVersion: '1040' };
 for (const [predecessor, asars, manifestHash, makeIntake, previousIntake] of [
   [published030, published030Asars, '55e976ef04b8193530d6a33580b16ae0cf1f35ac12bb643054dfbbe9965d6cfe',
     durableHistoryFixture, modelSupportFixture],
   [published031, published031Asars, 'b3cbec0c09dcb1920022f801dfb27d5d0b24f163489666433f844a983a6ee402',
     astraFixture, durableHistoryFixture],
+  [published032, published032Asars, '7253c882b48cb35d9ddf840dfd9800f09adeaf930332b998f53681ff2683efb1',
+    recoveryFixture, astraFixture],
 ]) test(`${makeIntake('darwin-arm64').schemaVersion} pins both immutable ${predecessor.version} DMGs and signed ASARs`, async () => {
   const bytes = await readFile(new URL(`./fixtures/releases/v${predecessor.version}/release-manifest.json`, import.meta.url));
   assert.equal(hash(bytes), manifestHash);
@@ -293,7 +304,8 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
   [terraFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V4, published028],
   [modelSupportFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5, Object.values(published029)],
   [durableHistoryFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, Object.values(published030)],
-  [astraFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, Object.values(published031)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
+  [astraFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, Object.values(published031)],
+  [recoveryFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8, Object.values(published032)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'production-update-plan-v2-')));
   try {
     for (const target of ['darwin-arm64', 'darwin-x64']) {
@@ -309,6 +321,7 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
       for (const key of ['postRestartActivityIndexed', 'postRestartRefreshNoDuplicates']) {
         const checksPostRestart = [
           runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7,
+          runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8,
         ].includes(schema);
         assert.equal(result[key], checksPostRestart ? false : undefined);
       }
@@ -660,7 +673,7 @@ test('predecessor API loads exact packed archive bytes with private permissions 
 
 for (const schemaVersion of ['tibotattle-production-electron-update-intake-v3', 'tibotattle-production-electron-update-intake-v4',
   'tibotattle-production-electron-update-intake-v5', 'tibotattle-production-electron-update-intake-v6',
-  'tibotattle-production-electron-update-intake-v7'])
+  'tibotattle-production-electron-update-intake-v7', 'tibotattle-production-electron-update-intake-v8'])
   test(`${schemaVersion} loads and requires the verified predecessor public ingestion API`, async t => {
   const valid = await predecessorArchiveFixture(t);
   const result = await runner.withProductionUpdatePredecessorIndex({ ...valid.input,
@@ -968,8 +981,8 @@ const predecessorCompatibility = { applicationId: 1431131465, userVersion: 11, f
   metadataPartial: false, metadataMalformed: false };
 function newerStateError(patch = {}) {
   return Object.assign(new Error('local_unified_index_schema_newer'), { code: 'local_unified_index_schema_newer',
-    compatibility: { accessMode: 'read', supportedUserVersion: 11, databaseUserVersion: 12, formatUserVersion: 12,
-      minimumReaderUserVersion: 12, minimumWriterUserVersion: 12, requiredUserVersion: 12, ...patch } });
+    compatibility: { accessMode: 'read', supportedUserVersion: 11, databaseUserVersion: 14, formatUserVersion: 14,
+      minimumReaderUserVersion: 14, minimumWriterUserVersion: 14, requiredUserVersion: 14, ...patch } });
 }
 function predecessorProbe({ compatibility = predecessorCompatibility, schema = 'local-unified-index-v2', integrity = 'ok' } = {}) {
   const observations = { opens: [], closes: 0 };
@@ -1011,13 +1024,18 @@ test('only exact predecessor v11 with intact compatibility metadata is pending, 
     error => error.message === 'SIGNED_PRODUCTION_UPDATE_REFUSED' && error.updateStage === 'successor_state_database_integrity');
 });
 
-test('v4 reads exact format 12 through both process-identity checks without rewriting predecessor state', async t => {
+test('v8 waits on format 12 and verifies exact format 14 through both process-identity checks', async t => {
   const { stateRoot, before, database } = await successorStateFixture(t), bytesBefore = await readFile(database);
   let identities = 0;
-  const state = await runner.waitForProductionUpdateSuccessorState({ stateRoot, predecessorIndex: currentIndex,
+  const pending = predecessorProbe({ compatibility: { ...predecessorCompatibility,
+    userVersion: 12, formatUserVersion: 12, minimumReaderUserVersion: 12, minimumWriterUserVersion: 12 } });
+  assert.equal(await runner.readProductionUpdateSuccessorState(stateRoot, pending, 12), null);
+  assert.equal(pending.observations.closes, 1);
+  const predecessorIndex = { openLocalUnifiedIndex() { throw newerStateError({ supportedUserVersion: 12 }); } };
+  const state = await runner.waitForProductionUpdateSuccessorState({ stateRoot, predecessorIndex,
     predecessorUserVersion: 12, successorPid, successorFingerprint }, {
     readProcesses: () => { identities++; return successorProcess(); },
-    sleep: () => assert.fail('format 12 is already readable'),
+    sleep: () => assert.fail('format 14 is already readable'),
   });
   assert.deepEqual(state, before);
   assert.equal(identities, 2);
@@ -1092,7 +1110,7 @@ test('dead, replaced or unidentifiable successor processes fail before another s
   }), error => error.updateStage === 'successor_state_process_identity');
 });
 
-test('malformed current v12 and unknown errors fail immediately without waiting or mutating state', async t => {
+test('malformed current v14 and unknown errors fail immediately without waiting or mutating state', async t => {
   const { stateRoot, database } = await successorStateFixture(t);
   const corrupt = openLocalUnifiedIndex(database, { readOnly: false });
   corrupt.prepare("UPDATE meta SET value = 'unknown' WHERE key = 'schema_version'").run(); corrupt.close();
@@ -1104,14 +1122,14 @@ test('malformed current v12 and unknown errors fail immediately without waiting 
   }), error => error.code === 'local_unified_index_schema_invalid');
   assert.equal(probes, 1);
   assert.deepEqual(await readFile(database), bytesBefore);
-  for (const error of [newerStateError({ databaseUserVersion: 13 }), newerStateError({ minimumReaderUserVersion: 13 }),
+  for (const error of [newerStateError({ databaseUserVersion: 13 }), newerStateError({ databaseUserVersion: 15 }), newerStateError({ minimumReaderUserVersion: 12 }),
     Object.assign(new Error('private diagnostic'), { code: 'local_unified_index_schema_invalid' })]) {
     await assert.rejects(runner.readProductionUpdateSuccessorState(stateRoot, { openLocalUnifiedIndex() { throw error; } }),
       failure => failure.updateStage === 'successor_state_schema' || failure === error);
   }
 });
 
-test('current v12 continuity failures remain fatal after readiness succeeds', async t => {
+test('current v14 continuity failures remain fatal after readiness succeeds', async t => {
   const { stateRoot, before, database } = await successorStateFixture(t);
   const writer = openLocalUnifiedIndex(database, { readOnly: false });
   writer.prepare('UPDATE usage_event SET tokens_in_uncached = tokens_in_uncached + 1').run(); writer.close();

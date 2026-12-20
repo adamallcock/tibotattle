@@ -27,15 +27,19 @@ import { rebuildLocalUnifiedIndex } from "../src/local-unified-index-build.js";
 import {
   assertSafeLocalUnifiedIndexParentPath,
   assertSafeLocalUnifiedIndexTarget,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
   defaultLocalUnifiedIndexRecoveryLockPath,
+  inspectLocalUnifiedIndexModelTokenEpochFile,
   LOCAL_UNIFIED_INDEX_APPLICATION_ID,
   LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION,
   LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION,
   LOCAL_UNIFIED_INDEX_SCHEMA_VERSION,
   LOCAL_UNIFIED_INDEX_USER_VERSION,
+  localUnifiedIndexModelTokenEpochFileBytes,
   openLocalUnifiedIndex,
   readExistingDeviceSalt,
   readLocalUnifiedIndexCompatibility,
+  readLocalUnifiedIndexModelTokenEpochEvidence,
   readUnifiedIndexGenerationDescriptor,
 } from "../src/local-unified-index.js";
 
@@ -707,7 +711,11 @@ async function readRecoverySecretSource(secretFile, {
   }
 }
 
-async function writeOwnerOnlyBytesExclusive(path, bytes) {
+async function writeOwnerOnlyBytesExclusive(
+  path,
+  bytes,
+  failureCode = "local_unified_index_recovery_secret_copy_failed",
+) {
   await assertPathAbsent(path);
   let handle;
   try {
@@ -721,11 +729,58 @@ async function writeOwnerOnlyBytesExclusive(path, bytes) {
     await handle.sync();
   } catch (error) {
     if (error?.code?.startsWith("local_unified_index_")) throw error;
-    throw fixedError("local_unified_index_recovery_secret_copy_failed");
+    throw fixedError(failureCode);
   } finally {
     await handle?.close();
   }
   return recoveryFileIdentity(path);
+}
+
+// The live model-token epoch file beside the live salt. Identity covers the
+// verdict, the day and the exact inode/timestamps, so "unchanged" means the
+// same file, not merely an equal value.
+async function liveModelTokenEpochIdentity(epochFile) {
+  const inspected = await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile);
+  if (inspected.state !== "valid") return Object.freeze({ ...inspected });
+  let metadata;
+  try {
+    metadata = await lstat(epochFile);
+  } catch {
+    return Object.freeze({ state: "invalid" });
+  }
+  return Object.freeze({
+    state: "valid",
+    day: inspected.day,
+    dev: metadata.dev,
+    ino: metadata.ino,
+    size: metadata.size,
+    mtimeMs: metadata.mtimeMs,
+    ctimeMs: metadata.ctimeMs,
+  });
+}
+
+function sameModelTokenEpochIdentity(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+// The published epoch a recovery database (the validated rollback backup or
+// the built candidate) carries, read through a raw read-only handle. Anything
+// but a valid day means "none".
+function publishedModelTokenEpochDay(databaseFile) {
+  let database;
+  try {
+    database = new DatabaseSync(databaseFile, { readOnly: true, timeout: 5_000 });
+    const evidence = readLocalUnifiedIndexModelTokenEpochEvidence(database);
+    return evidence.meta.state === "valid" ? evidence.meta.day : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      database?.close();
+    } catch {
+      // The database is only read.
+    }
+  }
 }
 
 function tableExists(database, tableName) {
@@ -965,6 +1020,9 @@ export function localUnifiedIndexRecoveryPaths(indexFile, recoveryDir) {
       RECOVERY_PRE_PUBLISH_ROLLBACK_NAME,
     ),
     recoverySecretFile: join(resolvedDirectory, RECOVERY_SECRET_COPY_NAME),
+    recoveryModelTokenEpochFile: defaultLocalUnifiedIndexModelTokenEpochPath(
+      join(resolvedDirectory, RECOVERY_SECRET_COPY_NAME),
+    ),
   });
 }
 
@@ -982,8 +1040,15 @@ export function validateLocalUnifiedIndexRecoveryPaths({
     RECOVERY_PRE_PUBLISH_ROLLBACK_NAME,
   );
   const recoverySecretFile = join(recoveryDir, RECOVERY_SECRET_COPY_NAME);
-  if (new Set([...resolved, prePublishRollbackFile, recoverySecretFile]).size
-        !== resolved.length + 2
+  const recoveryModelTokenEpochFile = defaultLocalUnifiedIndexModelTokenEpochPath(
+    recoverySecretFile,
+  );
+  if (new Set([
+    ...resolved,
+    prePublishRollbackFile,
+    recoverySecretFile,
+    recoveryModelTokenEpochFile,
+  ]).size !== resolved.length + 3
       || resolved.slice(2).some((path) => dirname(path) !== recoveryDir)
       || recoveryDir === dirname(resolved[0])
       || dirname(recoveryDir) !== dirname(resolved[0])) {
@@ -997,6 +1062,7 @@ export function validateLocalUnifiedIndexRecoveryPaths({
     receiptFile: resolved[3],
     prePublishRollbackFile,
     recoverySecretFile,
+    recoveryModelTokenEpochFile,
   });
 }
 
@@ -1031,6 +1097,18 @@ export async function prepareLocalUnifiedIndexRecovery({
   // recovery directory. A missing, symlinked, shared or malformed live salt
   // is a terminal preflight failure and is never created/chmodded/repaired.
   const secretBefore = await readRecoverySecretSource(secretFile);
+  // The model-token pass-through epoch has the salt's lifetime. An invalid
+  // live file is an operator action (runbook), refused like an invalid salt
+  // before any recovery state exists; it is never repaired here.
+  const liveModelTokenEpochFile = defaultLocalUnifiedIndexModelTokenEpochPath(
+    secretBefore.path,
+  );
+  const modelTokenEpochBefore = await liveModelTokenEpochIdentity(
+    liveModelTokenEpochFile,
+  );
+  if (modelTokenEpochBefore.state === "invalid") {
+    throw fixedError("local_unified_index_recovery_model_token_epoch_invalid");
+  }
   await reserveRecoveryDirectory(paths.recoveryDir);
   const identify = dependencies.identify ?? recoveryFileIdentity;
   const createBackup = dependencies.createBackup ?? createConsistentBackup;
@@ -1055,6 +1133,26 @@ export async function prepareLocalUnifiedIndexRecovery({
     backupFile: paths.backupFile,
   });
   const backupIdentity = await identify(paths.backupFile);
+  // Resolve the candidate's epoch beside the recovery salt copy, where the
+  // rebuild plans from it: a valid live file is copied byte-exact; an absent
+  // one is restored from the backup's published meta when that is a valid
+  // day; otherwise nothing is written and the candidate mints (residual R1).
+  const recoveryModelTokenEpochDay = modelTokenEpochBefore.state === "valid"
+    ? modelTokenEpochBefore.day
+    : publishedModelTokenEpochDay(paths.backupFile);
+  if (recoveryModelTokenEpochDay !== null) {
+    const epochBytes = localUnifiedIndexModelTokenEpochFileBytes(
+      recoveryModelTokenEpochDay,
+    );
+    const epochCopyIdentity = await writeOwnerOnlyBytesExclusive(
+      paths.recoveryModelTokenEpochFile,
+      epochBytes,
+      "local_unified_index_recovery_model_token_epoch_copy_failed",
+    );
+    if (!sameFileIdentity(epochCopyIdentity, bufferIdentity(epochBytes))) {
+      throw fixedError("local_unified_index_recovery_model_token_epoch_copy_failed");
+    }
+  }
   const rebuildResult = await rebuild({
     codexHome,
     indexFile: paths.candidateFile,
@@ -1075,6 +1173,19 @@ export async function prepareLocalUnifiedIndexRecovery({
   });
   if (!sameFileIdentity(secretBefore.identity, secretAfter.identity)) {
     throw fixedError("local_unified_index_recovery_secret_changed");
+  }
+  // Preparation never touches the live epoch file, and a candidate built from
+  // a resolved epoch must publish exactly that day.
+  if (!sameModelTokenEpochIdentity(
+    modelTokenEpochBefore,
+    await liveModelTokenEpochIdentity(liveModelTokenEpochFile),
+  )) {
+    throw fixedError("local_unified_index_recovery_model_token_epoch_changed");
+  }
+  if (recoveryModelTokenEpochDay !== null
+      && publishedModelTokenEpochDay(paths.candidateFile)
+        !== recoveryModelTokenEpochDay) {
+    throw fixedError("local_unified_index_recovery_model_token_epoch_changed");
   }
   const receipt = sealReceipt({
     schemaVersion: LOCAL_UNIFIED_INDEX_RECOVERY_RECEIPT_VERSION,

@@ -13,7 +13,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "627f856e820b29840d0f181a3c59ed88213db3dec18b109b7b20843182e1ce3d",
+    "sha256": "429591b27b5cf5cd16790f2ae51557809d010bfc85f88465fa1d953072aeb145",
     "version": "telemetry-field-dictionary-v0.1"
   },
   "implementation": {
@@ -21,7 +21,7 @@
     "checkpointScanVersion": "codex-export-checkpoint-scan-v0.6",
     "exporterVersion": "0.3.0-draft.3",
     "packageName": "app-usagemonitor",
-    "packageVersion": "0.1.32",
+    "packageVersion": "0.1.33",
     "resourcePolicyVersion": "g1-r3-candidate-0.5"
   },
   "providerAdapters": {
@@ -90,7 +90,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
         "name": "compatibility.schema.json",
-        "sha256": "c4e0c71e381f704f5174e8e2461912115e5f38dbbcf4bc17260e629240466d1a"
+        "sha256": "f4a2ac62111e6d46a00531c0163a2fced3a99b9ab781c4a7dfeed85b5961a6e7"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/telemetry-v0.1/privacy-receipt.schema.json",
@@ -108,7 +108,7 @@
         "sha256": "5b68558da85695469ae1029e5fbfc76ea47bcea0598e0652669e2b2417fc20aa"
       }
     ],
-    "setSha256": "181fcd23161af7f28a4a41bc8c7854df07179970a0feb8d750a67789ab5eb8c0"
+    "setSha256": "fb963dd11399c6c6293cd4665c2d2886024d5070a8dd016c23830fecba8cfe0f"
   },
   "tupleVersion": "usage-export-compatibility-v0.1"
 }

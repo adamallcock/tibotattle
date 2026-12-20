@@ -16,6 +16,17 @@ was the latest GitHub release at independent readback.
 [Release notes](../release-notes/0.1.32.md) ·
 [Platform qualification](./reference/platform-support.md#0132-artifact-qualification)
 
+## 0.1.33 source candidate
+
+The candidate stores guarded model names in local index format 14 and
+reprocesses available Codex logs with parser v24. Older records without a
+surviving name or source remain unattributed. Optional sharing includes
+eligible model names from the installation's first eligible UTC day.
+[Candidate notes](../release-notes/0.1.33.md)
+
+The candidate uses provenance build `2026122001` and macOS bundle version
+`1041`. Signed artifacts, installed qualification and publication are pending.
+
 ## 0.1.32 release record
 
 Version 0.1.32 recognizes GPT-6.3 Astra and GPT-6.3 Astra Healthcare in local

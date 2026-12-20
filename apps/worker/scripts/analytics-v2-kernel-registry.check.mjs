@@ -151,6 +151,10 @@ const REGISTRY_PINS = Object.freeze([
   "90931939be63b6f4f81ea33ed20e118e7b2d3075862c3770724b69222d421474",
   // Kernel 33 includes the three additional Codex wire plan IDs.
   "c55ebaabcdf2659f0c49d4547388d8c28f04fcf2c3369c64cbc8b2e826c8d27c",
+  // Kernel 34: reviewed model recovery and Persistent proofs on the production source line.
+  "5c892f3b856af9d338b5df677594cfc4544b674d6cb64edd5424e719074c736a",
+  // Kernel 35: reviewed model recovery and Persistent proofs on the desktop source line.
+  "ca389574220fcbc7a1aaf009d62070b15fd49605d0e73f46bd21a498613682da",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   appendFile,
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -21,7 +22,10 @@ import test from "node:test";
 
 import { rebuildLocalUnifiedIndex } from "../src/local-unified-index-build.js";
 import {
+  defaultLocalUnifiedIndexModelTokenEpochPath,
   defaultLocalUnifiedIndexRecoveryLockPath,
+  inspectLocalUnifiedIndexModelTokenEpochFile,
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY,
   openLocalUnifiedIndex,
 } from "../src/local-unified-index.js";
 import {
@@ -464,6 +468,136 @@ test("preparation copies an existing salt privately without mutating the live sa
   } finally {
     await rm(fixture.root, { recursive: true });
   }
+});
+
+function publishedEpoch(indexFile) {
+  const database = new DatabaseSync(indexFile, { readOnly: true });
+  try {
+    return database.prepare("SELECT value FROM meta WHERE key = ?")
+      .get(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY)?.value ?? null;
+  } finally {
+    database.close();
+  }
+}
+
+function canonicalEpochText(day) {
+  return `${JSON.stringify({
+    passThroughFromDay: day,
+    schemaVersion: "local-unified-index-model-token-epoch-v1",
+  })}\n`;
+}
+
+test("recovery copies a valid epoch, restores one from backup meta, and refuses an invalid live file", async (t) => {
+  await t.test("valid live file is copied byte-exact and stamped into the candidate", async () => {
+    const fixture = await recoveryFixture("unified-index-recovery-epoch-valid-");
+    const liveEpoch = defaultLocalUnifiedIndexModelTokenEpochPath(fixture.secretFile);
+    try {
+      assert.equal(fixture.recoveryModelTokenEpochFile,
+        defaultLocalUnifiedIndexModelTokenEpochPath(fixture.recoverySecretFile));
+      // Hold a distinctive value so a fresh mint could not pass by accident.
+      await rm(liveEpoch);
+      await writeFile(liveEpoch, canonicalEpochText("2031-01-01"), { mode: 0o600 });
+      const before = await lstat(liveEpoch);
+      const bytes = await readFile(liveEpoch);
+      await prepareFixture(fixture);
+      assert.deepEqual(await readFile(fixture.recoveryModelTokenEpochFile), bytes);
+      assert.equal((await lstat(fixture.recoveryModelTokenEpochFile)).mode & 0o777, 0o600);
+      assert.equal(publishedEpoch(fixture.candidateFile), "2031-01-01");
+      const after = await lstat(liveEpoch);
+      assert.deepEqual(await readFile(liveEpoch), bytes);
+      assert.deepEqual([after.ino, after.mtimeMs, after.ctimeMs], [before.ino, before.mtimeMs, before.ctimeMs]);
+    } finally {
+      await rm(fixture.root, { recursive: true });
+    }
+  });
+
+  await t.test("absent live file is restored from the backup's published meta", async () => {
+    const fixture = await recoveryFixture("unified-index-recovery-epoch-absent-");
+    const liveEpoch = defaultLocalUnifiedIndexModelTokenEpochPath(fixture.secretFile);
+    try {
+      const published = publishedEpoch(fixture.indexFile);
+      assert.match(published, /^\d{4}-\d{2}-\d{2}$/u);
+      await rm(liveEpoch);
+      await prepareFixture(fixture);
+      assert.equal(await readFile(fixture.recoveryModelTokenEpochFile, "utf8"), canonicalEpochText(published));
+      assert.equal(publishedEpoch(fixture.candidateFile), published);
+      // Preparation never creates or repairs the live copy; the first ingest
+      // after promotion restores it from meta.
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(liveEpoch), { state: "absent" });
+    } finally {
+      await rm(fixture.root, { recursive: true });
+    }
+  });
+
+  await t.test("absent live file and absent backup meta leave the candidate to mint", async () => {
+    const fixture = await recoveryFixture("unified-index-recovery-epoch-none-");
+    const liveEpoch = defaultLocalUnifiedIndexModelTokenEpochPath(fixture.secretFile);
+    try {
+      await rm(liveEpoch);
+      const writable = new DatabaseSync(fixture.indexFile);
+      try {
+        writable.prepare("DELETE FROM meta WHERE key = ?").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+      } finally {
+        writable.close();
+      }
+      await prepareFixture(fixture);
+      const minted = publishedEpoch(fixture.candidateFile);
+      assert.match(minted, /^\d{4}-\d{2}-\d{2}$/u);
+      assert.deepEqual(
+        await inspectLocalUnifiedIndexModelTokenEpochFile(fixture.recoveryModelTokenEpochFile),
+        { state: "valid", day: minted },
+      );
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(liveEpoch), { state: "absent" });
+    } finally {
+      await rm(fixture.root, { recursive: true });
+    }
+  });
+
+  await t.test("a live file still linked to its creation temp is copied, never refused, never touched", async () => {
+    const fixture = await recoveryFixture("unified-index-recovery-epoch-linked-");
+    const liveEpoch = defaultLocalUnifiedIndexModelTokenEpochPath(fixture.secretFile);
+    // The state a creator leaves when it dies between link(2) and the temp
+    // unlink: the published file plus one same-directory temp name.
+    const temp = join(fixture.root, ".local-unified-index-model-token-epoch-v1.0123456789abcdef.tmp");
+    try {
+      const published = publishedEpoch(fixture.indexFile);
+      await link(liveEpoch, temp);
+      const before = await lstat(liveEpoch);
+      assert.equal(before.nlink, 2);
+      const bytes = await readFile(liveEpoch);
+      await prepareFixture(fixture);
+      assert.deepEqual(await readFile(fixture.recoveryModelTokenEpochFile), bytes);
+      assert.equal(publishedEpoch(fixture.candidateFile), published);
+      // Preparation never touches live state; the next ingest removes the temp.
+      const after = await lstat(liveEpoch);
+      assert.deepEqual(
+        [after.ino, after.nlink, after.mtimeMs, after.ctimeMs],
+        [before.ino, 2, before.mtimeMs, before.ctimeMs],
+      );
+      assert.equal((await lstat(temp)).ino, before.ino);
+    } finally {
+      await rm(fixture.root, { recursive: true });
+    }
+  });
+
+  await t.test("an invalid live file refuses preparation before any recovery state", async () => {
+    const fixture = await recoveryFixture("unified-index-recovery-epoch-invalid-");
+    const liveEpoch = defaultLocalUnifiedIndexModelTokenEpochPath(fixture.secretFile);
+    try {
+      await writeFile(liveEpoch, "", { mode: 0o600 });
+      const before = await lstat(liveEpoch);
+      await assert.rejects(
+        prepareFixture(fixture),
+        (error) => error?.code === "local_unified_index_recovery_model_token_epoch_invalid",
+      );
+      await assert.rejects(lstat(fixture.recoveryDir), (error) => error?.code === "ENOENT");
+      const after = await lstat(liveEpoch);
+      assert.equal(after.size, 0);
+      assert.deepEqual([after.ino, after.mtimeMs], [before.ino, before.mtimeMs]);
+    } finally {
+      await rm(fixture.root, { recursive: true });
+    }
+  });
 });
 
 test("preparation rejects WAL without opening SQLite or creating recovery state", async () => {

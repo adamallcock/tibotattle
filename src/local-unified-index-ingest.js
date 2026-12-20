@@ -19,6 +19,7 @@ import {
   lineageComponents,
   localUnifiedIndexStageFile,
   persistingCollector,
+  readStagedModelTokenEpoch,
   rebuildLocalUnifiedIndex,
   sourceIdentityForInfo,
   sourceRepresentationIdentityForInfo,
@@ -42,8 +43,11 @@ import {
   beginUnifiedIndexCheckpointRun,
   createUnifiedIndexWriter,
   beginUnifiedIndexGeneration,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
   defaultLocalUnifiedIndexPath,
   defaultLocalUnifiedIndexSecretPath,
+  inspectLocalUnifiedIndexModelTokenEpochFileForWrite,
+  localUnifiedIndexModelTokenEpochStamp,
   LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION,
   LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION,
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
@@ -52,12 +56,15 @@ import {
   LOCAL_UNIFIED_INDEX_USER_VERSION,
   openLocalUnifiedIndex,
   openLocalUnifiedIndexCheckpoint,
+  planLocalUnifiedIndexModelTokenEpoch,
   publishStagedUnifiedIndex,
+  readLocalUnifiedIndexModelTokenEpochEvidence,
   recoverUnifiedIndexGenerations,
   readOrCreateDeviceSalt,
   readUnifiedIndexGenerationDescriptor,
   removeAbandonedLocalUnifiedIndexStages,
   removeLocalUnifiedIndexCheckpoint,
+  restoreLocalUnifiedIndexModelTokenEpochFile,
   sessionLocal,
   snapshotLocal,
   sourceLocal,
@@ -502,6 +509,10 @@ export async function ingestLocalUnifiedIndexIncrement({
   // this narrow preflight must detect them before a device salt is created or
   // a writable clone can retain old rollout-key facts beside current
   // rollout-id/snapshot facts.
+  // Live pass-through epoch evidence: an absent index has none; a present one
+  // is read below from the same raw handle. The evidence reader never throws,
+  // so the preflight's error mapping is unchanged.
+  let modelTokenEpochLive = Object.freeze({ state: "absent" });
   if (existingIndexMetadata !== null) {
     let raw;
     try {
@@ -517,6 +528,7 @@ export async function ingestLocalUnifiedIndexIncrement({
       // for N+1 metadata is insufficient: an unrelated SQLite file has no
       // compatibility metadata and would otherwise pass this preflight.
       assertKnownLocalUnifiedIndexIdentity(raw);
+      modelTokenEpochLive = readLocalUnifiedIndexModelTokenEpochEvidence(raw);
       if (userVersion < MINIMUM_ADDITIVE_INDEX_MIGRATION_USER_VERSION) {
         coldRebuildReason = "source_identity_changed";
       }
@@ -533,9 +545,23 @@ export async function ingestLocalUnifiedIndexIncrement({
   await removeAbandonedLocalUnifiedIndexStages(resolvedIndexFile, {
     activeAttemptToken: attemptToken,
   });
-  const deviceSalt = await readOrCreateDeviceSalt(
-    secretFile ?? defaultLocalUnifiedIndexSecretPath(resolvedIndexFile),
+  const resolvedSecretFile = secretFile
+    ?? defaultLocalUnifiedIndexSecretPath(resolvedIndexFile);
+  const deviceSalt = await readOrCreateDeviceSalt(resolvedSecretFile);
+  const modelTokenEpochFile = defaultLocalUnifiedIndexModelTokenEpochPath(
+    resolvedSecretFile,
   );
+  const modelTokenEpochPlan = planLocalUnifiedIndexModelTokenEpoch({
+    file: await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(modelTokenEpochFile),
+    live: modelTokenEpochLive,
+  });
+  // The zero-work return publishes nothing, so it may be taken only when the
+  // plan needs no meta write: nothing to mint, and either nothing to stamp or
+  // the live meta already holds the carried value. Otherwise the staged path
+  // stamps or mints (the preflight is an optimization, never a gate).
+  const modelTokenEpochSettled = modelTokenEpochPlan.mint === false
+    && (modelTokenEpochPlan.stamp === null
+      || modelTokenEpochLive.meta?.state === "valid");
   const infos = await discoverCodexRolloutInfos({
     codexHome,
     startAt,
@@ -732,6 +758,7 @@ export async function ingestLocalUnifiedIndexIncrement({
           };
         });
         const unchanged = coldRebuildReason === null
+          && modelTokenEpochSettled
           && generationAuthoritative
           && sourceSetUnchanged
           && quarantineSetUnchanged
@@ -746,6 +773,13 @@ export async function ingestLocalUnifiedIndexIncrement({
           );
           unchangedDatabase.close();
           await pruneObsoleteIncrementalCheckpoint(resolvedIndexFile, deviceSalt);
+          // Restore a missing durable copy from the published value before
+          // returning. Non-fatal; the result shape is unchanged.
+          await restoreLocalUnifiedIndexModelTokenEpochFile(
+            modelTokenEpochPlan,
+            modelTokenEpochFile,
+            modelTokenEpochPlan.stamp,
+          );
           return {
             status: "ingested",
             unchanged: true,
@@ -1086,9 +1120,10 @@ export async function ingestLocalUnifiedIndexIncrement({
       const runtimeQuarantine = typeof cursor.quarantine_code === "string";
       writer.copySourceDiagnostics(sourceKey, previousGenerationId);
       if (cursor.parser_version !== LOCAL_UNIFIED_INDEX_PARSER_VERSION
+          && cursor.parser_version !== "unified-rollout-typed-v23"
           && cursor.parser_version !== "unified-rollout-typed-v22"
           && cursor.parser_version !== "unified-rollout-typed-v21") {
-        // v21 through v23 have the same typed-tool semantics. For older
+        // v21 through v24 have the same typed-tool semantics. For older
         // versions, retain usage and quota facts and mark the tool history
         // gap. Any previously recorded gap was copied above.
         writer.writeSourceDiagnostics(sourceKey, {
@@ -2036,11 +2071,15 @@ export async function ingestLocalUnifiedIndexIncrement({
       skippedThreadCount: skippedThreadLocals.size,
       discoveryComplete: true,
       diagnosticsComplete: true,
+      modelTokenPassThroughFromDay: localUnifiedIndexModelTokenEpochStamp(
+        modelTokenEpochPlan,
+      ),
     });
     const generationDescriptor = readUnifiedIndexGenerationDescriptor(
       publicationDatabase,
       generation.generationId,
     );
+    const publishedModelTokenEpoch = readStagedModelTokenEpoch(publicationDatabase);
     const finalized = await publicationWriter.close();
     if (signal?.aborted) throw fixedError("local_unified_index_aborted");
     const liveBeforePublish = await assertSafeLocalUnifiedIndexTarget(resolvedIndexFile);
@@ -2061,6 +2100,13 @@ export async function ingestLocalUnifiedIndexIncrement({
       // Publication already advanced the base. A later pass can prune the
       // obsolete checkpoint without downgrading this successful result.
     }
+    // Only after publication succeeded: create the durable copy from the
+    // value the published generation carries. Non-fatal by construction.
+    await restoreLocalUnifiedIndexModelTokenEpochFile(
+      modelTokenEpochPlan,
+      modelTokenEpochFile,
+      publishedModelTokenEpoch,
+    );
     return {
       status: "ingested",
       indexFile: resolvedIndexFile,

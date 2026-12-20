@@ -1,6 +1,9 @@
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { buildPlanAttributionIndex, planAttributionContextKey } from "@app-usagemonitor/quota-analysis";
+import {
+  parseTelemetryV11Chunk, parseTelemetryV11DayManifest, parseTelemetryV12Chunk, parseTelemetryV12DayManifest,
+} from "@app-usagemonitor/telemetry-contract";
 import assert from "node:assert/strict";
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +11,7 @@ import { join } from "node:path";
 import {
   beginUnifiedIndexGeneration, createUnifiedIndexWriter, openLocalUnifiedIndex,
   LOCAL_UNIFIED_INDEX_PARSER_VERSION, LOCAL_UNIFIED_INDEX_USER_VERSION, outcomeName, reasoningEffortName,
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY, readLocalUnifiedIndexModelTokenEpochMeta,
 } from "../src/local-unified-index.js";
 import { compactQuotaPlanEvidence, createLocalUnifiedTelemetryV11Reader } from "../src/local-unified-contribution-attribution.js";
 import { createLocalUnifiedUsageAttributionReader } from "../src/local-unified-accounting-source.js";
@@ -18,7 +22,11 @@ import { ingestLocalUnifiedIndexIncrement } from "../src/local-unified-index-ing
 const DAY = "2026-08-01";
 const START = Date.parse(`${DAY}T12:00:00.000Z`);
 const RESET = Date.parse("2026-08-08T12:00:00.000Z");
-const codecs = { outcomeName, reasoningEffortName, fallbackParserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION };
+// Fixture publications stamp a pass-through day no fixture day reaches, so
+// every existing expectation is the legacy (token-less) projection.
+const LEGACY_EPOCH = "9999-12-31";
+const codecs = { outcomeName, reasoningEffortName, fallbackParserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+  modelTokenPassThroughFromDay: LEGACY_EPOCH };
 const binding = { destinationOrigin: "https://telemetry.example", enrollmentNamespace: "synthetic_enrollment_0001" };
 const secret = Buffer.alloc(32, 9);
 const stamp = (offset) => new Date(START + offset).toISOString();
@@ -32,7 +40,8 @@ const marker = (options = {}) => ({
   accountScope: scope(), source: "app_server_read", observationBinding: binding, ...options,
 });
 
-async function writeFixture(t, { records = [], sources = [1], file = null, replace = false, size = 4096, publish = true } = {}) {
+async function writeFixture(t, { records = [], sources = [1], file = null, replace = false, size = 4096, publish = true,
+  epoch = LEGACY_EPOCH } = {}) {
   if (file === null) {
     const root = await mkdtemp(join(tmpdir(), "telemetry-v11-local-proof-"));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -52,7 +61,16 @@ async function writeFixture(t, { records = [], sources = [1], file = null, repla
     for (const source of sources) writer.deleteSourceFacts(Buffer.alloc(32, source), Buffer.alloc(32, source + 20));
   }
   const accountScopeId = writer.internAccountScope({ status: "unavailable", reason: "missing_account", planType: null, scopeLocal: null });
-  const modelId = writer.internModel("gpt-5.6-sol", "recognized");
+  // Each record may declare its stored model row and the per-row guarded
+  // name v24 ingest records: `model: [id, recognition]`, `token:
+  // { disposition, token }` (none = pre-v24 row or no declared model).
+  const modelIds = new Map();
+  const modelFor = ({ model = ["gpt-5.6-sol", "recognized"] }) => {
+    if (!modelIds.has(model[0])) modelIds.set(model[0], writer.internModel(model[0], model[1]));
+    return modelIds.get(model[0]);
+  };
+  const modelTokenFor = ({ token = null }) => token === null
+    ? null : writer.internModelToken(token.disposition, token.token ?? null);
   const tierId = writer.internTier({
     apiServiceTier: "unknown", billingSurface: "chatgpt_subscription", codexSpeedMode: "standard",
     tierSource: "unknown", providerTierRaw: null,
@@ -82,7 +100,8 @@ async function writeFixture(t, { records = [], sources = [1], file = null, repla
     }
     if (record.usage !== false) writer.writeUsageEvent({
       eventKey: eventKey(record.id ?? index + 1), observedAtMs: at, generationId: generation.generationId,
-      ...source, sourceOffset: offset, accountScopeId, modelId, tierId, surfaceId, quotaObservationId,
+      ...source, sourceOffset: offset, accountScopeId, modelId: modelFor(record),
+      modelTokenId: modelTokenFor(record), tierId, surfaceId, quotaObservationId,
       reasoningEffort: 4, outcome: 5, tierObservedAtMs: null,
       tokensInUncached: record.tokens ?? 10, tokensInCacheRead: 20, tokensInCacheWrite: 0,
       tokensInCacheWrite5m: null, tokensInCacheWrite1h: null, tokensOutText: 1,
@@ -119,6 +138,7 @@ async function writeFixture(t, { records = [], sources = [1], file = null, repla
       status: "complete", blockReason: null, discoveredSourceCount: sources.length,
       discoveredSourceBytes: sources.length * size, indexedSourceCount: sources.length,
       indexedSourceBytes: sources.length * size, discoveryComplete: true, diagnosticsComplete: true,
+      modelTokenPassThroughFromDay: epoch,
     });
     await writer.close({ fsyncPath: file });
   };
@@ -187,15 +207,15 @@ test("exact historical plans survive canonical collisions while usage/session id
   assert.deepEqual(project(reader.readDay(DAY)), result);
 });
 
-test("attribution readers accept the reviewed v12 index and refuse older or future physical formats", async (t) => {
-  assert.equal(LOCAL_UNIFIED_INDEX_USER_VERSION, 12,
+test("attribution readers accept the reviewed v14 index and refuse older or future physical formats", async (t) => {
+  assert.equal(LOCAL_UNIFIED_INDEX_USER_VERSION, 14,
     "another format change must explicitly review the attribution reader contract");
   const { file } = await writeFixture(t, { records: [{ id: 1, quotas: [{ plan: "pro" }] }] });
   const { database, reader } = readFixture(t, file, {}, false);
   const accepted = project(reader.readDay(DAY));
   assert.equal(stream(accepted, "usage").length, 1);
   assert.equal(reader.readDayWithV12Evidence(DAY).telemetryV12Evidence.boundaryLookupComplete, true);
-  for (const version of [11, 13]) {
+  for (const version of [12, 13, 15]) {
     database.exec(`
       PRAGMA user_version=${version};
       UPDATE meta SET value='${version}' WHERE key IN (
@@ -210,8 +230,8 @@ test("attribution readers accept the reviewed v12 index and refuse older or futu
     assert.equal(database.prepare("SELECT COUNT(*) AS count FROM usage_event").get().count, 1);
   }
   database.exec(`
-    PRAGMA user_version=12;
-    UPDATE meta SET value='12' WHERE key IN (
+    PRAGMA user_version=14;
+    UPDATE meta SET value='14' WHERE key IN (
       'compatibility_format_user_version', 'compatibility_minimum_reader_user_version',
       'compatibility_minimum_writer_user_version');
   `);
@@ -372,7 +392,11 @@ test("production final-line offsets remain admitted through cold publication, sk
       if (expectedStatus) assert.equal(member.status, expectedStatus);
       const exact = createLocalUnifiedUsageAttributionReader({ database, generationId: member.generation_id });
       assert.equal(exact.read(finalUsage).planAttribution.planType, expected.at(-1));
-      const day = createLocalUnifiedTelemetryV11Reader(database, codecs).readDay(DAY);
+      // Real ingest mints the pass-through day after the latest indexed day.
+      const epoch = readLocalUnifiedIndexModelTokenEpochMeta(database);
+      assert.ok(epoch > DAY);
+      const day = createLocalUnifiedTelemetryV11Reader(database, { ...codecs, modelTokenPassThroughFromDay: epoch })
+        .readDay(DAY);
       assert.equal(day.recordsByStream.usage.length, expected.length);
       assert.equal(day.recordsByStream.quota.length, expected.length, JSON.stringify({
         quota: database.prepare("SELECT source_offset, observed_at_ms, plan_type, admission, duration_mins, used_percent FROM quota_occurrence ORDER BY source_offset").all(),
@@ -659,4 +683,118 @@ test("small anchor budget exports every quota record and preserves marker confli
   assert.equal(reader.readDay(DAY).recordsByStream.quota.length,40);
   assert.equal(streamed,2,"two streaming passes in one pinned snapshot, reused by later day reads");
   assert.ok(stream(expected,"quota").every(row=>row.accountPlanAttribution.accountTrackId===null));
+});
+
+// ---------------------------------------------------------------------------
+// KC-3 model-name pass-through through the v1.1/v1.2 reader. Synthetic names.
+// ---------------------------------------------------------------------------
+
+const wire = (token) => ({ disposition: "wire_token", token });
+const passThroughRecords = () => [
+  { at: 0, quotas: [{ plan: "pro" }], model: ["gpt-5.6-sol", "recognized"], token: wire("gpt-5.6-sol") },
+  { at: 1_000, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: wire("Nova-9:preview") },
+  { at: 2_000, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: wire("accountScopeId") },
+  { at: 3_000, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: { disposition: "out_of_grammar" } },
+  { at: 4_000, quotas: [{ plan: "pro" }], model: ["gpt-5.6-sol", "recognized"], token: wire("GPT-5.6-SOL") },
+];
+const v12Successor = (day) => createTelemetryV12Day({
+  day: DAY, recordsByStream: day.recordsByStream, attributionForRecord: day.attributionForRecord,
+  accountObservationSecret: secret, binding, parserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+  activationTime: `${DAY}T00:00:00.000Z`, continuityForRecord: day.telemetryV12Evidence.continuityForRecord,
+});
+
+test("v1.1 and v1.2 days carry pass-through tokens only from the epoch", async (t) => {
+  for (const [epoch, expected] of [
+    [DAY, [["gpt-5.6-sol", "openai_codex"], ["Nova-9:preview", "unknown"], ["unrecognized", "unknown"],
+      ["unrecognized", "unknown"], ["GPT-5.6-SOL", "unknown"]]],
+    ["2026-07-15", [["gpt-5.6-sol", "openai_codex"], ["Nova-9:preview", "unknown"], ["unrecognized", "unknown"],
+      ["unrecognized", "unknown"], ["GPT-5.6-SOL", "unknown"]]],
+    ["2026-08-02", [["gpt-5.6-sol", "openai_codex"], ["unknown", "unknown"], ["unknown", "unknown"],
+      ["unknown", "unknown"], ["gpt-5.6-sol", "openai_codex"]]],
+    [LEGACY_EPOCH, [["gpt-5.6-sol", "openai_codex"], ["unknown", "unknown"], ["unknown", "unknown"],
+      ["unknown", "unknown"], ["gpt-5.6-sol", "openai_codex"]]],
+  ]) {
+    const { file } = await writeFixture(t, { epoch, records: passThroughRecords() });
+    const { reader } = readFixture(t, file, { modelTokenPassThroughFromDay: epoch });
+    const v11 = project(reader.readDay(DAY));
+    parseTelemetryV11DayManifest(v11.manifest);
+    for (const chunk of v11.chunks) parseTelemetryV11Chunk(chunk);
+    const v12 = v12Successor(reader.readDayWithV12Evidence(DAY));
+    parseTelemetryV12DayManifest(v12.manifest);
+    for (const chunk of v12.chunks) parseTelemetryV12Chunk(chunk);
+    for (const result of [v11, v12]) {
+      assert.deepEqual(stream(result, "usage").map((row) => [row.modelId, row.provider]), expected, epoch);
+      assert.equal(result.manifest.excluded.usage, 0);
+      assert.equal(JSON.stringify(result).toLowerCase().includes("accountscopeid"), false);
+    }
+  }
+});
+
+test("pass-through attribution follows the projected provider (pinned coupling, D-ATTR)", async (t) => {
+  // Inside one bound marker bracket on a pass-through day, the reviewed name
+  // receives the bound account basis and the unreviewed one does not: the
+  // projected provider feeds attribution, so a later catalog addition that
+  // promotes `unknown` to `openai_codex` also changes this field (D-ATTR is
+  // not built; the server refuses that delta until it is).
+  const { file } = await writeFixture(t, { epoch: DAY, records: [
+    { at: 0, quotas: [{ plan: "pro" }], model: ["gpt-5.6-sol", "recognized"], token: wire("gpt-5.6-sol") },
+    { at: 1_000, quotas: [{ plan: "pro" }], model: ["gpt-5.6-sol", "recognized"], token: wire("gpt-5.6-sol") },
+    { at: 1_500, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: wire("Nova-9:preview") },
+  ] });
+  const bracketed = stream(project(readFixture(t, file, {
+    modelTokenPassThroughFromDay: DAY, accountMarkers: [marker()],
+  }).reader.readDay(DAY)), "usage");
+  assert.deepEqual(bracketed.map((row) => [row.modelId, row.provider]), [
+    ["gpt-5.6-sol", "openai_codex"], ["gpt-5.6-sol", "openai_codex"], ["Nova-9:preview", "unknown"],
+  ]);
+  assert.equal(bracketed[1].accountPlanAttribution.accountBasis, "provisional_marker");
+  assert.match(bracketed[1].accountPlanAttribution.accountTrackId, /^account-track:v2:/u);
+  assert.equal(bracketed[2].accountPlanAttribution.accountBasis, "unavailable");
+  assert.equal(bracketed[2].accountPlanAttribution.accountTrackId, null);
+  // Outside any bracket the two records differ only in model and provider.
+  const unbracketed = stream(project(readFixture(t, file, {
+    modelTokenPassThroughFromDay: DAY,
+  }).reader.readDay(DAY)), "usage");
+  const strip = ({ eventId, eventTime, modelId, provider, ...rest }) => rest;
+  assert.deepEqual(strip(unbracketed[2]), strip(unbracketed[1]));
+  assert.notDeepEqual(strip(bracketed[2]), strip(bracketed[1]));
+});
+
+test("the reader refuses an epoch that differs from the snapshot meta", async (t) => {
+  for (const value of [undefined, null, "", "2026-02-30", "2026-8-1", 20260801]) {
+    assert.throws(() => createLocalUnifiedTelemetryV11Reader({ prepare() {}, exec() {} },
+      { ...codecs, modelTokenPassThroughFromDay: value }), { code: "local_telemetry_v11_invalid_epoch" });
+  }
+  const { file } = await writeFixture(t, { records: [{ quotas: [{ plan: "pro" }] }] });
+  const { database, reader } = readFixture(t, file, { modelTokenPassThroughFromDay: DAY }, false);
+  for (const read of [() => reader.days(), () => reader.readDay(DAY),
+    () => reader.readDayWithV12Evidence(DAY), () => reader.projectionEvidence({ binding })]) {
+    assert.throws(read, { code: "local_telemetry_v11_index_unavailable" });
+  }
+  const matching = createLocalUnifiedTelemetryV11Reader(database, codecs);
+  assert.equal(stream(project(matching.readDay(DAY)), "usage").length, 1);
+  // A meta change re-initializes the snapshot and is refused, as are a
+  // malformed and a missing value. Nothing is written by the reader.
+  for (const change of [
+    () => database.prepare("UPDATE meta SET value = ? WHERE key = ?").run(DAY, LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY),
+    () => database.prepare("UPDATE meta SET value = ? WHERE key = ?").run("not-a-day", LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY),
+    () => database.prepare("DELETE FROM meta WHERE key = ?").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY),
+  ]) {
+    change();
+    assert.throws(() => matching.readDay(DAY), { code: "local_telemetry_v11_index_unavailable" });
+  }
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM usage_event").get().count, 1);
+});
+
+test("session-model bound counts token-distinct groups", async (t) => {
+  // Two unreviewed names share the stored `unknown` row in one session; the
+  // session-provider scan groups by token too, so the bound must count both.
+  const { file } = await writeFixture(t, { records: [
+    { at: 0, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: wire("Nova-9:preview") },
+    { at: 1_000, quotas: [{ plan: "pro" }], model: ["unknown", "unrecognized"], token: wire("Nova-10") },
+  ] });
+  assert.throws(() => readFixture(t, file, { limits: { sessionModels: 1 } }).reader.readDay(DAY),
+    { code: "local_telemetry_v11_corpus_limit_exceeded" });
+  assert.equal(stream(project(readFixture(t, file, { limits: { sessionModels: 2 } }).reader.readDay(DAY)),
+    "usage").length, 2);
 });

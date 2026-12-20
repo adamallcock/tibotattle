@@ -37,6 +37,14 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+Candidate notes for [0.1.33](./release-notes/0.1.33.md)
+
+- Preserve eligible model names from Codex logs so a new model can be
+  recognized later. Explain when optional sharing includes custom names.
+- Recover model labels from retained logs and allow verified corrections
+  for GPT-6.3 Astra usage with Persistent effort. Replays keep token totals
+  and occurrence identities intact.
+
 ## [0.1.32](./release-notes/0.1.32.md) - 2026-12-12
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.32) ·

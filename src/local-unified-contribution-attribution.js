@@ -18,6 +18,7 @@ import { createLocalUnifiedUsageAttributionReader } from "./local-unified-accoun
 import {
   LOCAL_UNIFIED_INDEX_SCHEMA_VERSION,
   LOCAL_UNIFIED_INDEX_USER_VERSION,
+  readLocalUnifiedIndexModelTokenEpochMeta,
   readUnifiedIndexGenerationDescriptor,
 } from "./local-unified-index.js";
 import { sanitizeAccountScope } from "./providers/codex/account.js";
@@ -61,12 +62,15 @@ function fail(code) {
   throw error;
 }
 
-function dayBounds(day) {
-  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(day)) fail("invalid_day");
+function isUtcDay(day) {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(day)) return false;
   const start = Date.parse(`${day}T00:00:00.000Z`);
-  if (!Number.isSafeInteger(start) || new Date(start).toISOString().slice(0, 10) !== day) {
-    fail("invalid_day");
-  }
+  return Number.isSafeInteger(start) && new Date(start).toISOString().slice(0, 10) === day;
+}
+
+function dayBounds(day) {
+  if (!isUtcDay(day)) fail("invalid_day");
+  const start = Date.parse(`${day}T00:00:00.000Z`);
   return [start, start + DAY_MS];
 }
 
@@ -246,13 +250,20 @@ function contextFor(provider) {
  * Local composition port. It reads only current-schema content-free indexed facts;
  * callers inject codecs and optional already-captured account markers. It does
  * not read auth, enrollment, secrets, session files, or the collector checkpoint.
+ *
+ * `modelTokenPassThroughFromDay` is required: the composition root passes the
+ * value it read through the fail-closed epoch authority, and every snapshot
+ * re-checks it against the published meta. A missing or malformed value is a
+ * programming error (`invalid_epoch`), never a silent legacy fallback.
  */
 export function createLocalUnifiedTelemetryV11Reader(database, {
   outcomeName, reasoningEffortName, fallbackParserVersion, accountMarkers = [], limits = {},
+  modelTokenPassThroughFromDay,
 } = {}) {
   if (!database || typeof database.prepare !== "function" || typeof database.exec !== "function") {
     fail("index_unavailable");
   }
+  if (!isUtcDay(modelTokenPassThroughFromDay)) fail("invalid_epoch");
   const bounds = { ...LOCAL_TELEMETRY_V11_READER_LIMITS };
   for (const [key, value] of Object.entries(limits)) {
     if (!Object.hasOwn(bounds, key) || !Number.isSafeInteger(value)
@@ -345,11 +356,19 @@ export function createLocalUnifiedTelemetryV11Reader(database, {
         fail("publication_mismatch");
       }
     }
+    // The pass-through day is the published value the root read through the
+    // epoch authority; a snapshot whose meta differs (or is unreadable) is
+    // not the publication the root authorized, so nothing is projected.
+    let publishedEpoch;
+    try { publishedEpoch = readLocalUnifiedIndexModelTokenEpochMeta(database); }
+    catch { fail("index_unavailable"); }
+    if (publishedEpoch !== modelTokenPassThroughFromDay) fail("index_unavailable");
     // v1's session caches are corpus-wide. Bound their acquisition before
     // invoking that existing policy, rather than duplicating its projection.
+    // The session-provider scan groups by declared token as well as model.
     const count = (sql) => Number(database.prepare(sql).get().count);
     if (count("SELECT COUNT(*) AS count FROM (SELECT 1 FROM usage_event GROUP BY session_local)") > bounds.sessions
-        || count("SELECT COUNT(*) AS count FROM (SELECT 1 FROM usage_event GROUP BY session_local, model_id)") > bounds.sessionModels
+        || count("SELECT COUNT(*) AS count FROM (SELECT 1 FROM usage_event GROUP BY session_local, model_id, model_token_id)") > bounds.sessionModels
         || count("SELECT COUNT(*) AS count FROM tool_class_count") > bounds.toolClasses) fail("corpus_limit_exceeded");
     const consistentMarkers = markersConsistentWithQuota(markers, allQuota.iterate(descriptor.id));
     const { observations, seeds } = compactQuotaPlanEvidence(
@@ -357,7 +376,9 @@ export function createLocalUnifiedTelemetryV11Reader(database, {
     const index = buildPlanAttributionIndex(observations);
     if (index.status !== "ready") fail("attribution_limit_exceeded");
     return {
-      base: createTelemetryV1IndexReader(database, { outcomeName, reasoningEffortName, fallbackParserVersion }),
+      base: createTelemetryV1IndexReader(database, {
+        outcomeName, reasoningEffortName, fallbackParserVersion, modelTokenPassThroughFromDay,
+      }),
       usage: createLocalUnifiedUsageAttributionReader({ database, generationId: descriptor.id }),
       index, seeds, markers: consistentMarkers,
     };

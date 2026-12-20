@@ -1,6 +1,9 @@
 import { availableParallelism } from "node:os";
 import { basename, dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
+
+import { guardCatalogToken } from "@app-usagemonitor/telemetry-contract";
 
 import {
   codexRolloutDiscoveryReceipt,
@@ -28,17 +31,25 @@ import {
   createLocalUnifiedIndexSecondaryIndexes,
   beginUnifiedIndexGeneration,
   recoverUnifiedIndexGenerations,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
   defaultLocalUnifiedIndexPath,
   defaultLocalUnifiedIndexSecretPath,
+  inspectLocalUnifiedIndexModelTokenEpochFileForWrite,
+  LOCAL_UNIFIED_INDEX_APPLICATION_ID,
   LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION,
   localDigest,
+  localUnifiedIndexModelTokenEpochStamp,
   openLocalUnifiedIndex,
   outcomeOrdinal,
+  planLocalUnifiedIndexModelTokenEpoch,
   publishStagedUnifiedIndex,
+  readLocalUnifiedIndexModelTokenEpochEvidence,
+  readLocalUnifiedIndexModelTokenEpochMeta,
   readOrCreateDeviceSalt,
   readUnifiedIndexGenerationDescriptor,
   reasoningEffortOrdinal,
   removeIfPresent,
+  restoreLocalUnifiedIndexModelTokenEpochFile,
   sessionLocal,
   snapshotLocal,
   sourceLocal,
@@ -262,21 +273,82 @@ function fixedError(code) {
 }
 
 /**
- * Every usage row carries a model declaration triple that the upload contract
+ * Every usage row carries a model declaration that the upload contract
  * validates: recognized ids keep their id, an observed-but-unreviewed id
  * becomes `unrecognized`, and never having seen one at all is `missing`. The
  * old collector collapsed the last two into the same `"unknown"` string, which
  * is precisely why a data gap could hide in it.
+ *
+ * Recognition is guard-first (catalog contract section 3.1): the shared
+ * `guardCatalogToken` decides whether the declared name is inside the v1.x
+ * wire grammar, and only then is the ASCII-lowercase compiled-catalog lookup
+ * applied. A guarded name is kept as the row's token with its case preserved,
+ * whether or not it is recognized; any other non-empty value is recorded only
+ * as out of grammar, and its text is never kept.
  */
 export function modelDeclaration(rawModel) {
-  if (typeof rawModel !== "string" || rawModel.length === 0) {
-    return { modelId: "unknown", recognition: "missing" };
+  const guarded = guardCatalogToken(rawModel);
+  if (guarded.status === "missing") {
+    return {
+      modelId: "unknown",
+      recognition: "missing",
+      tokenDisposition: null,
+      token: null,
+    };
   }
-  const recognized = recognizedExportModelId(rawModel);
+  if (guarded.status !== "token") {
+    return {
+      modelId: "unknown",
+      recognition: "unrecognized",
+      tokenDisposition: "out_of_grammar",
+      token: null,
+    };
+  }
+  const recognized = recognizedExportModelId(guarded.token);
   if (recognized !== null && recognized !== undefined) {
-    return { modelId: recognized, recognition: "recognized" };
+    return {
+      modelId: recognized,
+      recognition: "recognized",
+      tokenDisposition: "wire_token",
+      token: guarded.token,
+    };
   }
-  return { modelId: "unknown", recognition: "unrecognized" };
+  return {
+    modelId: "unknown",
+    recognition: "unrecognized",
+    tokenDisposition: "wire_token",
+    token: guarded.token,
+  };
+}
+
+/**
+ * The declaration of a row whose model came from the parent-model fallback.
+ * Its model dimension keeps the resolver's reviewed id exactly as before
+ * parser v24 (so legacy projections are unchanged), while its token is the
+ * parent's own declared name, classified by the same shared guard as a
+ * direct row (`guardedToken` from `createParentModelResolver().declaredAt`).
+ * A guarded token is re-checked here; anything else stores no token, which
+ * projects from the model dimension like a row without a declaration.
+ */
+export function inheritedModelDeclaration(modelId, guardedToken) {
+  const identity = modelDeclaration(modelId);
+  let tokenDisposition = null;
+  let token = null;
+  if (guardedToken?.tokenDisposition === "wire_token") {
+    const guarded = guardCatalogToken(guardedToken.token);
+    if (guarded.status === "token") {
+      tokenDisposition = "wire_token";
+      token = guarded.token;
+    }
+  } else if (guardedToken?.tokenDisposition === "out_of_grammar") {
+    tokenDisposition = "out_of_grammar";
+  }
+  return {
+    modelId: identity.modelId,
+    recognition: identity.recognition,
+    tokenDisposition,
+    token,
+  };
 }
 
 function tierRow(tier) {
@@ -633,7 +705,9 @@ export function createEventSink({
   return {
     counts,
     write(source, event) {
-      const declaration = modelDeclaration(event.model);
+      const declaration = event.modelInherited === true
+        ? inheritedModelDeclaration(event.model, event.inheritedModelToken ?? null)
+        : modelDeclaration(event.model);
       if (declaration.recognition === "missing") add(source, "modelMissing");
       if (declaration.recognition === "unrecognized") {
         add(source, "modelUnrecognized");
@@ -709,6 +783,9 @@ export function createEventSink({
         sessionLocal: source.sessionLocal,
         accountScopeId,
         modelId: writer.internModel(declaration.modelId, declaration.recognition),
+        modelTokenId: declaration.tokenDisposition === null
+          ? null
+          : writer.internModelToken(declaration.tokenDisposition, declaration.token),
         tierId: writer.internTier(tierRow(event.tier)),
         surfaceId: source.surfaceId,
         quotaObservationId,
@@ -868,6 +945,62 @@ async function runWorkerLane(lane, laneIndex, { maximumLineBytes, signal, onBatc
   });
 }
 
+const MODEL_TOKEN_EPOCH_LIVE_FAILED = Object.freeze({
+  state: "present",
+  meta: Object.freeze({ state: "failed" }),
+  maxObservedDay: "failed",
+});
+
+/**
+ * Live pass-through epoch evidence for a cold rebuild's own target, read
+ * through a raw read-only handle. Only a missing target is `absent`; any
+ * unsafe target, foreign application id, open or read failure is a present
+ * index whose evidence failed, which never mints a new epoch.
+ */
+export async function readLocalUnifiedIndexModelTokenEpochLive(indexFile) {
+  let targetMetadata;
+  try {
+    targetMetadata = await assertSafeLocalUnifiedIndexTarget(indexFile, {
+      allowMissing: true,
+    });
+  } catch {
+    return MODEL_TOKEN_EPOCH_LIVE_FAILED;
+  }
+  if (targetMetadata === null) return Object.freeze({ state: "absent" });
+  let raw;
+  try {
+    raw = new DatabaseSync(resolve(indexFile), { readOnly: true, timeout: 5_000 });
+    const applicationId = Number(
+      raw.prepare("PRAGMA application_id").get()?.application_id,
+    );
+    if (applicationId !== LOCAL_UNIFIED_INDEX_APPLICATION_ID) {
+      return MODEL_TOKEN_EPOCH_LIVE_FAILED;
+    }
+    return readLocalUnifiedIndexModelTokenEpochEvidence(raw);
+  } catch {
+    return MODEL_TOKEN_EPOCH_LIVE_FAILED;
+  } finally {
+    try {
+      raw?.close();
+    } catch {
+      // Evidence is advisory; the rebuild owns its own stage.
+    }
+  }
+}
+
+/**
+ * Read the epoch a finalized stage is about to publish. A read failure is
+ * treated as "nothing to restore"; the next ingest restores the file from the
+ * published meta.
+ */
+export function readStagedModelTokenEpoch(database) {
+  try {
+    return readLocalUnifiedIndexModelTokenEpochMeta(database);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Rebuild the whole index from the Codex rollout corpus.
  *
@@ -913,9 +1046,18 @@ export async function rebuildLocalUnifiedIndex({
   await assertSafeLocalUnifiedIndexTarget(resolvedIndexFile, {
     allowMissing: true,
   });
-  const deviceSalt = await readOrCreateDeviceSalt(
-    secretFile ?? defaultLocalUnifiedIndexSecretPath(resolvedIndexFile),
+  const resolvedSecretFile = secretFile
+    ?? defaultLocalUnifiedIndexSecretPath(resolvedIndexFile);
+  const deviceSalt = await readOrCreateDeviceSalt(resolvedSecretFile);
+  // The pass-through epoch is planned from this target's own published meta
+  // and the durable copy beside the salt. Planning never throws.
+  const modelTokenEpochFile = defaultLocalUnifiedIndexModelTokenEpochPath(
+    resolvedSecretFile,
   );
+  const modelTokenEpochPlan = planLocalUnifiedIndexModelTokenEpoch({
+    file: await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(modelTokenEpochFile),
+    live: await readLocalUnifiedIndexModelTokenEpochLive(resolvedIndexFile),
+  });
   const infos = await discoverCodexRolloutInfos({
     codexHome,
     startAt,
@@ -1587,14 +1729,25 @@ export async function rebuildLocalUnifiedIndex({
       skippedThreadCount: skippedThreadLocals.size,
       discoveryComplete: true,
       diagnosticsComplete: true,
+      modelTokenPassThroughFromDay: localUnifiedIndexModelTokenEpochStamp(
+        modelTokenEpochPlan,
+      ),
     });
     const generationDescriptor = readUnifiedIndexGenerationDescriptor(
       database,
       generation.generationId,
     );
+    const publishedModelTokenEpoch = readStagedModelTokenEpoch(database);
     const closed = await writer.close({ integrityCheck: true, fsyncPath: null });
     if (signal?.aborted) throw fixedError("local_unified_index_aborted");
     await publishStagedUnifiedIndex(stageFile, resolvedIndexFile, { signal });
+    // Only after publication succeeded: the durable copy is created from the
+    // value the published generation carries. Non-fatal by construction.
+    await restoreLocalUnifiedIndexModelTokenEpochFile(
+      modelTokenEpochPlan,
+      modelTokenEpochFile,
+      publishedModelTokenEpoch,
+    );
     return {
       status: "built",
       indexFile: resolvedIndexFile,

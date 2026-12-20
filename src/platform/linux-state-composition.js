@@ -88,6 +88,9 @@ export const LINUX_STATE_CONSUMER_INVENTORY = deepFreeze([
     relativePaths: [
       "local-unified-index-v1.sqlite",
       "local-unified-index-device-salt-v1",
+      // Durable copy of the published model-token pass-through epoch. It has
+      // the salt's lifetime: kept, copied and erased together with it.
+      "local-unified-index-model-token-epoch-v1",
     ],
   },
   {

@@ -148,3 +148,11 @@ build is `2026121101`. On December 11, 2026, read-only checks found no GitHub
 `v0.1.32` tag or public release and no previous allocation of `1040`.
 The allocation enables packaging. Signing, installed qualification, updater
 delivery and publication each require evidence for the exact candidate bytes.
+
+## 2026-12-19 amendment for the 0.1.33 candidate
+
+Both macOS architectures use bundle version `1041` after the published
+0.1.32 bundle `1040`. The independent provenance build is `2026122001`.
+Before allocation the repository had no v0.1.33 release, tag or earlier
+allocation of this bundle number. Packaging, signing, installation and update
+delivery each require separate evidence for the candidate.

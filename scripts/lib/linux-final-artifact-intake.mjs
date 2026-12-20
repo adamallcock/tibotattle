@@ -13,6 +13,7 @@ export const LINUX_FINAL_SCHEMA_V3 = 'tibotattle-linux-final-lifecycle-intake-v3
 export const LINUX_FINAL_SCHEMA_V4 = 'tibotattle-linux-final-lifecycle-intake-v4';
 export const LINUX_FINAL_SCHEMA_V5 = 'tibotattle-linux-final-lifecycle-intake-v5';
 export const LINUX_FINAL_SCHEMA_V6 = 'tibotattle-linux-final-lifecycle-intake-v6';
+export const LINUX_FINAL_SCHEMA_V7 = 'tibotattle-linux-final-lifecycle-intake-v7';
 const FINAL_RELEASES = Object.freeze({
   [LINUX_FINAL_SCHEMA]: Object.freeze({ version: '0.1.27', buildNumber: '2026100301',
     lifecycleSchema: 'tibotattle-linux-final-installed-lifecycle-v1',
@@ -32,6 +33,9 @@ const FINAL_RELEASES = Object.freeze({
   [LINUX_FINAL_SCHEMA_V6]: Object.freeze({ version: '0.1.32', buildNumber: '2026121101',
     lifecycleSchema: 'tibotattle-linux-final-installed-lifecycle-v6',
     publicPredecessorUpdate: 'exact_published_0.1.31_to_final_0.1.32' }),
+  [LINUX_FINAL_SCHEMA_V7]: Object.freeze({ version: '0.1.33', buildNumber: '2026122001',
+    lifecycleSchema: 'tibotattle-linux-final-installed-lifecycle-v7',
+    publicPredecessorUpdate: 'exact_published_0.1.32_to_final_0.1.33' }),
 });
 export const LINUX_FINAL_INPUT = '.release-build/linux-final-qualification';
 export const LINUX_FINAL_PREDECESSOR = Object.freeze({
@@ -65,6 +69,12 @@ export const LINUX_FINAL_PREDECESSOR_V5 = Object.freeze({
   sha256: '1ddf2165391a6ad080e19e542a97d3085d6ff38011adb0bcc545fb6794dee260',
   manifestSha256: 'b3cbec0c09dcb1920022f801dfb27d5d0b24f163489666433f844a983a6ee402',
 });
+export const LINUX_FINAL_PREDECESSOR_V6 = Object.freeze({
+  version: '0.1.32', sourceRevision: 'fc25629cf72ad9a2cd2f0a87f31c94a8befff2f5',
+  file: 'TiboTattle-0.1.32-linux-x86_64.AppImage', bytes: 133097250,
+  sha256: '4a1ef7f3c607ebc06abcafb688160890ad7da9e842de1b4448fa016838f2c30e',
+  manifestSha256: '7253c882b48cb35d9ddf840dfd9800f09adeaf930332b998f53681ff2683efb1',
+});
 const FINAL_PREDECESSORS = Object.freeze({
   [LINUX_FINAL_SCHEMA]: LINUX_FINAL_PREDECESSOR,
   [LINUX_FINAL_SCHEMA_V2]: LINUX_FINAL_PREDECESSOR,
@@ -72,6 +82,7 @@ const FINAL_PREDECESSORS = Object.freeze({
   [LINUX_FINAL_SCHEMA_V4]: LINUX_FINAL_PREDECESSOR_V3,
   [LINUX_FINAL_SCHEMA_V5]: LINUX_FINAL_PREDECESSOR_V4,
   [LINUX_FINAL_SCHEMA_V6]: LINUX_FINAL_PREDECESSOR_V5,
+  [LINUX_FINAL_SCHEMA_V7]: LINUX_FINAL_PREDECESSOR_V6,
 });
 export const LINUX_FINAL_FEED = 'https://updates.tibotattle.com/electron/stable/linux-x64';
 export const linuxFinalFailure = code => { throw Object.assign(new Error(`LINUX_FINAL_LIFECYCLE_${code}`), { code: `LINUX_FINAL_LIFECYCLE_${code}` }); };

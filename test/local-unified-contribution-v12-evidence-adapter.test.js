@@ -97,7 +97,7 @@ test("local evidence accepts retained variants but withholds unknown provenance"
     row("unknown", {
       eventTime: `${DAY}T12:01:00.000Z`,
       sourceOffset: 200,
-      parserVersion: "unified-rollout-typed-v24",
+      parserVersion: "unified-rollout-typed-v25",
       boundary: boundary(1),
     }),
     row("bad-boundary", {
@@ -241,8 +241,8 @@ test("boundary evidence withholds unsupported old, future, and unknown parser va
     "unified-rollout-typed-v14",
     "unified-rollout-typed-v15-cache-write-zero",
     "unified-rollout-typed-v20-cache-write-zero-unknown",
-    "unified-rollout-typed-v24",
-    "unified-rollout-typed-v24-cache-write-zero",
+    "unified-rollout-typed-v25",
+    "unified-rollout-typed-v25-cache-write-zero",
     "unknown-parser-cache-write-zero",
   ]) {
     const value = row("unsupported", { parserVersion,

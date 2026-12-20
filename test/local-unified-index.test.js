@@ -7,21 +7,26 @@ import fsPromises, {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rm,
   stat,
   symlink,
+  unlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { link } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
+
+import { REVIEWED_MODEL_CATALOG, guardCatalogToken } from "@app-usagemonitor/telemetry-contract";
 
 import { readCacheImpacts } from "../src/cache-switch-impact.js";
 import { buildLocalCompanionSnapshot } from "../src/local-companion-data.js";
@@ -56,16 +61,31 @@ import {
 } from "../src/local-unified-index-ingest.js";
 import {
   createLocalUnifiedIndexSecondaryIndexes,
+  createLocalUnifiedIndexModelTokenEpochFile,
   createUnifiedIndexWriter,
   beginUnifiedIndexGeneration,
+  defaultLocalUnifiedIndexModelTokenEpochPath,
   defaultLocalUnifiedIndexRecoveryLockPath,
   inspectLocalUnifiedIndex,
+  inspectLocalUnifiedIndexModelTokenEpochFile,
+  inspectLocalUnifiedIndexModelTokenEpochFileForWrite,
   isLocalUnifiedIndexBoundaryParserVersion,
   LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION,
   LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION,
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY,
+  LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION,
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
   LOCAL_UNIFIED_INDEX_USER_VERSION,
   localDigest,
+  localUnifiedIndexModelTokenEpochCandidate,
+  localUnifiedIndexModelTokenEpochFileBytes,
+  localUnifiedIndexModelTokenEpochStamp,
+  planLocalUnifiedIndexModelTokenEpoch,
+  readLocalUnifiedIndexModelTokenEpochAuthority,
+  readLocalUnifiedIndexModelTokenEpochEvidence,
+  readLocalUnifiedIndexModelTokenEpochMeta,
+  UNIFIED_MODEL_EVIDENCE_JOIN,
+  UNIFIED_MODEL_EVIDENCE_SQL,
   openLocalUnifiedIndex,
   OUTCOMES,
   outcomeOrdinal,
@@ -928,7 +948,8 @@ function logicalProjection(database) {
   return {
     usage: database.prepare(`
       SELECT hex(u.event_key) AS event_key, u.observed_at_ms,
-             m.model_id, t.billing_surface, t.codex_speed_mode,
+             m.model_id, mt.disposition AS model_token_disposition,
+             mt.token AS model_token, t.billing_surface, t.codex_speed_mode,
              t.api_service_tier, t.tier_source,
              s.surface, s.thread_source, s.agent_scope,
              s.lineage_disposition,
@@ -940,6 +961,7 @@ function logicalProjection(database) {
              u.source_offset, u.source_ordinal, u.tier_observed_at_ms
       FROM usage_event u
       JOIN model m ON m.id = u.model_id
+      LEFT JOIN model_token mt ON mt.id = u.model_token_id
       JOIN tier_semantics t ON t.id = u.tier_id
       JOIN surface_class s ON s.id = u.surface_id
       ORDER BY u.observed_at_ms, u.source_ordinal, u.source_local,
@@ -976,21 +998,47 @@ test("typed ordinals preserve the old members and append the observed Persistent
   assert.equal(outcomeOrdinal("not-a-member"), 5);
 });
 
-test("a model declaration separates recognized, unrecognized and never-observed", () => {
+test("a model declaration is guard-first and separates recognized, unrecognized and never-observed", () => {
   assert.deepEqual(modelDeclaration("gpt-5.6-sol"), {
     modelId: "gpt-5.6-sol",
     recognition: "recognized",
+    tokenDisposition: "wire_token",
+    token: "gpt-5.6-sol",
+  });
+  // An in-grammar case variant is recognized through the ASCII-lowercase
+  // lookup, and its declared spelling is kept raw.
+  assert.deepEqual(modelDeclaration("GPT-5.6-SOL"), {
+    modelId: "gpt-5.6-sol",
+    recognition: "recognized",
+    tokenDisposition: "wire_token",
+    token: "GPT-5.6-SOL",
   });
   assert.deepEqual(modelDeclaration("some-unreviewed-model"), {
     modelId: "unknown",
     recognition: "unrecognized",
+    tokenDisposition: "wire_token",
+    token: "some-unreviewed-model",
   });
   // The old collector collapsed the last two into the same "unknown" string,
   // which is how a 309,946-record data gap stayed invisible.
-  assert.deepEqual(modelDeclaration(null), {
-    modelId: "unknown",
-    recognition: "missing",
-  });
+  for (const missing of [null, undefined, ""]) {
+    assert.deepEqual(modelDeclaration(missing), {
+      modelId: "unknown",
+      recognition: "missing",
+      tokenDisposition: null,
+      token: null,
+    });
+  }
+  // Guard-first: KELVIN SIGN no longer folds onto the unpriced Spark id, and
+  // out-of-grammar text (including a non-string) is never kept.
+  for (const outside of ["gpt-5.3-codex-spar\u212A", "acme/deploy", "a".repeat(65), " ", 7, {}]) {
+    assert.deepEqual(modelDeclaration(outside), {
+      modelId: "unknown",
+      recognition: "unrecognized",
+      tokenDisposition: "out_of_grammar",
+      token: null,
+    }, String(outside));
+  }
 });
 
 test("GPT-6.1 Terra stays distinct through full and restarted incremental ingestion", async () => {
@@ -6653,7 +6701,7 @@ test("a symlinked parent directory is never traversed for index opens or creatio
   }
 });
 
-test("the v11 to v12 semantics migration preserves every table and row and fences v11 access", async () => {
+test("the v11 to v14 semantics migration preserves every table and row and fences v11 access", async () => {
   const { root } = await corpus({
     "rollout-2026-07-25T00-00-00-v11-semantics.jsonl": [
       sessionMeta("synthetic-v11-source"),
@@ -6684,10 +6732,10 @@ test("the v11 to v12 semantics migration preserves every table and row and fence
     old.close();
     const migrated = openLocalUnifiedIndex(indexFile);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 12);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 14);
       assert.deepEqual(retainedTables(migrated), tablesBefore);
       assert.deepEqual(migrated.prepare(`SELECT value FROM meta
-        WHERE key LIKE 'compatibility_%' ORDER BY key`).all().map((row) => row.value), ["12", "12", "12"]);
+        WHERE key LIKE 'compatibility_%' ORDER BY key`).all().map((row) => row.value), ["14", "14", "14"]);
       assert.equal(migrated.prepare("PRAGMA quick_check").get().quick_check, "ok");
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
@@ -6700,7 +6748,7 @@ test("the v11 to v12 semantics migration preserves every table and row and fence
     let legacyReaderSource = await readFile(new URL("../src/local-unified-index.js", import.meta.url), "utf8");
     let changedConstants = 0;
     legacyReaderSource = legacyReaderSource.replace(
-      /export const (LOCAL_UNIFIED_INDEX_(?:USER_VERSION|MINIMUM_READER_USER_VERSION|MINIMUM_WRITER_USER_VERSION)) = 12;/gu,
+      /export const (LOCAL_UNIFIED_INDEX_(?:USER_VERSION|MINIMUM_READER_USER_VERSION|MINIMUM_WRITER_USER_VERSION)) = 14;/gu,
       (_match, name) => { changedConstants += 1; return `export const ${name} = 11;`; },
     ).replace('"./platform/index.js"', JSON.stringify(new URL("../src/platform/index.js", import.meta.url).href));
     assert.equal(changedConstants, 3);
@@ -6710,7 +6758,7 @@ test("the v11 to v12 semantics migration preserves every table and row and fence
       assert.throws(() => legacyReader.openLocalUnifiedIndex(indexFile, { readOnly }), (error) => {
         assert.equal(error.code, "local_unified_index_schema_newer");
         assert.equal(error.compatibility.supportedUserVersion, 11);
-        assert.equal(error.compatibility.requiredUserVersion, 12);
+        assert.equal(error.compatibility.requiredUserVersion, 14);
         assert.equal(error.compatibility.accessMode, readOnly ? "read" : "write");
         return true;
       });
@@ -7457,7 +7505,7 @@ test("v20 reclassifies present guardian sources once while absent v19 facts and 
     const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
     let upgradedFacts;
     try {
-      assert.equal(database.prepare("PRAGMA user_version").get().user_version, 12);
+      assert.equal(database.prepare("PRAGMA user_version").get().user_version, 14);
       upgradedFacts = facts(database);
       assert.deepEqual(upgradedFacts, oldFacts.map((row, index) => ({
         ...row,
@@ -7481,7 +7529,7 @@ test("v20 reclassifies present guardian sources once while absent v19 facts and 
   }
 });
 
-test("v19 through v22 parser provenance variants remain qualified after the v23 upgrade", () => {
+test("v19 through v23 parser provenance variants remain qualified after the v24 upgrade", () => {
   for (const suffix of ["", "-partial", "-parent-model", "-parent-model-partial"]) {
     for (const assumption of ["", "-cache-write-zero"]) {
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v19${suffix}${assumption}`), true);
@@ -7489,9 +7537,10 @@ test("v19 through v22 parser provenance variants remain qualified after the v23 
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v21${suffix}${assumption}`), true);
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v22${suffix}${assumption}`), true);
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v23${suffix}${assumption}`), true);
+      assert.equal(isLocalUnifiedIndexBoundaryParserVersion(`unified-rollout-typed-v24${suffix}${assumption}`), true);
     }
   }
-  assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v24"), false);
+  assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v25"), false);
   assert.equal(isLocalUnifiedIndexBoundaryParserVersion("unified-rollout-typed-v20-unreviewed"), false);
 });
 
@@ -8201,6 +8250,1221 @@ test("an inherited Fast turn reaches Fast pricing through the speed crossing", a
     assert.ok(breakdown.bySpeed.fast.costUsd > 0, "inherited Fast is priced, not unknown");
     assert.equal(breakdown.bySpeed.unknown, undefined, "no turn fell back to unknown speed");
   } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// KC-3: guarded model tokens (schema 14, parser v24) and the pass-through epoch
+// ---------------------------------------------------------------------------
+
+const MODEL_TOKEN_EPOCH_FILE = "local-unified-index-model-token-epoch-v1";
+// Directory modes deny creation only for an ordinary POSIX user.
+const CAN_DENY_DIRECTORY_WRITES = process.platform !== "win32"
+  && (typeof process.getuid !== "function" || process.getuid() !== 0);
+
+function canonicalEpochText(day) {
+  return `${JSON.stringify({
+    passThroughFromDay: day,
+    schemaVersion: "local-unified-index-model-token-epoch-v1",
+  })}\n`;
+}
+
+function publishedEpochMeta(indexFile) {
+  const database = new DatabaseSync(indexFile, { readOnly: true });
+  try {
+    return database.prepare("SELECT value FROM meta WHERE key = ?")
+      .get(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY)?.value ?? null;
+  } finally {
+    database.close();
+  }
+}
+
+function currentGenerationId(indexFile) {
+  const database = new DatabaseSync(indexFile, { readOnly: true });
+  try {
+    return Number(database.prepare(
+      "SELECT value FROM meta WHERE key = 'current_generation_id'",
+    ).get()?.value);
+  } finally {
+    database.close();
+  }
+}
+
+function epochCandidates(maxObservedDay = null) {
+  // A mint happens at the finalize call; accept a UTC midnight crossing
+  // between the two bounds rather than racing the clock.
+  return [Date.now(), Date.now() + 86_400_000].map((nowMs) => (
+    localUnifiedIndexModelTokenEpochCandidate({ nowMs, maxObservedDay })
+  ));
+}
+
+function ingestKc3(root, extra = {}) {
+  return ingestLocalUnifiedIndexIncrement({
+    codexHome: root,
+    indexFile: join(root, "index.sqlite"),
+    secretFile: join(root, "salt"),
+    contractVersion: CONTRACT,
+    ...extra,
+  });
+}
+
+function oneModelRollout(sessionId, timestamp, model) {
+  const lines = [sessionMeta(sessionId)];
+  if (model !== undefined) lines.push(turnContext(timestamp, model));
+  lines.push(tokenCount(
+    timestamp.replace(/:00\.000Z$/u, ":01.000Z"),
+    usage(100, 10),
+    usage(100, 10),
+  ));
+  return lines;
+}
+
+// Rewrite a current index into the exact 0.1.28 (schema 12, parser v20)
+// physical shape: no model_token table, no usage_event.model_token_id column,
+// no epoch meta, v12 compatibility. Rows and every other table are unchanged.
+function downgradeToSchema12(indexFile) {
+  const database = new DatabaseSync(indexFile, { enableForeignKeyConstraints: false });
+  try {
+    const usageSql = database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usage_event'",
+    ).get().sql;
+    const v12UsageSql = usageSql.replace(
+      /,\s*-- NULL for rows written before parser v24[\s\S]*?model_token_id INTEGER REFERENCES model_token\)/u,
+      ")",
+    );
+    assert.notEqual(v12UsageSql, usageSql);
+    assert.doesNotMatch(v12UsageSql, /model_token/u);
+    const usageIndexes = database.prepare(`
+      SELECT sql FROM sqlite_master
+      WHERE type = 'index' AND tbl_name = 'usage_event' AND sql IS NOT NULL
+      ORDER BY name`).all().map((row) => row.sql);
+    const columns = database.prepare("PRAGMA table_info(usage_event)").all()
+      .map((row) => row.name).filter((name) => name !== "model_token_id");
+    database.exec("PRAGMA legacy_alter_table=ON");
+    database.exec("BEGIN IMMEDIATE");
+    database.exec("ALTER TABLE usage_event RENAME TO usage_event_v14");
+    database.exec(v12UsageSql);
+    database.exec(`INSERT INTO usage_event(${columns.join(", ")})
+      SELECT ${columns.join(", ")} FROM usage_event_v14`);
+    database.exec("DROP TABLE usage_event_v14");
+    for (const sql of usageIndexes) database.exec(sql);
+    database.exec("DROP TABLE model_token");
+    database.prepare("DELETE FROM meta WHERE key = ?")
+      .run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+    database.exec(`
+      UPDATE meta SET value = '12' WHERE key LIKE 'compatibility_%';
+      UPDATE parser_version
+        SET parser_version = replace(parser_version, 'unified-rollout-typed-v24', 'unified-rollout-typed-v20');
+    `);
+    database.exec("COMMIT");
+    database.exec("PRAGMA user_version=12");
+    assert.equal(database.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    database.close();
+  }
+}
+
+function tableSnapshot(indexFile) {
+  const database = new DatabaseSync(indexFile, { readOnly: true });
+  try {
+    const encode = (row) => JSON.stringify(row, (_key, value) => (
+      value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value));
+    return Object.fromEntries(database.prepare(`SELECT name FROM sqlite_master
+      WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all()
+      .map(({ name }) => [name, database.prepare(`SELECT * FROM "${name}"`).all()
+        .map((row) => ({ ...row }))
+        .filter((row) => name !== "meta" || !row.key.startsWith("compatibility_"))
+        .sort((left, right) => (encode(left) < encode(right) ? -1 : encode(left) > encode(right) ? 1 : 0))]));
+  } finally {
+    database.close();
+  }
+}
+
+test("modelDeclaration agrees with the reviewed catalog after the wire grammar check", () => {
+  const compiledIds = REVIEWED_MODEL_CATALOG.map(model => model.id);
+  assert.ok(compiledIds.length > 0);
+  const corpus = [
+    ...compiledIds,
+    ...compiledIds.map((id) => id.toUpperCase()),
+    ...compiledIds.map((id) => `${id}-unreviewed`),
+    "gpt-5.3-codex-sparK", "", null, undefined, "x".repeat(64), "x".repeat(65),
+    "acme/deploy", "accountScopeId", "um_session_x", "participantId", 7,
+  ];
+  for (const value of corpus) {
+    const declaration = modelDeclaration(value);
+    const inGrammar = typeof value === "string" && /^[A-Za-z0-9._:-]{1,64}$/u.test(value);
+    const model = inGrammar && REVIEWED_MODEL_CATALOG.find(row => row.id === value.toLowerCase());
+    const recognition = model ? { status: "recognized", model }
+      : inGrammar ? { status: "unseen", token: value }
+      : { status: value == null || value === "" ? "missing" : "unrecognized" };
+    const label = String(value);
+    if (recognition.status === "recognized") {
+      assert.deepEqual(declaration, {
+        modelId: recognition.model.id,
+        recognition: "recognized",
+        tokenDisposition: "wire_token",
+        token: value,
+      }, label);
+    } else if (recognition.status === "unseen") {
+      assert.deepEqual(declaration, {
+        modelId: "unknown",
+        recognition: "unrecognized",
+        tokenDisposition: "wire_token",
+        token: recognition.token,
+      }, label);
+    } else if (recognition.status === "unrecognized") {
+      assert.deepEqual(declaration, {
+        modelId: "unknown",
+        recognition: "unrecognized",
+        tokenDisposition: "out_of_grammar",
+        token: null,
+      }, label);
+    } else {
+      assert.equal(recognition.status, "missing", label);
+      assert.equal(declaration.recognition, "missing", label);
+      assert.equal(declaration.tokenDisposition, null, label);
+    }
+  }
+});
+
+test("model_token CHECK agrees with guardCatalogToken, including NUL-bearing values", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-token-check-"));
+  const indexFile = join(root, "index.sqlite");
+  const database = openLocalUnifiedIndex(indexFile, { readOnly: false, create: true });
+  try {
+    const values = [
+      "gpt-7-preview", "GPT-7:v1.0_x", "-lead", "x".repeat(63), "x".repeat(64),
+      "x".repeat(65), "a b", "a/b", "é", "", "]", "^", "\\", "*", "[ab]", "`",
+      "\t", "\n", "ſ", "K", "x\u0000y", "\u0000", "a\u0000",
+      `${"x".repeat(63)}\u0000`, `${"x".repeat(64)}\u0000`,
+    ];
+    const insert = database.prepare(
+      "INSERT INTO model_token(disposition, token) VALUES (?, ?)",
+    );
+    let mismatches = 0;
+    for (const value of values) {
+      database.exec("SAVEPOINT token_check");
+      let accepted = true;
+      try {
+        insert.run("wire_token", value);
+      } catch (error) {
+        assert.match(String(error?.message), /CHECK constraint failed/u);
+        accepted = false;
+      }
+      database.exec("ROLLBACK TO token_check");
+      database.exec("RELEASE token_check");
+      const expected = guardCatalogToken(value).status === "token";
+      if (accepted !== expected) mismatches += 1;
+      assert.equal(accepted, expected, JSON.stringify(value));
+    }
+    assert.equal(mismatches, 0);
+    const outOfGrammar = database.prepare(`INSERT INTO model_token(disposition, token)
+      VALUES ('out_of_grammar', ?) ON CONFLICT(disposition, token) DO NOTHING`);
+    outOfGrammar.run("");
+    outOfGrammar.run("");
+    assert.throws(() => outOfGrammar.run("acme/deploy"), /CHECK constraint failed/u);
+    assert.throws(() => insert.run("unknown_disposition", "x"), /CHECK constraint failed/u);
+    assert.deepEqual(database.prepare(
+      "SELECT disposition, token FROM model_token",
+    ).all().map((row) => ({ ...row })), [{ disposition: "out_of_grammar", token: "" }]);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true });
+  }
+});
+
+test("the writer stores guarded names and never out-of-grammar text", async () => {
+  const outside = ["acme/deploy", "a".repeat(65), "gpt-5.3-codex-sparK"];
+  const { root } = await corpus({
+    "rollout-2026-07-25T00-00-00-sol.jsonl": oneModelRollout("session-sol", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+    "rollout-2026-07-25T01-00-00-nova.jsonl": oneModelRollout("session-nova", "2026-07-25T01:00:00.000Z", "Nova-9:preview"),
+    "rollout-2026-07-25T02-00-00-slash.jsonl": oneModelRollout("session-slash", "2026-07-25T02:00:00.000Z", outside[0]),
+    "rollout-2026-07-25T03-00-00-long.jsonl": oneModelRollout("session-long", "2026-07-25T03:00:00.000Z", outside[1]),
+    "rollout-2026-07-25T04-00-00-kelvin.jsonl": oneModelRollout("session-kelvin", "2026-07-25T04:00:00.000Z", outside[2]),
+  });
+  const indexFile = join(root, "index.sqlite");
+  try {
+    await build(root);
+    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    try {
+      assert.deepEqual(database.prepare(`SELECT disposition, token FROM model_token
+        ORDER BY disposition, token`).all().map((row) => ({ ...row })), [
+        { disposition: "out_of_grammar", token: "" },
+        { disposition: "wire_token", token: "Nova-9:preview" },
+        { disposition: "wire_token", token: "gpt-5.6-sol" },
+      ]);
+      assert.deepEqual(database.prepare(`SELECT u.observed_at_ms, m.model_id, m.recognition,
+          mt.disposition, mt.token
+        FROM usage_event u JOIN model m ON m.id = u.model_id
+        LEFT JOIN model_token mt ON mt.id = u.model_token_id
+        ORDER BY u.observed_at_ms`).all().map(({ observed_at_ms: _ignored, ...row }) => ({ ...row })), [
+        { model_id: "gpt-5.6-sol", recognition: "recognized", disposition: "wire_token", token: "gpt-5.6-sol" },
+        { model_id: "unknown", recognition: "unrecognized", disposition: "wire_token", token: "Nova-9:preview" },
+        { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+        { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+        { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+      ]);
+      // source_cursor.carry_model is the pre-existing raw resume field (R12);
+      // every fact and dimension table must stay free of out-of-grammar text.
+      for (const table of ["usage_event", "model", "model_token"]) {
+        const text = JSON.stringify(database.prepare(`SELECT * FROM ${table}`).all(),
+          (_key, value) => (value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value));
+        for (const value of outside) assert.equal(text.includes(value), false, `${table} holds out-of-grammar text`);
+        assert.equal(text.includes("K"), false, `${table} holds U+212A`);
+      }
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("UNIFIED_MODEL_EVIDENCE_SQL resolves each disposition", async () => {
+  const { root } = await corpus({
+    "rollout-2026-07-25T00-00-00-sol.jsonl": oneModelRollout("session-sol", "2026-07-25T00:00:00.000Z", "GPT-5.6-SOL"),
+    "rollout-2026-07-25T01-00-00-nova.jsonl": oneModelRollout("session-nova", "2026-07-25T01:00:00.000Z", "Nova-9:preview"),
+    "rollout-2026-07-25T02-00-00-slash.jsonl": oneModelRollout("session-slash", "2026-07-25T02:00:00.000Z", "acme/deploy"),
+    "rollout-2026-07-25T03-00-00-missing.jsonl": oneModelRollout("session-missing", "2026-07-25T03:00:00.000Z", undefined),
+    "rollout-2026-07-25T04-00-00-legacy.jsonl": oneModelRollout("session-legacy", "2026-07-25T04:00:00.000Z", "Legacy-7"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  try {
+    await build(root);
+    const writable = new DatabaseSync(indexFile);
+    try {
+      // A row retained from before parser v24 carries no token.
+      writable.prepare(`UPDATE usage_event SET model_token_id = NULL
+        WHERE observed_at_ms = ?`).run(Date.parse("2026-07-25T04:00:01.000Z"));
+    } finally {
+      writable.close();
+    }
+    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    try {
+      assert.equal(UNIFIED_MODEL_EVIDENCE_JOIN, "LEFT JOIN model_token mt ON mt.id = u.model_token_id");
+      // `model.recognition` is per interned id, so only `recognized` is exact;
+      // the evidence expression depends on nothing else from that column.
+      const rows = database.prepare(`SELECT ${UNIFIED_MODEL_EVIDENCE_SQL} AS evidence,
+          m.model_id AS modelId, mt.disposition AS disposition
+        FROM usage_event u JOIN model m ON m.id = u.model_id
+        ${UNIFIED_MODEL_EVIDENCE_JOIN}
+        ORDER BY u.observed_at_ms`).all().map((row) => ({ ...row }));
+      assert.deepEqual(rows, [
+        // recognized (declared as a case variant) -> the catalog id
+        { evidence: "gpt-5.6-sol", modelId: "gpt-5.6-sol", disposition: "wire_token" },
+        // in-grammar but unreviewed -> the guarded token
+        { evidence: "Nova-9:preview", modelId: "unknown", disposition: "wire_token" },
+        // out of grammar -> the stored dimension, never text
+        { evidence: "unknown", modelId: "unknown", disposition: "out_of_grammar" },
+        // missing declaration -> no token row
+        { evidence: "unknown", modelId: "unknown", disposition: null },
+        // legacy row retained without a token
+        { evidence: "unknown", modelId: "unknown", disposition: null },
+      ]);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("the v12 index migrates additively to v14 and fences v12 access", async () => {
+  const { root } = await corpus({
+    "rollout-2026-07-25T00-00-00-v12.jsonl": oneModelRollout("session-v12", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  try {
+    await build(root);
+    downgradeToSchema12(indexFile);
+    const before = tableSnapshot(indexFile);
+    assert.equal(Object.hasOwn(before, "model_token"), false);
+    assert.equal(Object.hasOwn(before.usage_event[0], "model_token_id"), false);
+
+    const migrated = openLocalUnifiedIndex(indexFile);
+    try {
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 14);
+      assert.deepEqual(migrated.prepare(`SELECT value FROM meta
+        WHERE key LIKE 'compatibility_%' ORDER BY key`).all().map((row) => row.value), ["14", "14", "14"]);
+      assert.equal(migrated.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
+      // A migration never stamps the epoch; only a publication does.
+      assert.equal(readLocalUnifiedIndexModelTokenEpochMeta(migrated), null);
+    } finally {
+      migrated.close();
+    }
+    const after = tableSnapshot(indexFile);
+    assert.deepEqual(after.model_token, []);
+    assert.deepEqual(Object.keys(after).filter((name) => !Object.hasOwn(before, name)), ["model_token"]);
+    for (const [name, rows] of Object.entries(before)) {
+      const expected = name === "usage_event"
+        ? rows.map((row) => ({ ...row, model_token_id: null }))
+        : rows;
+      assert.deepEqual(after[name], expected, name);
+    }
+
+    // The 0.1.28 reader and writer (fixed v12 capability) refuse the v14
+    // index without changing a byte.
+    let legacyReaderSource = await readFile(new URL("../src/local-unified-index.js", import.meta.url), "utf8");
+    let changedConstants = 0;
+    legacyReaderSource = legacyReaderSource.replace(
+      /export const (LOCAL_UNIFIED_INDEX_(?:USER_VERSION|MINIMUM_READER_USER_VERSION|MINIMUM_WRITER_USER_VERSION)) = 14;/gu,
+      (_match, name) => { changedConstants += 1; return `export const ${name} = 12;`; },
+    ).replace('"./platform/index.js"', JSON.stringify(new URL("../src/platform/index.js", import.meta.url).href));
+    assert.equal(changedConstants, 3);
+    const legacyReader = await import(`data:text/javascript;base64,${Buffer.from(legacyReaderSource).toString("base64")}`);
+    const bytesBeforeRefusal = await readFile(indexFile);
+    for (const readOnly of [true, false]) {
+      assert.throws(() => legacyReader.openLocalUnifiedIndex(indexFile, { readOnly }), (error) => {
+        assert.equal(error.code, "local_unified_index_schema_newer");
+        assert.equal(error.compatibility.supportedUserVersion, 12);
+        assert.equal(error.compatibility.requiredUserVersion, 14);
+        assert.equal(error.compatibility.accessMode, readOnly ? "read" : "write");
+        return true;
+      });
+      assert.deepEqual(await readFile(indexFile), bytesBeforeRefusal);
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("parser v24 backfills tokens for present sources and keeps absent-source rows legacy", async () => {
+  const presentName = "rollout-2026-07-25T00-00-00-present-token.jsonl";
+  const absentName = "rollout-2026-07-25T01-00-00-absent-token.jsonl";
+  const { root, sessions } = await corpus({
+    [presentName]: oneModelRollout("session-present-token", "2026-07-25T00:00:00.000Z", "Nova-9:preview"),
+    [absentName]: oneModelRollout("session-absent-token", "2026-07-25T01:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const facts = (database) => database.prepare(`SELECT u.observed_at_ms, m.model_id,
+      p.parser_version, mt.disposition, mt.token
+    FROM usage_event u JOIN model m ON m.id = u.model_id
+    JOIN parser_version p ON p.id = u.parser_version_id
+    LEFT JOIN model_token mt ON mt.id = u.model_token_id
+    ORDER BY u.observed_at_ms`).all().map((row) => ({ ...row }));
+  try {
+    await ingestKc3(root);
+    downgradeToSchema12(indexFile);
+    await rm(epochFile);
+    await rm(join(sessions, absentName));
+    const candidates = epochCandidates("2026-07-25");
+
+    const upgraded = await ingestKc3(root);
+    assert.equal(upgraded.rebuilt, undefined, "v12 keeps the additive staged migration");
+    assert.equal(upgraded.sourcesReparsedForParserVersion, 1);
+    assert.equal(upgraded.totalUsageEvents, 2);
+    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    try {
+      assert.equal(database.prepare("PRAGMA user_version").get().user_version, 14);
+      assert.deepEqual(facts(database).map(({ observed_at_ms: _ignored, ...row }) => row), [
+        { model_id: "unknown", parser_version: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+          disposition: "wire_token", token: "Nova-9:preview" },
+        { model_id: "gpt-5.6-sol", parser_version: "unified-rollout-typed-v20",
+          disposition: null, token: null },
+      ]);
+    } finally {
+      database.close();
+    }
+    // The first v14 publication minted the epoch and only then created the
+    // durable copy.
+    const epoch = publishedEpochMeta(indexFile);
+    assert.ok(candidates.includes(epoch), epoch);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "valid", day: epoch });
+    assert.equal(await readFile(epochFile, "utf8"), canonicalEpochText(epoch));
+
+    const repeated = await ingestKc3(root);
+    assert.equal(repeated.unchanged, true);
+    assert.equal(publishedEpochMeta(indexFile), epoch);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("epoch plan table: carry, restore, mint and refuse exactly as specified", () => {
+  const L = "2026-10-12";
+  const F = "2026-11-01";
+  const valid = (day) => ({ state: "valid", day });
+  const present = (meta, maxObservedDay = "2026-10-11") => ({ state: "present", meta, maxObservedDay });
+  const absentFile = { state: "absent" };
+  const invalidFile = { state: "invalid" };
+  const plan = (file, live) => ({ ...planLocalUnifiedIndexModelTokenEpoch({ file, live }) });
+  const result = (stamp, mint, restoreFile, maxObservedDay) => ({ stamp, mint, restoreFile, maxObservedDay });
+  for (const maxObservedDay of ["2026-10-11", null, "failed"]) {
+    // live meta valid L: always carried, never changed.
+    assert.deepEqual(plan(absentFile, present(valid(L), maxObservedDay)), result(L, false, true, maxObservedDay));
+    assert.deepEqual(plan(valid(L), present(valid(L), maxObservedDay)), result(L, false, false, maxObservedDay));
+    assert.deepEqual(plan(valid(F), present(valid(L), maxObservedDay)), result(L, false, false, maxObservedDay));
+    assert.deepEqual(plan(invalidFile, present(valid(L), maxObservedDay)), result(L, false, false, maxObservedDay));
+    // live meta invalid: nothing stamped (a clone keeps its bytes).
+    for (const file of [absentFile, valid(F), invalidFile]) {
+      assert.deepEqual(plan(file, present({ state: "invalid" }, maxObservedDay)), result(null, false, false, maxObservedDay));
+    }
+    // live meta failed: only a valid file restores (insert only if absent).
+    assert.deepEqual(plan(valid(F), present({ state: "failed" }, maxObservedDay)), result(F, false, false, maxObservedDay));
+    assert.deepEqual(plan(absentFile, present({ state: "failed" }, maxObservedDay)), result(null, false, false, maxObservedDay));
+    assert.deepEqual(plan(invalidFile, present({ state: "failed" }, maxObservedDay)), result(null, false, false, maxObservedDay));
+    // live meta absent.
+    assert.deepEqual(plan(valid(F), present({ state: "absent" }, maxObservedDay)), result(F, false, false, maxObservedDay));
+    assert.deepEqual(plan(invalidFile, present({ state: "absent" }, maxObservedDay)), result(null, false, false, maxObservedDay));
+  }
+  assert.deepEqual(plan(absentFile, present({ state: "absent" }, "2026-10-11")), result(null, true, true, "2026-10-11"));
+  assert.deepEqual(plan(absentFile, present({ state: "absent" }, null)), result(null, true, true, null));
+  // No mint when the latest observed day could not be read.
+  assert.deepEqual(plan(absentFile, present({ state: "absent" }, "failed")), result(null, false, false, "failed"));
+  // No live index.
+  assert.deepEqual(plan(valid(F), { state: "absent" }), result(F, false, false, null));
+  assert.deepEqual(plan(absentFile, { state: "absent" }), result(null, true, true, null));
+  assert.deepEqual(plan(invalidFile, { state: "absent" }), result(null, false, false, null));
+  // Malformed inputs fail toward "no mint": unknown file shapes are invalid,
+  // unknown meta shapes are failed.
+  assert.deepEqual(plan({ state: "valid", day: "2026-02-30" }, { state: "absent" }), result(null, false, false, null));
+  assert.deepEqual(plan(undefined, present(undefined)), result(null, false, false, "2026-10-11"));
+  assert.equal(Object.isFrozen(planLocalUnifiedIndexModelTokenEpoch({ file: absentFile, live: { state: "absent" } })), true);
+
+  // Candidate: the first UTC day strictly after max(today, latest day).
+  const noon = Date.parse("2026-10-11T12:00:00.000Z");
+  assert.equal(localUnifiedIndexModelTokenEpochCandidate({ nowMs: noon, maxObservedDay: null }), "2026-10-12");
+  assert.equal(localUnifiedIndexModelTokenEpochCandidate({ nowMs: noon, maxObservedDay: "2026-07-25" }), "2026-10-12");
+  assert.equal(localUnifiedIndexModelTokenEpochCandidate({ nowMs: noon, maxObservedDay: "2030-01-01" }), "2030-01-02");
+  assert.equal(localUnifiedIndexModelTokenEpochCandidate({
+    nowMs: Date.parse("2026-12-31T23:59:59.999Z"),
+    maxObservedDay: null,
+  }), "2027-01-01");
+  // Clamped: 9999-12-31 keeps every representable day legacy.
+  assert.equal(localUnifiedIndexModelTokenEpochCandidate({ nowMs: noon, maxObservedDay: "9999-12-31" }), "9999-12-31");
+  assert.throws(() => localUnifiedIndexModelTokenEpochCandidate({ nowMs: Number.NaN }), TypeError);
+  assert.throws(() => localUnifiedIndexModelTokenEpochCandidate({ nowMs: noon, maxObservedDay: "failed" }), TypeError);
+  assert.equal(localUnifiedIndexModelTokenEpochStamp({ mint: false, stamp: L }), L);
+  assert.equal(localUnifiedIndexModelTokenEpochStamp({ mint: true, stamp: null, maxObservedDay: "2030-01-01" }, noon), "2030-01-02");
+  assert.equal(localUnifiedIndexModelTokenEpochStamp({ mint: false, stamp: null }), null);
+});
+
+test("epoch evidence reads meta and the latest observed day independently and never throws", () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(database), {
+      state: "present",
+      meta: { state: "absent" },
+      maxObservedDay: null,
+    });
+    database.exec(`
+      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+      CREATE TABLE usage_event(observed_at_ms INTEGER NOT NULL) STRICT;
+      CREATE TABLE quota_observation(observed_at_ms INTEGER NOT NULL) STRICT;
+    `);
+    database.prepare("INSERT INTO usage_event VALUES (?)").run(Date.parse("2026-07-25T23:59:59.999Z"));
+    database.prepare("INSERT INTO quota_observation VALUES (?)").run(Date.parse("2026-07-26T00:00:00.000Z"));
+    // quota_occurrence is missing: it counts as no rows.
+    assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(database), {
+      state: "present",
+      meta: { state: "absent" },
+      maxObservedDay: "2026-07-26",
+    });
+    database.prepare("INSERT INTO meta VALUES (?, ?)").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY, "2026-10-12");
+    assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(database).meta, { state: "valid", day: "2026-10-12" });
+    database.prepare("UPDATE meta SET value = ? WHERE key = ?").run("2026-02-30", LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+    assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(database).meta, { state: "invalid" });
+    // Far-future evidence is clamped to the last representable day.
+    database.prepare("INSERT INTO usage_event VALUES (?)").run(Date.parse("9999-12-31T00:00:00.000Z") + 10 * 86_400_000);
+    assert.equal(readLocalUnifiedIndexModelTokenEpochEvidence(database).maxObservedDay, "9999-12-31");
+  } finally {
+    database.close();
+  }
+  const stub = ({ failMeta = false, failMax = false } = {}) => ({
+    prepare(sql) {
+      if (failMeta && /FROM meta\b/u.test(sql)) throw new Error("synthetic meta failure");
+      if (failMax && /MAX\(observed_at_ms\)/u.test(sql)) throw new Error("synthetic max failure");
+      return {
+        get() {
+          if (/sqlite_master/u.test(sql)) return { present: 1 };
+          if (/FROM meta\b/u.test(sql)) return { value: "2026-10-12" };
+          return { value: Date.parse("2026-07-25T00:00:00.000Z") };
+        },
+      };
+    },
+  });
+  assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(stub({ failMeta: true })), {
+    state: "present",
+    meta: { state: "failed" },
+    maxObservedDay: "2026-07-25",
+  });
+  assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence(stub({ failMax: true })), {
+    state: "present",
+    meta: { state: "valid", day: "2026-10-12" },
+    maxObservedDay: "failed",
+  });
+  assert.deepEqual(readLocalUnifiedIndexModelTokenEpochEvidence({ prepare() { throw new Error("closed"); } }), {
+    state: "present",
+    meta: { state: "failed" },
+    maxObservedDay: "failed",
+  });
+});
+
+test("epoch file creation is atomic, owner-only and never rewrites", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-epoch-create-"));
+  const outside = await mkdtemp(join(tmpdir(), "unified-index-epoch-outside-"));
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  try {
+    assert.equal(defaultLocalUnifiedIndexModelTokenEpochPath(join(root, "salt")), epochFile);
+    assert.equal(
+      localUnifiedIndexModelTokenEpochFileBytes("2026-10-12").toString("utf8"),
+      canonicalEpochText("2026-10-12"),
+    );
+    // Abandoned temps are removed; a symlink or a non-matching name is not.
+    const abandoned = join(root, `.${MODEL_TOKEN_EPOCH_FILE}.0123456789abcdef.tmp`);
+    await writeFile(abandoned, "torn", { mode: 0o600 });
+    const decoyTarget = join(outside, "target");
+    await writeFile(decoyTarget, "outside", { mode: 0o600 });
+    const decoyLink = join(root, `.${MODEL_TOKEN_EPOCH_FILE}.fedcba9876543210.tmp`);
+    await symlink(decoyTarget, decoyLink);
+    const unrelated = join(root, `.${MODEL_TOKEN_EPOCH_FILE}.unrelated.tmp`);
+    await writeFile(unrelated, "unrelated", { mode: 0o600 });
+
+    assert.equal(await createLocalUnifiedIndexModelTokenEpochFile(epochFile, "2026-10-12"), "created");
+    assert.equal(await readFile(epochFile, "utf8"), canonicalEpochText("2026-10-12"));
+    const created = await lstat(epochFile);
+    assert.equal(created.mode & 0o777, 0o600);
+    assert.equal(created.nlink, 1);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "valid", day: "2026-10-12" });
+    assert.deepEqual((await readdir(root)).sort(), [
+      `.${MODEL_TOKEN_EPOCH_FILE}.fedcba9876543210.tmp`,
+      `.${MODEL_TOKEN_EPOCH_FILE}.unrelated.tmp`,
+      MODEL_TOKEN_EPOCH_FILE,
+    ].sort());
+    assert.equal((await lstat(decoyLink)).isSymbolicLink(), true);
+    assert.equal(await readFile(decoyTarget, "utf8"), "outside");
+
+    // Never rewritten: a second creation reports `exists` and changes nothing.
+    const before = await lstat(epochFile);
+    assert.equal(await createLocalUnifiedIndexModelTokenEpochFile(epochFile, "2026-10-13"), "exists");
+    assert.equal(await readFile(epochFile, "utf8"), canonicalEpochText("2026-10-12"));
+    const after = await lstat(epochFile);
+    assert.deepEqual([after.ino, after.mtimeMs, after.nlink], [before.ino, before.mtimeMs, 1]);
+    assert.equal((await readdir(root)).filter((name) => /^\.local-unified-index-model-token-epoch-v1\.[0-9a-f]{16}\.tmp$/u.test(name)
+      && name !== `.${MODEL_TOKEN_EPOCH_FILE}.fedcba9876543210.tmp`).length, 0);
+
+    // A symlink at the final path is never followed or replaced.
+    const linkedRoot = await mkdtemp(join(tmpdir(), "unified-index-epoch-linked-"));
+    try {
+      const linkedEpoch = join(linkedRoot, MODEL_TOKEN_EPOCH_FILE);
+      await symlink(decoyTarget, linkedEpoch);
+      assert.equal(await createLocalUnifiedIndexModelTokenEpochFile(linkedEpoch, "2026-10-12"), "exists");
+      assert.equal((await lstat(linkedEpoch)).isSymbolicLink(), true);
+      assert.equal(await readFile(decoyTarget, "utf8"), "outside");
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(linkedEpoch), { state: "invalid" });
+    } finally {
+      await rm(linkedRoot, { recursive: true });
+    }
+    // An unwritable directory fails without throwing and leaves nothing.
+    if (CAN_DENY_DIRECTORY_WRITES) {
+      const lockedRoot = await mkdtemp(join(tmpdir(), "unified-index-epoch-locked-"));
+      try {
+        await chmod(lockedRoot, 0o500);
+        assert.equal(await createLocalUnifiedIndexModelTokenEpochFile(join(lockedRoot, MODEL_TOKEN_EPOCH_FILE), "2026-10-12"), "failed");
+        await chmod(lockedRoot, 0o700);
+        assert.deepEqual(await readdir(lockedRoot), []);
+      } finally {
+        await chmod(lockedRoot, 0o700);
+        await rm(lockedRoot, { recursive: true });
+      }
+    }
+    await assert.rejects(createLocalUnifiedIndexModelTokenEpochFile(epochFile, "2026-02-30"), TypeError);
+  } finally {
+    await rm(root, { recursive: true });
+    await rm(outside, { recursive: true });
+  }
+});
+
+test("epoch inspection refuses torn, foreign or unsafe files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-epoch-inspect-"));
+  try {
+    const path = (name) => join(root, name);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("absent")), { state: "absent" });
+    await writeFile(path("valid"), canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("valid")), { state: "valid", day: "2026-10-12" });
+    const invalidContents = {
+      empty: "",
+      extraKey: `${JSON.stringify({ passThroughFromDay: "2026-10-12", schemaVersion: LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION, extra: 1 })}\n`,
+      noNewline: canonicalEpochText("2026-10-12").trimEnd(),
+      reordered: `${JSON.stringify({ schemaVersion: LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION, passThroughFromDay: "2026-10-12" })}\n`,
+      pretty: `${JSON.stringify({ passThroughFromDay: "2026-10-12", schemaVersion: LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_SCHEMA_VERSION }, null, 2)}\n`,
+      impossibleDay: canonicalEpochText("2026-02-30"),
+      foreignSchema: `${JSON.stringify({ passThroughFromDay: "2026-10-12", schemaVersion: "other-v1" })}\n`,
+      notJson: "2026-10-12\n",
+      oversized: `${canonicalEpochText("2026-10-12")}${" ".repeat(300)}`,
+    };
+    for (const [name, contents] of Object.entries(invalidContents)) {
+      await writeFile(path(name), contents, { mode: 0o600 });
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path(name)), { state: "invalid" }, name);
+    }
+    await writeFile(path("shared"), canonicalEpochText("2026-10-12"), { mode: 0o644 });
+    await chmod(path("shared"), 0o644);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("shared")), { state: "invalid" });
+    await symlink(path("valid"), path("symlinked"));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("symlinked")), { state: "invalid" });
+    await writeFile(path("linked"), canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    await link(path("linked"), path("second-link"));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("linked")), { state: "invalid" });
+    await mkdir(path("directory"), { mode: 0o700 });
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("directory")), { state: "invalid" });
+    if (process.platform !== "win32") {
+      const fifo = spawnSync("mkfifo", ["-m", "600", path("fifo")]);
+      assert.equal(fifo.status, 0);
+      // Opened non-blocking: a FIFO with no writer is refused, never awaited.
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(path("fifo")), { state: "invalid" });
+    }
+    for (const bad of [null, undefined, "", "a\u0000b", 7]) {
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(bad), { state: "invalid" });
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("the contribution epoch authority fails closed with closed reasons", async () => {
+  const { root } = await corpus({
+    "rollout-2026-07-25T00-00-00-authority.jsonl": oneModelRollout("session-authority", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const authority = async () => {
+    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    try {
+      return await readLocalUnifiedIndexModelTokenEpochAuthority({ database, epochFile });
+    } finally {
+      database.close();
+    }
+  };
+  const refused = (reason, retryable) => (error) => {
+    assert.equal(error.code, "local_unified_index_model_token_epoch_unavailable");
+    assert.equal(error.reason, reason);
+    assert.equal(error.retryable, retryable);
+    return true;
+  };
+  try {
+    await ingestKc3(root);
+    const epoch = publishedEpochMeta(indexFile);
+    assert.equal(await authority(), epoch);
+    // A missing file is restored by the next ingest; meta stays authoritative.
+    await rm(epochFile);
+    assert.equal(await authority(), epoch);
+    await writeFile(epochFile, canonicalEpochText("2031-01-01"), { mode: 0o600 });
+    await assert.rejects(authority(), refused("file_conflict", false));
+    await writeFile(epochFile, "", { mode: 0o600 });
+    await assert.rejects(authority(), refused("file_invalid", false));
+    await rm(epochFile);
+    const writable = new DatabaseSync(indexFile);
+    try {
+      writable.prepare("UPDATE meta SET value = 'not-a-day' WHERE key = ?").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+    } finally {
+      writable.close();
+    }
+    await assert.rejects(authority(), refused("meta_invalid", false));
+    const removed = new DatabaseSync(indexFile);
+    try {
+      removed.prepare("DELETE FROM meta WHERE key = ?").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+    } finally {
+      removed.close();
+    }
+    await assert.rejects(authority(), refused("meta_missing", true));
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("ingest publishes despite every epoch fault and never changes the file", async () => {
+  for (const fault of ["torn", "conflict", "malformed_meta"]) {
+    const { root, sessions } = await corpus({
+      "rollout-2026-07-25T00-00-00-fault.jsonl": oneModelRollout("session-fault", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+    });
+    const indexFile = join(root, "index.sqlite");
+    const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+    try {
+      await ingestKc3(root);
+      const epoch = publishedEpochMeta(indexFile);
+      if (fault === "torn") await writeFile(epochFile, "", { mode: 0o600 });
+      if (fault === "conflict") await writeFile(epochFile, canonicalEpochText("2031-01-01"), { mode: 0o600 });
+      if (fault === "malformed_meta") {
+        const writable = new DatabaseSync(indexFile);
+        try {
+          writable.prepare("UPDATE meta SET value = 'not-a-day' WHERE key = ?").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY);
+        } finally {
+          writable.close();
+        }
+      }
+      const fileBefore = await readFile(epochFile);
+      const generationBefore = currentGenerationId(indexFile);
+      await writeFile(join(sessions, "rollout-2026-07-25T01-00-00-fault-next.jsonl"),
+        `${oneModelRollout("session-fault-next", "2026-07-25T01:00:00.000Z", "Nova-9:preview").join("\n")}\n`);
+      const staged = await ingestKc3(root);
+      assert.equal(staged.status, "ingested", fault);
+      assert.notEqual(staged.unchanged, true, fault);
+      assert.equal(staged.totalUsageEvents, 2, fault);
+      assert.ok(currentGenerationId(indexFile) > generationBefore, fault);
+      const unchanged = await ingestKc3(root);
+      assert.equal(unchanged.status, "ingested", fault);
+      assert.deepEqual(await readFile(epochFile), fileBefore, fault);
+      assert.equal(publishedEpochMeta(indexFile), fault === "malformed_meta" ? "not-a-day" : epoch, fault);
+    } finally {
+      await rm(root, { recursive: true });
+    }
+  }
+});
+
+test("first v14 publication mints once and creates the file only after publication", async () => {
+  const { root, sessions } = await corpus({
+    "rollout-2026-07-25T00-00-00-mint.jsonl": oneModelRollout("session-mint", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const stateDirectory = join(root, "state");
+  const secretFile = join(stateDirectory, "salt");
+  const indexFile = join(root, "index.sqlite");
+  const epochFile = join(stateDirectory, MODEL_TOKEN_EPOCH_FILE);
+  const ingest = () => ingestKc3(root, { secretFile });
+  const lockFile = defaultLocalUnifiedIndexRecoveryLockPath(indexFile);
+  try {
+    // A crash before publication leaves neither an index nor an epoch file.
+    await writeFile(lockFile, "synthetic recovery lock", { mode: 0o600 });
+    await assert.rejects(ingest(), { code: "local_unified_index_recovery_in_progress" });
+    await rm(lockFile);
+    await assert.rejects(lstat(indexFile), { code: "ENOENT" });
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "absent" });
+
+    // A failure between publication and file creation leaves meta as the only
+    // copy: the publication itself succeeds. Where a directory mode cannot
+    // deny creation, the same state is reached by removing the new file.
+    const candidates = epochCandidates(null);
+    let published;
+    if (CAN_DENY_DIRECTORY_WRITES) {
+      await chmod(stateDirectory, 0o500);
+      try {
+        published = await ingest();
+      } finally {
+        await chmod(stateDirectory, 0o700);
+      }
+    } else {
+      published = await ingest();
+      await rm(epochFile);
+    }
+    assert.equal(published.status, "ingested");
+    const epoch = publishedEpochMeta(indexFile);
+    assert.ok(candidates.includes(epoch), epoch);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "absent" });
+
+    // The unchanged fast path restores the durable copy from meta.
+    const fast = await ingest();
+    assert.equal(fast.unchanged, true);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "valid", day: epoch });
+
+    // So does the staged path, and neither ever mints again.
+    await rm(epochFile);
+    await writeFile(join(sessions, "rollout-2026-07-25T01-00-00-mint-next.jsonl"),
+      `${oneModelRollout("session-mint-next", "2026-07-25T01:00:00.000Z", "gpt-5.6-sol").join("\n")}\n`);
+    const staged = await ingest();
+    assert.notEqual(staged.unchanged, true);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "valid", day: epoch });
+    assert.equal(publishedEpochMeta(indexFile), epoch);
+  } finally {
+    await chmod(stateDirectory, 0o700).catch(() => {});
+    await rm(root, { recursive: true });
+  }
+});
+
+test("every published generation carries the epoch across incremental, fast and cold paths", async () => {
+  const { root, sessions } = await corpus({
+    "rollout-2026-07-25T00-00-00-carry.jsonl": oneModelRollout("session-carry", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  // A distinctive held value proves carriage: a fresh mint would be tomorrow.
+  const held = "2031-01-01";
+  try {
+    await writeFile(epochFile, canonicalEpochText(held), { mode: 0o600 });
+    const first = await ingestKc3(root);
+    assert.equal(first.status, "ingested");
+    assert.equal(publishedEpochMeta(indexFile), held);
+    const fileBytes = await readFile(epochFile);
+
+    await writeFile(join(sessions, "rollout-2026-07-25T01-00-00-carry-next.jsonl"),
+      `${oneModelRollout("session-carry-next", "2026-07-25T01:00:00.000Z", "gpt-5.6-sol").join("\n")}\n`);
+    const incremental = await ingestKc3(root);
+    assert.notEqual(incremental.unchanged, true);
+    assert.equal(publishedEpochMeta(indexFile), held);
+
+    const fast = await ingestKc3(root);
+    assert.equal(fast.unchanged, true);
+    assert.equal(publishedEpochMeta(indexFile), held);
+
+    const cold = await ingestKc3(root, { contractVersion: "usage-event-v0.2-kc3-synthetic" });
+    assert.equal(cold.rebuilt, true);
+    assert.equal(cold.rebuildReason, "contract_changed");
+    assert.equal(publishedEpochMeta(indexFile), held);
+
+    // A cold rebuild with no live index stamps the durable file's value.
+    await rm(indexFile);
+    const missing = await ingestKc3(root, { coldRebuildIfMissing: true });
+    assert.equal(missing.rebuilt, true);
+    assert.equal(missing.rebuildReason, "missing_index");
+    assert.equal(publishedEpochMeta(indexFile), held);
+    assert.deepEqual(await readFile(epochFile), fileBytes);
+
+    // And a direct rebuild over a live index carries its meta even when the
+    // durable copy is gone, then restores the copy.
+    await rm(epochFile);
+    await build(root);
+    assert.equal(publishedEpochMeta(indexFile), held);
+    assert.deepEqual(await readFile(epochFile), fileBytes);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+// Inherited (parent-model fallback) rows: the model dimension keeps the
+// resolver's reviewed id exactly as before parser v24, while the token is the
+// parent's own declared name under the same guard as a direct row.
+const INHERITED_DECLARATIONS = [
+  {
+    declared: "Nova-9:preview",
+    parent: { model_id: "unknown", recognition: "unrecognized", disposition: "wire_token", token: "Nova-9:preview" },
+    child: { model_id: "unknown", recognition: "unrecognized", disposition: "wire_token", token: "Nova-9:preview" },
+  },
+  {
+    declared: "GPT-5.6-SOL",
+    parent: { model_id: "gpt-5.6-sol", recognition: "recognized", disposition: "wire_token", token: "GPT-5.6-SOL" },
+    child: { model_id: "gpt-5.6-sol", recognition: "recognized", disposition: "wire_token", token: "GPT-5.6-SOL" },
+  },
+  {
+    declared: "acme/deploy",
+    parent: { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+    child: { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+  },
+  {
+    // U+212A: the guard refuses the name for both rows. The inherited row's
+    // model dimension keeps the resolver's pre-v24 reviewed id.
+    declared: "gpt-5.3-codex-sparK",
+    parent: { model_id: "unknown", recognition: "unrecognized", disposition: "out_of_grammar", token: "" },
+    child: { model_id: "gpt-5.3-codex-spark", recognition: "recognized", disposition: "out_of_grammar", token: "" },
+  },
+];
+
+for (const pipeline of ["serial rebuild", "worker rebuild", "incremental new child", "incremental resume"]) {
+  test(`inherited rows keep the parent's guarded declared name: ${pipeline}`, async () => {
+    for (const { declared, parent, child } of INHERITED_DECLARATIONS) {
+      const label = `${pipeline} ${JSON.stringify(declared)}`;
+      const parentName = canonicalRolloutName("2026-07-25T00-00-00", THREAD_ONE);
+      const childName = canonicalRolloutName("2026-07-25T01-00-00", THREAD_TWO);
+      const parentLines = [
+        sessionMeta(THREAD_ONE),
+        turnContext("2026-07-25T00:00:00.000Z", declared),
+        tokenCount("2026-07-25T00:00:01.000Z", usage(100, 10), usage(100, 10)),
+      ];
+      // A paginated reset child with no model declaration of its own.
+      const childLines = [
+        paginatedResetSessionMeta(THREAD_TWO, { parentId: THREAD_ONE }),
+        tokenCount("2026-07-25T01:00:01.000Z", usage(50, 5), usage(50, 5)),
+      ];
+      const childNext = tokenCount("2026-07-25T01:00:02.000Z", usage(80, 8), usage(30, 3));
+      const incremental = pipeline.startsWith("incremental ");
+      const { root, sessions } = await corpus({
+        [parentName]: parentLines,
+        ...(pipeline === "incremental new child" ? {} : { [childName]: childLines }),
+      });
+      const indexFile = join(root, "index.sqlite");
+      try {
+        if (pipeline === "serial rebuild") await build(root, { workerCount: 1 });
+        if (pipeline === "worker rebuild") await build(root, { workerCount: 2 });
+        if (incremental) {
+          await ingestKc3(root);
+          if (pipeline === "incremental new child") {
+            await writeFile(join(sessions, childName), `${[...childLines, childNext].join("\n")}\n`);
+          } else {
+            await appendFile(join(sessions, childName), `${childNext}\n`);
+          }
+          const next = await ingestKc3(root);
+          assert.equal(next.status, "ingested", label);
+          assert.equal(next.rebuilt, undefined, label);
+          assert.notEqual(next.unchanged, true, label);
+        }
+        const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+        try {
+          const rows = database.prepare(`SELECT u.observed_at_ms, m.model_id, m.recognition,
+              mt.disposition, mt.token, p.parser_version
+            FROM usage_event u JOIN model m ON m.id = u.model_id
+            JOIN parser_version p ON p.id = u.parser_version_id
+            ${UNIFIED_MODEL_EVIDENCE_JOIN}
+            ORDER BY u.observed_at_ms`).all().map(({ observed_at_ms: _ignored, ...row }) => ({ ...row }));
+          const inherited = { ...child, parser_version: `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-parent-model` };
+          assert.deepEqual(rows, [
+            { ...parent, parser_version: LOCAL_UNIFIED_INDEX_PARSER_VERSION },
+            inherited,
+            ...(pipeline === "serial rebuild" || pipeline === "worker rebuild" ? [] : [inherited]),
+          ], label);
+          for (const table of ["usage_event", "model", "model_token"]) {
+            const text = JSON.stringify(database.prepare(`SELECT * FROM ${table}`).all(),
+              (_key, value) => (value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value));
+            assert.equal(text.includes("acme/deploy"), false, `${label} ${table}`);
+            assert.equal(text.includes("K"), false, `${label} ${table}`);
+          }
+        } finally {
+          database.close();
+        }
+      } finally {
+        await rm(root, { recursive: true });
+      }
+    }
+  });
+}
+
+const MODEL_TOKEN_EPOCH_TEMP_NAME = /^\.local-unified-index-model-token-epoch-v1\.[0-9a-f]{16}\.tmp$/u;
+
+async function modelTokenEpochTemps(directory) {
+  return (await readdir(directory)).filter((name) => MODEL_TOKEN_EPOCH_TEMP_NAME.test(name));
+}
+
+// Run the real creation in a child process that dies by SIGKILL exactly when
+// it reaches the temp unlink, i.e. after link(temp, final). Deterministic: the
+// kill point is the unlink call, never a timer.
+function killModelTokenEpochCreatorAfterLink(epochFile, day) {
+  const script = `
+    import fsp from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const [epochFile, day, moduleUrl] = process.argv.slice(1);
+    fsp.unlink = async () => {
+      process.kill(process.pid, "SIGKILL");
+      await new Promise(() => {});
+    };
+    syncBuiltinESMExports();
+    const { createLocalUnifiedIndexModelTokenEpochFile } = await import(moduleUrl);
+    await createLocalUnifiedIndexModelTokenEpochFile(epochFile, day);
+    process.exit(3);
+  `;
+  const result = spawnSync(process.execPath, [
+    "--input-type=module", "-e", script, epochFile, day,
+    new URL("../src/local-unified-index.js", import.meta.url).href,
+  ], { encoding: "utf8" });
+  assert.equal(result.signal, "SIGKILL", result.stderr);
+}
+
+// Temporarily observe FileHandle#stat to replay a concurrent creator's step
+// at an exact point of an inspection.
+async function withFileHandleStatHook(hook, run) {
+  const probeRoot = await mkdtemp(join(tmpdir(), "unified-index-stat-hook-"));
+  const probeFile = join(probeRoot, "probe");
+  await writeFile(probeFile, "probe");
+  const probe = await open(probeFile, "r");
+  const prototype = Object.getPrototypeOf(probe);
+  await probe.close();
+  await rm(probeRoot, { recursive: true });
+  const original = prototype.stat;
+  let calls = 0;
+  prototype.stat = async function hookedStat(...args) {
+    const result = await original.apply(this, args);
+    calls += 1;
+    await hook(calls);
+    return result;
+  };
+  try {
+    return { result: await run(), calls: () => calls };
+  } finally {
+    prototype.stat = original;
+  }
+}
+
+test("a creator killed between link and unlink leaves a valid epoch file the next writer heals", async () => {
+  const { root, sessions } = await corpus({
+    "rollout-2026-07-25T00-00-00-crash.jsonl": oneModelRollout("session-crash", "2026-07-25T00:00:00.000Z", "gpt-5.6-sol"),
+  });
+  const indexFile = join(root, "index.sqlite");
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const authority = async () => {
+    const database = openLocalUnifiedIndex(indexFile, { readOnly: true });
+    try {
+      return await readLocalUnifiedIndexModelTokenEpochAuthority({ database, epochFile });
+    } finally {
+      database.close();
+    }
+  };
+  try {
+    await ingestKc3(root);
+    const epoch = publishedEpochMeta(indexFile);
+    for (const writer of ["fast ingest", "staged ingest", "rebuild"]) {
+      await rm(epochFile);
+      killModelTokenEpochCreatorAfterLink(epochFile, epoch);
+      const temps = await modelTokenEpochTemps(root);
+      assert.equal(temps.length, 1, writer);
+      const crashed = await lstat(epochFile);
+      assert.equal(crashed.nlink, 2, writer);
+      assert.equal((await lstat(join(root, temps[0]))).ino, crashed.ino, writer);
+      // The published value, never a terminal refusal.
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), { state: "valid", day: epoch }, writer);
+      assert.equal(await authority(), epoch, writer);
+
+      // Every writer removes the creation temp before it inspects the file.
+      if (writer === "fast ingest") {
+        assert.equal((await ingestKc3(root)).unchanged, true);
+      } else if (writer === "staged ingest") {
+        await writeFile(join(sessions, "rollout-2026-07-25T01-00-00-crash-next.jsonl"),
+          `${oneModelRollout("session-crash-next", "2026-07-25T01:00:00.000Z", "gpt-5.6-sol").join("\n")}\n`);
+        assert.notEqual((await ingestKc3(root)).unchanged, true);
+      } else {
+        assert.equal((await build(root)).status, "built");
+      }
+      assert.deepEqual(await modelTokenEpochTemps(root), [], writer);
+      const healed = await lstat(epochFile);
+      assert.deepEqual([healed.nlink, healed.ino], [1, crashed.ino], writer);
+      assert.equal(await readFile(epochFile, "utf8"), canonicalEpochText(epoch), writer);
+      assert.equal(publishedEpochMeta(indexFile), epoch, writer);
+      assert.equal(await authority(), epoch, writer);
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("only a creator's own temp name is an admissible extra epoch link", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-epoch-links-"));
+  const other = await mkdtemp(join(tmpdir(), "unified-index-epoch-links-other-"));
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const tempName = `.${MODEL_TOKEN_EPOCH_FILE}.0123456789abcdef.tmp`;
+  const valid = { state: "valid", day: "2026-10-12" };
+  const invalid = { state: "invalid" };
+  try {
+    await writeFile(epochFile, canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    // Same directory, temp pattern, same inode: admissible.
+    await link(epochFile, join(root, tempName));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), valid);
+    // A further foreign link is not.
+    await link(epochFile, join(root, "foreign-link"));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), invalid);
+    await rm(join(root, "foreign-link"));
+    await rm(join(root, tempName));
+    // A temp-pattern name in another directory is foreign.
+    await link(epochFile, join(other, tempName));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), invalid);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(epochFile), invalid);
+    assert.equal((await lstat(join(other, tempName))).nlink, 2);
+    await rm(join(other, tempName));
+    // A temp-pattern symlink or a separate abandoned temp never excuses a
+    // foreign link, and the writer-side clean-up leaves the foreign link.
+    await link(epochFile, join(root, "foreign-link"));
+    await symlink(epochFile, join(root, tempName));
+    const abandoned = `.${MODEL_TOKEN_EPOCH_FILE}.fedcba9876543210.tmp`;
+    await writeFile(join(root, abandoned), canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFile(epochFile), invalid);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(epochFile), invalid);
+    assert.equal((await lstat(join(root, tempName))).isSymbolicLink(), true);
+    await assert.rejects(lstat(join(root, abandoned)), { code: "ENOENT" });
+    assert.equal((await lstat(epochFile)).nlink, 2);
+    await rm(join(root, "foreign-link"));
+    await rm(join(root, tempName));
+    // The writer-side inspection heals the admissible state.
+    await link(epochFile, join(root, tempName));
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(epochFile), valid);
+    assert.deepEqual(await readdir(root), [MODEL_TOKEN_EPOCH_FILE]);
+    assert.equal((await lstat(epochFile)).nlink, 1);
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(join(root, "absent")), { state: "absent" });
+    assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite("a\u0000b"), invalid);
+    // No clean-up runs through an unsafe (group-writable) directory.
+    if (process.platform !== "win32") {
+      const shared = join(other, "shared");
+      await mkdir(shared, { mode: 0o700 });
+      await chmod(shared, 0o770);
+      await writeFile(join(shared, abandoned), "abandoned", { mode: 0o600 });
+      assert.deepEqual(await inspectLocalUnifiedIndexModelTokenEpochFileForWrite(join(shared, MODEL_TOKEN_EPOCH_FILE)), invalid);
+      assert.equal(await readFile(join(shared, abandoned), "utf8"), "abandoned");
+    }
+  } finally {
+    await rm(root, { recursive: true });
+    await rm(other, { recursive: true });
+  }
+});
+
+test("an epoch read racing a creator or a removal re-inspects once instead of refusing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-epoch-race-"));
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const temp = join(root, `.${MODEL_TOKEN_EPOCH_FILE}.0123456789abcdef.tmp`);
+  const valid = { state: "valid", day: "2026-10-12" };
+  const linkedState = async () => {
+    await rm(epochFile, { force: true });
+    await rm(temp, { force: true });
+    await writeFile(temp, canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    await link(temp, epochFile);
+  };
+  try {
+    // The creator unlinks its temp while the file is being read (the link
+    // count, and with it ctime, changes between the two stats).
+    await linkedState();
+    const duringRead = await withFileHandleStatHook(async (call) => {
+      if (call === 1) await unlink(temp);
+    }, () => inspectLocalUnifiedIndexModelTokenEpochFile(epochFile));
+    assert.deepEqual(duringRead.result, valid);
+    assert.ok(duringRead.calls() >= 3, "a second inspection ran");
+
+    // The creator unlinks its temp after the read, before the temp is found.
+    await linkedState();
+    const beforeScan = await withFileHandleStatHook(async (call) => {
+      if (call === 2) await unlink(temp);
+    }, () => inspectLocalUnifiedIndexModelTokenEpochFile(epochFile));
+    assert.deepEqual(beforeScan.result, valid);
+
+    // The file is removed while it is read: the second look reports absence.
+    await linkedState();
+    await unlink(temp);
+    const removed = await withFileHandleStatHook(async (call) => {
+      if (call === 1) await unlink(epochFile);
+    }, () => inspectLocalUnifiedIndexModelTokenEpochFile(epochFile));
+    assert.deepEqual(removed.result, { state: "absent" });
+
+    // The re-inspection is bounded: a link count that keeps changing is refused.
+    await writeFile(epochFile, canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    let extra = 0;
+    const unstable = await withFileHandleStatHook(async (call) => {
+      if (call % 2 === 1) {
+        extra += 1;
+        await link(epochFile, join(root, `foreign-${extra}`));
+      }
+    }, () => inspectLocalUnifiedIndexModelTokenEpochFile(epochFile));
+    assert.deepEqual(unstable.result, { state: "invalid" });
+    assert.equal(extra, 2);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("authority reads during a creation never see a non-retryable refusal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unified-index-epoch-concurrent-"));
+  const epochFile = join(root, MODEL_TOKEN_EPOCH_FILE);
+  const temp = join(root, `.${MODEL_TOKEN_EPOCH_FILE}.0123456789abcdef.tmp`);
+  const database = new DatabaseSync(":memory:");
+  database.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT");
+  database.prepare("INSERT INTO meta VALUES (?, ?)").run(LOCAL_UNIFIED_INDEX_MODEL_TOKEN_EPOCH_META_KEY, "2026-10-12");
+  const authority = () => readLocalUnifiedIndexModelTokenEpochAuthority({ database, epochFile });
+  try {
+    // Each state a creation passes through, in order.
+    await writeFile(temp, canonicalEpochText("2026-10-12"), { mode: 0o600 });
+    assert.equal(await authority(), "2026-10-12", "temp written, not linked");
+    await link(temp, epochFile);
+    assert.equal(await authority(), "2026-10-12", "linked, temp not yet removed");
+    await unlink(temp);
+    assert.equal(await authority(), "2026-10-12", "temp removed");
+
+    // The real creation interleaved with reads in one process.
+    const refusals = [];
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await rm(epochFile, { force: true });
+      const reads = Array.from({ length: 6 }, () => authority().catch((error) => {
+        refusals.push(`${error.reason}/${error.retryable}`);
+      }));
+      assert.equal(await createLocalUnifiedIndexModelTokenEpochFile(epochFile, "2026-10-12"), "created");
+      await Promise.all(reads);
+    }
+    assert.deepEqual(refusals, []);
+    assert.deepEqual(await modelTokenEpochTemps(root), []);
+  } finally {
+    database.close();
     await rm(root, { recursive: true });
   }
 });
