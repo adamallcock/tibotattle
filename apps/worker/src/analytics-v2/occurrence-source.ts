@@ -41,6 +41,7 @@
 
 import {
   canonicalTelemetryV11Json,
+  REVIEWED_CODEX_MODEL_IDS,
   type TelemetryV11Attribution,
   type TelemetryV12Record,
 } from "@app-usagemonitor/telemetry-contract";
@@ -1488,6 +1489,27 @@ function addCandidates(target: Map<number, Map<string, Candidate>>, rows: readon
   }
 }
 
+const reviewedCodexModels: ReadonlySet<string> = new Set(REVIEWED_CODEX_MODEL_IDS);
+
+// Apply catalog knowledge after reconciliation. Distinct raw observations
+// must still conflict, even when neither can be named on the public site.
+// The private source bytes stay available for a later catalog replay.
+function publicUsageRecord(row: EffectiveUsageOccurrence): string | null {
+  const json = row.analyticalRecordJson;
+  if (json === null || row.status !== "compatible" || !row.sourceFormats.includes("v12")
+      || !json.includes('"provider":"unknown"')) return json;
+  const record = JSON.parse(json) as Record<string, unknown>;
+  if (record.provider !== "unknown" || record.modelId === "unknown") return json;
+  const model = typeof record.modelId === "string" ? record.modelId.toLowerCase() : "";
+  if (reviewedCodexModels.has(model)) {
+    record.provider = "openai_codex";
+    record.modelId = model;
+  } else {
+    record.modelId = "unknown";
+  }
+  return canonicalTelemetryV11Json(record);
+}
+
 function usageRow(row: EffectiveUsageOccurrence): EffectiveTelemetryOccurrence {
   // d43c8f92 readEffectiveTelemetryOwnerDayPage's usage mapping.
   return Object.freeze({
@@ -1496,7 +1518,7 @@ function usageRow(row: EffectiveUsageOccurrence): EffectiveTelemetryOccurrence {
     eventTime: row.eventTime, eventTimeConflict: row.eventTimeConflict,
     status: row.status === "compatible" ? "compatible" as const : "conflict" as const,
     sourceCount: row.sourceCount, sourceFormats: row.sourceFormats, sourceRowIds: row.sourceRowIds,
-    sourceRecordKeys: row.sourceRecordKeys, recordJson: row.analyticalRecordJson,
+    sourceRecordKeys: row.sourceRecordKeys, recordJson: publicUsageRecord(row),
   });
 }
 

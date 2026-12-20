@@ -668,6 +668,7 @@ interface V12OwnerRow {
   participant_id: string;
   device_credential_id: string;
   owner_expires_at: Date | string;
+  grant_at: Date | string;
 }
 
 interface V12GrantDbRow {
@@ -719,8 +720,8 @@ export async function grantPostgresTelemetryV12AccountlessAuthorization(
   request: TelemetryV12AccountlessAuthorizationRequest,
   options: PostgresAccountlessOptions = {},
 ): Promise<void> {
-  const nowEpoch = options.nowEpoch ?? Date.now();
-  validNow(nowEpoch);
+  const fixedEpoch = options.nowEpoch;
+  if (fixedEpoch !== undefined) validNow(fixedEpoch);
   const parsed = parseTelemetryV12AccountlessAuthorizationRequest(request);
   const schema = schemaName(options);
   try {
@@ -732,10 +733,15 @@ export async function grantPostgresTelemetryV12AccountlessAuthorization(
       // lock, so no other owner reader waits on it.
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [`accountless-v12-grant:${schema}:${principal.participantId}`]);
+      // A request can start first and acquire the lock last. Use the database
+      // clock of the statement after the lock, so all replicas evaluate the
+      // lease, creation and replay at the same instant for this grant.
       const authority = await client.query<V12OwnerRow>(
         `SELECT owner.enrollment_device_id, owner.participant_id,
-                owner.device_credential_id, owner.expires_at AS owner_expires_at
+                owner.device_credential_id, owner.expires_at AS owner_expires_at,
+                grant_clock.grant_at
            FROM ${table(schema, "accountless_upload_owners")} owner
+          CROSS JOIN (VALUES (COALESCE($3::timestamptz, statement_timestamp()))) AS grant_clock(grant_at)
            JOIN ${table(schema, "accountless_enrollment_ledger")} ledger
              ON ledger.device_id = owner.enrollment_device_id
            JOIN ${table(schema, "participants")} participant
@@ -745,7 +751,7 @@ export async function grantPostgresTelemetryV12AccountlessAuthorization(
            JOIN ${table(schema, "telemetry_v12_runtime")} legacy_runtime ON legacy_runtime.id = 1
            JOIN ${table(schema, "telemetry_v12_typed_runtime")} runtime ON runtime.id = 1
           WHERE owner.participant_id = $1 AND owner.device_credential_id = $2
-            AND owner.state = 'active' AND owner.expires_at > $3::timestamptz
+            AND owner.state = 'active' AND owner.expires_at > grant_clock.grant_at
             AND ledger.state = 'active' AND ledger.expires_at = owner.expires_at
             AND participant.state = 'active' AND participant.owner_kind = 'accountless'
             AND device.state = 'active' AND device.authority_kind = 'accountless'
@@ -757,7 +763,8 @@ export async function grantPostgresTelemetryV12AccountlessAuthorization(
             AND runtime.field_dictionary_version = $5
             AND runtime.privacy_contract_version = $6
           FOR SHARE OF owner, ledger, participant, device, legacy_runtime, runtime`,
-        [principal.participantId, principal.deviceId, new Date(nowEpoch).toISOString(),
+        [principal.participantId, principal.deviceId,
+          fixedEpoch === undefined ? null : new Date(fixedEpoch).toISOString(),
           parsed.telemetrySchemaVersion, TELEMETRY_V12_FIELD_DICTIONARY_VERSION,
           TELEMETRY_V12_PRIVACY_CONTRACT_VERSION],
       );
@@ -765,6 +772,8 @@ export async function grantPostgresTelemetryV12AccountlessAuthorization(
       if (!owner || authority.rows.length !== 1) {
         throw new ApiError(403, "TELEMETRY_TRANSPORT_BLOCKED");
       }
+      const nowEpoch = epoch(owner.grant_at);
+      if (nowEpoch === null) throw unavailable();
       const now = new Date(nowEpoch).toISOString();
       // A repeated request catches an active grant up to the current lease,
       // as the D1 grant does: forward only, for the same participant and

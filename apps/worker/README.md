@@ -492,16 +492,52 @@ clock. Nonclassification quantities and original typed rows stay immutable;
 effective readers validate the link and its activation receipt, and replay
 converges on the existing head. A differing quantity remains a conflict.
 
-The activation proof builds the candidate set and each history format once per
-activation, as `ON COMMIT DROP` temporary tables, and pages indexed pair sets;
-it never rebuilds them per page. The origin's runtime role therefore needs the
-database `TEMPORARY` privilege, which PostgreSQL grants by default. The v1.1
-closure probes (typed v1 transition, legacy gap, previous-generation gap) are
-hash anti-joins over the candidate's decoded admissions, not per-row manifest
-rescans. Set builds decide v1.1 acceptance once per manifest and device, decode
-each device id once, and join the device's chunks as a set. The proof raises
-`work_mem` to 64MB transaction-locally and restores it before returning, so
-multi-million-row histories hash in memory within the 60 s statement budget.
+For v1.2 usage only, a missing model and provider may be corrected to
+`gpt-6.3-astra` and `openai_codex` alongside the observed `persistent`
+effort when the original effort was `unknown` or `max`. The stored day
+and chunk must agree on the exact original parser (v20–v22) and successor
+(v23 or v24). Both parser versions enter the correction proof and are
+verified again when reading it. A partial parser, changed token count,
+changed identity or changed timestamp cannot use this rule.
+
+After reconciling duplicates, analytics can resolve a v1.2 name with an
+unknown provider against the compiled Codex catalog. Until review, public
+analytics show it as unknown. The private submitted name stays intact so a
+later computation can recognize it. A literal `unknown` still requires a
+qualified replacement from the contributing device.
+
+The activation proof builds one temporary candidate set and one set for
+each retained format. The pair checks page through indexed results. The
+origin role needs PostgreSQL’s `TEMPORARY` privilege. The transaction uses
+64 MB of `work_mem` during the proof and restores the previous value
+afterwards. The v1.1 closure checks still use set joins and decide acceptance
+once per manifest and device.
+
+Large v1.2 histories can exceed the 60-second statement limit while copying
+records for the candidate or retained history. For each set, the proof
+selects the eligible typed chunks once. It copies at most 512 chunks per
+statement, up to 102,400 records even if all the records are from one day.
+The original chunk and usage indexes keep each pass local to that batch.
+The total must match the selected chunks’ declared record counts before
+comparison. Legacy-only storage contributes no typed rows.
+
+On the next append, a v1.2 correction can still need proof against the
+earliest READY original. Each page checks up to 200 pairs. Independent
+occurrences share the reads for prior links, terminal records and headers.
+Repeated occurrences within a page are checked in order so the next pair
+can see a link the previous pair just wrote. Pages with more than 200
+matching link variants in one stream use individual reads for that stream.
+
+Up to 32 independent links share one ordered insert, at most 1 MiB of
+canonical record JSON. A partial conflict requires a matching stored digest
+for every key. The proof still verifies each source, quantity, session,
+classification change and owner. It discards the page before continuing.
+
+All batches share the activation transaction. The 60-second limit still
+applies to each statement. A timeout or a count mismatch rolls back the
+activation, including the head change, any correction links and predecessor
+consumption. A retry must pass the same checks. The complete activation can
+take longer than any one statement.
 
 Client occurrence ids are positional, so a re-parsed rollout can re-emit an
 event at the same instant under a new id. The effective readers union a
@@ -686,14 +722,23 @@ device's, including a revoked device's v1.2 generation that is no longer the
 head; it is reproduced through domains running the frozen proof. Every history
 probe is planned without a correlated subplan and without the twin set on the
 inner side of a nested loop.
-`scripts/classification-activation-scale-bench.mjs` reports
-local, aggregate-only statement timings at synthetic scale; it is evidence, not
-a gate. Migration, image rollout and installed-client acceptance remain separate
-operational gates.
 
-## GCP primary migrations 0077 to 0079
+The synthetic PostgreSQL tests compare ordered link contents with the
+frozen proof apart from row IDs and creation times. They cover duplicate
+originals within one page, a mismatched digest in a group, an interrupted
+insert, rollback, replay and the number of reads on the following append.
 
-The PostgreSQL primary chain continues after `0076` with three forward-only,
+`scripts/classification-activation-scale-bench.mjs` reports aggregate local
+timings on synthetic data. A run with `--format 12 --days 20 --per-day 6000
+--steps baseline,append,correct,after` exercises 120,001 usage events at the
+correction step and then appends another event. Only explicit `--explain`
+steps retain SQL and bind values for plan reconstruction. Timings depend on
+the machine. Migration, image rollout and installed-client acceptance remain
+separate operational gates.
+
+## GCP primary migrations 0077 to 0080
+
+The PostgreSQL primary chain continues after `0076` with four forward-only,
 additive migrations. Each is source until an owner-authorized migrate and roll
 applies it.
 
@@ -706,6 +751,13 @@ applies it.
   model-performance intake and adds its community publication heads (owner
   decisions of 2026-10-10). Its number is provisional; the integrator
   renumbers it with its pin set if the live head already holds 0079 or higher.
+- `0080` adds a closed current-source correction receipt and input provenance
+  to the existing repricing ledger/archive. The explicit `current-owner-day`
+  mode verifies retained inputs and unchanged non-spend history, then appends
+  contribution versions for the saved cohort. It does not reconstruct an old
+  input association or create equivalence proofs. Migration, deployment and
+  public spend readback remain separate gates
+  ([correction contract](../../docs/runbooks/2026-10-09-historical-spend-repricing.md#current-source-correction)).
 
 ## Community model speed on the GCP origin
 

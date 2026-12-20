@@ -83,7 +83,11 @@ describe('bounded pure v11 daily projection values',()=>{
     expect(forward.cells.at(-1)!.modelId).toBe('model-0199');expect(forward.counts.usage).toBe(800);
     expect(forward.tokens.inputUncachedTokens.knownSum).toBe('319600');
     expect(forward.tokens.inputCacheReadTokens.unavailable).toBe(400);
-    expect(forward.pricing.unpriced).toBe(799);expect(forward.pricing.fullyPriced).toBe(1);expect(forward.omitted.usageEvents).toBeGreaterThan(0);
+    expect(forward.pricing).toMatchObject({unpriced:800,fullyPriced:0,partiallyPriced:0,knownNanousd:'0'});
+    expect(forward.omitted.usageEvents).toBe(400);
+    expect(forward.omitted.pricing).toMatchObject({unpriced:400,fullyPriced:0,partiallyPriced:0,knownNanousd:'0'});
+    expect(forward.omitted.tokens.inputUncachedTokens.knownSum).toBe('120000');
+    expect(forward.omitted.tokens.inputCacheReadTokens.unavailable).toBe(200);
     validate(JSON.parse(JSON.stringify(forward)));
     const corrupt=structuredClone(forward);corrupt.omitted.tokens.inputCacheReadTokens.unavailable++;
     expect(()=>validate(corrupt)).toThrow();

@@ -8,7 +8,7 @@ import {
   POSTGRES_CLASSIFICATION_CORRECTION_METHOD, PostgresClassificationCorrectionError,
   preparePostgresClassificationCorrection, type PostgresClassificationFormat, type PostgresClassificationStream,
 } from "./postgres-classification-correction";
-import { readPostgresClassificationRecords, readPostgresClassificationHeaderProofs, type PostgresClassificationRecord } from "./postgres-classification-records";
+import { readPostgresClassificationRecords, readPostgresClassificationHeaderProofs, type PostgresClassificationHeader, type PostgresClassificationRecord } from "./postgres-classification-records";
 
 export const PAGE = 200;
 export const HEX = /^[0-9a-f]{64}$/u;
@@ -84,13 +84,9 @@ export async function readLinks(client:PostgresClient,s:string,participantId:str
     const rows=(await client.query<LinkRow>(`SELECT link.* FROM ${t(s,"telemetry_classification_correction_links")} link
       WHERE ${scope} AND link.id=ANY($6::bigint[]) ORDER BY link.id`,[...binds,ids])).rows;
     if(rows.length!==ids.length || output.length+rows.length>MAX_VARIANT_LINKS) fail();
+    const parsers = { before: new Map<LinkRow,string|null>(), after: new Map<LinkRow,string|null>() };
     for(const row of rows){
       if(row.method_version!==POSTGRES_CLASSIFICATION_CORRECTION_METHOD||row.participant_id!==participantId||row.stream!==stream) fail();
-      const proof=await preparePostgresClassificationCorrection({beforeFormat:row.before_format,afterFormat:row.after_format,stream,
-        beforeRecordJson:row.before_record_json,afterRecordJson:row.after_record_json});
-      if(!proof||proof.kind!==row.kind||proof.beforeDigest!==hex(row.before_digest)||proof.afterDigest!==hex(row.after_digest)
-        ||proof.invariantDigest!==hex(row.invariant_digest)||proof.beforeRecordJson!==row.before_record_json
-        ||proof.afterRecordJson!==row.after_record_json||await sha256Hex(canonicalTelemetryV11Json(linkTuple(row)))!==hex(row.link_digest)) fail();
     }
     for(const format of [10,11,12] as const){
       const beforeRows=rows.filter(row=>row.before_format===format),afterRows=rows.filter(row=>row.after_format===format);
@@ -98,7 +94,7 @@ export async function readLinks(client:PostgresClient,s:string,participantId:str
         if(!selected.length) continue;
         const records=await readPostgresClassificationRecords(client,s,format,selected.map(row=>side==="before"?row.before_record_id:row.after_record_id));
         const devices=[...new Set(selected.map(row=>row.device_id))];
-        const headers=new Map<string,{readonly chunkDigest:string;readonly manifestDigest:string|null}>();
+        const headers=new Map<string,PostgresClassificationHeader>();
         for(const device of devices){
           const selectedRecords=[...records.values()].filter(record=>record.deviceId===device);
           for(const [key,value] of await readPostgresClassificationHeaderProofs(client,s,selectedRecords,participantId,device)) headers.set(key,value);
@@ -114,8 +110,17 @@ export async function readLinks(client:PostgresClient,s:string,participantId:str
           const header=headers.get(`${format}:${record.recordId}`);
           if(!header||header.chunkDigest!==(side==="before"?row.before_chunk_digest:row.after_chunk_digest)
             ||header.manifestDigest!==(side==="before"?row.before_manifest_digest:row.after_manifest_digest)) fail();
+          parsers[side].set(row,header.parserVersion);
         }
       }
+    }
+    for(const row of rows){
+      const proof=await preparePostgresClassificationCorrection({beforeFormat:row.before_format,afterFormat:row.after_format,stream,
+        beforeParserVersion:parsers.before.get(row) ?? null,afterParserVersion:parsers.after.get(row) ?? null,
+        beforeRecordJson:row.before_record_json,afterRecordJson:row.after_record_json});
+      if(!proof||proof.kind!==row.kind||proof.beforeDigest!==hex(row.before_digest)||proof.afterDigest!==hex(row.after_digest)
+        ||proof.invariantDigest!==hex(row.invariant_digest)||proof.beforeRecordJson!==row.before_record_json
+        ||proof.afterRecordJson!==row.after_record_json||await sha256Hex(canonicalTelemetryV11Json(linkTuple(row)))!==hex(row.link_digest)) fail();
     }
     output.push(...rows);cursor=ids.at(-1)!;
     if(ids.length===sizes.length) break;

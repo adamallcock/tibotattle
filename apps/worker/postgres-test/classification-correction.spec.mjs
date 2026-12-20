@@ -321,10 +321,74 @@ async function refused(context, principal, manifest, expectedPhase) {
   assert.deepEqual(await snapshot(context), before, "refusal rolls back links, head, predecessor consumption and journal");
 }
 
-test("classification corrections activate atomically across session days and preserve original evidence", {
+test("private model vocabulary resolves only against the reviewed server catalog after reconciliation", {
   skip: !PG_TEST_SOCKET, timeout: 120_000,
 }, async () => {
-  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(MODEL));
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "owner");
+    const principal = await seedDevice(context, participant, "original");
+    const records = ["gpt-6.3-astra", "Future.v7:Demo_1", "unknown", "gpt-6.3-astra-extra"].map((modelId, i) =>
+      usage({ modelId, eventId: `event:v2:${String(i + 1).repeat(64)}`, tieOrder: i }));
+    const first = await stage(context, principal, DAY_ONE, "session", session());
+    const day = await stage(context, principal, DAY_TWO, "usage", records);
+    const original = await immutableOriginals(context, [first, day]);
+    await context.domain.activate(principal, await prepared(context, principal, [first, day]));
+    const rows = (await evidence(context, participant)).usage.get(DAY_TWO).map(r => JSON.parse(r.recordJson));
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(r => [r.modelId, r.provider]), [
+      ["gpt-6.3-astra", "openai_codex"], ["unknown", "unknown"], ["unknown", "unknown"], ["unknown", "unknown"],
+    ]);
+    assert.ok(rows.every(r => r.components.inputUncachedTokens === 100));
+    assert.deepEqual(await immutableOriginals(context, [first, day]), original);
+    assert.equal((await links(context)).length, 0);
+  });
+});
+
+for (const parserVersion of ["unified-rollout-typed-v23", "unified-rollout-typed-v24"]) {
+  test(`Astra Persistent reparse replaces one unknown event once without losing its original (${parserVersion})`, {
+    skip: !PG_TEST_SOCKET, timeout: 120_000,
+  }, async () => {
+    await withSchema(async context => {
+      const participant = await seedParticipant(context, "owner");
+      const principal = await seedDevice(context, participant, "original");
+      const first = await stage(context, principal, DAY_ONE, "session", session());
+      const prior = usage({ reasoningEffort: "max" });
+      const day = await stage(context, principal, DAY_TWO, "usage", prior,
+        { parserVersion: "unified-rollout-typed-v20" });
+      await context.domain.activate(principal, await prepared(context, principal, [first, day]));
+      const originals = await immutableOriginals(context, [first, day]);
+      const replacement = { ...prior, provider: "openai_codex",
+        modelId: "gpt-6.3-astra", reasoningEffort: "persistent" };
+      const updatedSession = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+      const changed = await stage(context, principal, DAY_TWO, "usage",
+        { ...replacement, components: { ...prior.components, outputTextTokens: 51 } },
+        { parserVersion });
+      await refused(context, principal, await prepared(context, principal, [updatedSession, changed]));
+      const unproven = await stage(context, principal, DAY_TWO, "usage", replacement);
+      await refused(context, principal, await prepared(context, principal, [updatedSession, unproven]));
+      const updated = await stage(context, principal, DAY_TWO, "usage", replacement,
+        { parserVersion });
+      const manifest = await prepared(context, principal, [updatedSession, updated]);
+      const journal = await journalCount(context);
+      assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+      assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+      assert.equal(await journalCount(context), journal + 1);
+      const live = JSON.parse(only((await evidence(context, participant)).usage, DAY_TWO).recordJson);
+      assert.equal(live.modelId, replacement.modelId);
+      assert.equal(live.reasoningEffort, "persistent");
+      assert.deepEqual(live.components, prior.components);
+      assert.deepEqual((await links(context)).map(l => l.kind).sort(), ["session-provider", "usage-model-provider"]);
+      assert.deepEqual(await immutableOriginals(context, [first, day]), originals);
+    });
+  });
+}
+
+test("Astra 6.3 classification corrections activate atomically across session days and preserve original evidence", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  const astra = "gpt-6.3-astra", healthcare = "gpt-6.3-astra-healthcare";
+  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(astra));
+  assert.ok(REVIEWED_CODEX_MODEL_IDS.includes(healthcare));
   assert.equal(usage().accountPlanAttribution.planType, "promax");
   await withSchema(async context => {
     const participant = await seedParticipant(context, "owner");
@@ -333,7 +397,7 @@ test("classification corrections activate atomically across session days and pre
     const originalSession = session(); const originalUsage = usage();
     // The session's first-event day is earlier than the usage record day.
     const sessionDay = await stage(context, principal, DAY_ONE, "session", originalSession);
-    const usageDay = await stage(context, principal, DAY_TWO, "usage", originalUsage);
+    const usageDay = await stage(context, principal, DAY_TWO, "usage", originalUsage, { parserVersion: "codex-parser-v22" });
     const initialManifest = await prepared(context, principal, [sessionDay, usageDay]);
     const initial = await context.domain.activate(principal, initialManifest);
     assert.equal(initial.replay, false);
@@ -347,7 +411,7 @@ test("classification corrections activate atomically across session days and pre
     // Device B supplies the same occurrence and clock with known labels while
     // A's unknown evidence is current. B may not classify A's occurrence.
     const foreignSession = await stage(context, otherDevice, DAY_ONE, "session", session("openai_codex"));
-    const foreignUsage = await stage(context, otherDevice, DAY_TWO, "usage", usage({ provider: "openai_codex", modelId: MODEL }));
+    const foreignUsage = await stage(context, otherDevice, DAY_TWO, "usage", usage({ provider: "openai_codex", modelId: astra }));
     await refused(context, otherDevice, await prepared(context, otherDevice, [foreignSession, foreignUsage]));
 
     // Known session staged first is harmless; publication before the later
@@ -383,10 +447,10 @@ test("classification corrections activate atomically across session days and pre
     const allOriginals = await immutableOriginals(context, allOriginalDays);
     const extraKnown = await stage(context, principal, DAY_THREE, "usage", usage({
       eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`,
-      provider: "openai_codex", modelId: MODEL,
-    }));
-    const knownUsage = usage({ provider: "openai_codex", modelId: MODEL });
-    const knownUsageDay = await stage(context, principal, DAY_TWO, "usage", knownUsage);
+      provider: "openai_codex", modelId: healthcare,
+    }), { parserVersion: "codex-parser-v23" });
+    const knownUsage = usage({ provider: "openai_codex", modelId: astra });
+    const knownUsageDay = await stage(context, principal, DAY_TWO, "usage", knownUsage, { parserVersion: "codex-parser-v23" });
     const finalManifest = await prepared(context, principal, [knownSessionDay, knownUsageDay, extraKnown]);
     const final = await context.domain.activate(principal, finalManifest);
     assert.equal(final.replay, false);
@@ -409,7 +473,7 @@ test("classification corrections activate atomically across session days and pre
       eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`,
     })));
     assert.equal(combinedLink.after_record_json, canonicalTelemetryV12Json(usage({
-      eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`, provider: "openai_codex", modelId: MODEL,
+      eventId: `event:v2:${"d".repeat(64)}`, eventTime: `${DAY_THREE}T12:05:00.000Z`, provider: "openai_codex", modelId: healthcare,
     })));
     for (const row of accepted) {
       assert.equal(row.before_digest, sha256Hex(row.before_record_json));
@@ -422,7 +486,8 @@ test("classification corrections activate atomically across session days and pre
     }
     const finalEvidence = await evidence(context, participant);
     const selected = JSON.parse(only(finalEvidence.usage, DAY_TWO).recordJson);
-    assert.equal(selected.modelId, MODEL); assert.equal(selected.provider, "openai_codex");
+    assert.equal(selected.modelId, astra); assert.equal(selected.provider, "openai_codex");
+    assert.equal(JSON.parse(only(finalEvidence.usage, DAY_THREE).recordJson).modelId, healthcare);
     assert.deepEqual(selected.components, originalUsage.components);
     assert.equal(selected.totalInputContextTokens, originalUsage.totalInputContextTokens);
     assert.equal(JSON.parse(only(finalEvidence.session, DAY_ONE).recordJson).provider, "openai_codex");
@@ -1131,6 +1196,200 @@ test("bounded proof reproduces the frozen edca848 proof across pages, devices, d
     const join = [...planNodes(exact.plan)].find(node => /Join|Nested Loop/u.test(node["Node Type"]));
     assert.ok(["Hash Join", "Merge Join"].includes(join["Node Type"]),
       `the analyzed working sets pair in one set join, not a nested rescan (${join["Node Type"]})`);
+  });
+});
+
+test("v1.2 duplicate originals in one page see the first correction before preparing the next pair", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "siblings"), "siblings");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = (records, parserVersion) => stageScaleV12Day(modules, pool, context.schema,
+      context.options, principal, DAY_TWO, records, { parserVersion });
+    const count = 12;
+    await many(bulkUsage(DAY_TWO, count), "synthetic-older");
+    const unknown = await many(bulkUsage(DAY_TWO, count), "synthetic-newer");
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN), "synthetic-known");
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "two physical originals of every occurrence in the same page");
+    assert.equal(live.links.length, count);
+    assert.equal(live.statements.filter(sql => sql.includes("SELECT link.id::text")).length, 2 * count);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await links(context)).length, count);
+  });
+});
+
+test("v1.2 grouped links reconcile a partial conflict and roll back mismatches and later cancellations", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "link-writes"), "link-writes");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = records => stageScaleV12Day(modules, pool, context.schema, context.options, principal, DAY_TWO, records);
+    const count = 65;
+    const unknown = await many(bulkUsage(DAY_TWO, count));
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "ordered bounded link writes");
+    const isInsert = sql => sql.startsWith("INSERT INTO ") && sql.includes('"telemetry_classification_correction_links" (');
+    assert.equal(live.links.length, count);
+    assert.equal(live.statements.filter(isInsert).length, 3);
+    const before = await snapshot(context);
+    for (const mode of ["mismatch", "cancel", "same"]) {
+      const batches = [];
+      let reconciled = 0;
+      const domain = modules.createPostgresTypedV12Domain({
+        async connect() {
+          const db = await pool.connect();
+          return {
+            async query(sql, values) {
+              if (isInsert(sql)) {
+                const width = 35;
+                batches.push(values.length / width);
+                if (mode === "cancel" && batches.length === 2) {
+                  throw Object.assign(new Error("synthetic cancellation"), { code: "57014" });
+                }
+                if (mode !== "cancel" && batches.length === 1) {
+                  // Insert just the first key before the real grouped statement.
+                  // PostgreSQL omits that row from RETURNING on a conflict.
+                  const end = "clock_timestamp())";
+                  const one = sql.slice(0, sql.indexOf(end) + end.length);
+                  const prior = values.slice(0, width);
+                  if (mode === "mismatch") prior[27] = "0".repeat(64);
+                  await db.query(one, prior);
+                }
+              }
+              if (sql.startsWith("SELECT link_digest FROM ")) reconciled++;
+              return db.query(sql, values);
+            },
+            release(discard) { db.release(discard); },
+          };
+        },
+      }, context.options);
+      if (mode === "same") {
+        assert.equal((await domain.activate(principal, manifest)).replay, false);
+        assert.deepEqual(batches, [32, 32, 1]);
+        assert.ok(reconciled > 0);
+        assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+        assert.equal((await links(context)).length, count);
+      } else {
+        const events = [];
+        const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
+        await assert.rejects(observe("v1.2", () => domain.activate(principal, manifest)),
+          mode === "cancel" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
+        assert.deepEqual(batches, mode === "cancel" ? [32, 32] : [32]);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].failureStage, mode === "cancel" ? "pair_link_insert" : null);
+        assert.deepEqual(await snapshot(context), before);
+      }
+    }
+  });
+});
+
+test("v1.2 revalidates earlier corrections in bounded pages on the next append", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const principal = await seedDevice(context, await seedParticipant(context, "appending"), "appending");
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = records => stageScaleV12Day(modules, pool, context.schema, context.options, principal, DAY_TWO, records);
+    const count = 205;
+    const unknown = await many(bulkUsage(DAY_TWO, count));
+    await context.domain.activate(principal, await prepared(context, principal, [first, unknown]));
+    const known = await many(bulkUsage(DAY_TWO, count, KNOWN));
+    await context.domain.activate(principal, await prepared(context, principal, [first, known]));
+    const originalLinks = await links(context);
+    assert.equal(originalLinks.length, count);
+
+    // The earliest READY history still contains the original unknowns. The
+    // append must prove every link and must not insert a second correction.
+    const append = await many(bulkUsage(DAY_TWO, count + 1, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, append]);
+    const { live, frozen } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "append after a committed classification change");
+    assert.equal(live.links.length, 0);
+    const lookups = proof => proof.statements.filter(sql => sql.includes("SELECT link.id::text")).length;
+    assert.ok(lookups(frozen) >= count, "exercises the retained originals");
+    assert.ok(lookups(live) >= 2 && lookups(live) <= 4, `expected paged link evidence, got ${lookups(live)} lookups`);
+    const reads = live.statements.filter(sql => sql.includes("SELECT r.id::text AS storage_row_id"));
+    assert.ok(reads.length <= 12, `expected paged terminal records, got ${reads.length} reads`);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await links(context), originalLinks);
+  });
+});
+
+test("v1.2 candidate and retained records span bounded batches and retry atomically", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "multi-batch");
+    const principal = await seedDevice(context, participant, "multi-batch");
+    // One day alone crosses the chunk limit. Use real admissions with small
+    // chunks to keep this as a regression case, not a machine-speed gate.
+    const first = await stage(context, principal, DAY_ONE, "session", session("openai_codex"));
+    const many = await stageScaleV12Day(modules, pool, context.schema, context.options, principal,
+      DAY_TWO, bulkUsage(DAY_TWO, 513, KNOWN), { recordsPerChunk: 1 });
+    const original = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0));
+    const initial = await prepared(context, principal, [first, many, original]);
+    assert.equal((await context.domain.activate(principal, initial)).replay, false);
+
+    const known = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0, KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [first, many, known]);
+    const { live } = await proofParity(context, 12, principal, manifest, predecessor.token,
+      ACCEPTED, "new classification on the last page of both sets");
+    assert.equal(live.links.length, 1);
+    assert.equal(candidateBuilds(live.statements), 1);
+    for (const name of ["candidate", "source_12"]) {
+      const target = `pg_temp."classification_${name}"`;
+      assert.equal(live.statements.filter(sql => sql.startsWith(`CREATE TEMP TABLE ${target}`)).length, 1);
+      assert.equal(live.statements.filter(sql => sql.startsWith(`INSERT INTO ${target}`)).length, 1);
+    }
+
+    const before = await snapshot(context);
+    for (const [name, mode] of [["candidate", "timeout"], ["source_12", "timeout"], ["source_12", "short"]]) {
+      let attempts = 0;
+      const failing = modules.createPostgresTypedV12Domain({
+        async connect() {
+          const db = await pool.connect();
+          return {
+            async query(sql, values) {
+              if (sql.startsWith(`INSERT INTO pg_temp."classification_${name}"`)) {
+                attempts++;
+                assert.deepEqual(values, [1]);
+                if (mode === "timeout") throw Object.assign(new Error("synthetic cancellation"), { code: "57014" });
+                // A successful SQL call that reads an empty page must fail closed.
+                return db.query(sql, [2]);
+              }
+              return db.query(sql, values);
+            },
+            release(discard) { db.release(discard); },
+          };
+        },
+      }, context.options);
+      const events = [];
+      const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
+      await assert.rejects(observe("v1.2", () => failing.activate(principal, manifest)),
+        mode === "timeout" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
+      assert.equal(attempts, 1);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].failureStage, mode === "timeout" ? `${name}_ctas` : null);
+      assert.deepEqual(await snapshot(context), before, "no new links, journal, published head or consumed predecessor");
+    }
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    assert.equal((await links(context)).length, 1);
+    const after = await snapshot(context);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await snapshot(context), after, "a retry after commit must not count the correction twice");
   });
 });
 

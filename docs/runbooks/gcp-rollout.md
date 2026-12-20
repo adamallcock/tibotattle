@@ -293,9 +293,21 @@ and print the argv; they run no `gcloud` and make no request.
    state with state `ENABLED`, and your step 6 record shows it live `ENABLED`
    before the pause. Do not hold it for the reprice, which can outlast the
    window.
-10. **Reprice under the new kernel, before the analytics-refresh trigger
-    resumes.** Required
-    whenever the rolled commit's analytics kernel differs from the previous
+10. **Verify spend continuity before the analytics-refresh trigger resumes.**
+    The kernel 28 to 31 transition retains native kernel 28 publications and
+    previously completed saved-cohort proofs with their v0.11 identity.
+    Confirm the exact published dates, revisions, values, coverage and original
+    registry and method stamps on fresh public reads, including one full-width
+    interval and its narrower subranges. This route-only compatibility applies
+    to pinned kernel 28 evidence. It requires matching current exclusions,
+    valid publication or completed proof provenance, and an unchanged proof
+    source where applicable. Kernel 31 computes new results using v0.12. This
+    transition uses the normal schedule after verification and requires no
+    manual historical reprice or full refresh.
+
+    For other kernel changes without verified reader continuity, reprice
+    under the new kernel before the analytics-refresh trigger resumes whenever
+    the rolled commit's analytics kernel differs from the previous
     one (compare the `kernel.kernelId` that `node cloud-run/build.mjs --check`
     prints at each commit, or the last entry of
     `src/analytics-v2/kernel-registry.json`). Until a reprice runs under the

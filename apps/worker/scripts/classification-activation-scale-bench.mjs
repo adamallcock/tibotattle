@@ -17,7 +17,7 @@ import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
 import {
   enableScaleV12, grantScaleV11, initializeScaleV11, prepareScaleSchema, scaleDays, scaleSession, scaleUsage,
   scaleV11DomainManifest, scaleV12DomainManifest, seedScaleDevice, seedScaleParticipant, stageScaleV11Day,
-  stageScaleV12Day, statementTimer, summarize, SCALE_NAMESPACE,
+  stageScaleV12Day, statementTimer, SCALE_NAMESPACE,
 } from "../postgres-test/fixtures/classification-scale.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,16 +87,17 @@ try {
   const run = async (name, staged) => {
     if (!values["no-analyze"]) await analyze();
     const manifest = domainManifest(await domain.createPredecessor(principal), staged);
-    timer.start();
+    const explain = Boolean(values.explain) && name === (values["explain-step"] || name);
+    timer.start(explain);
     const started = process.hrtime.bigint();
     let outcome = "activated";
     try { await domain.activate(principal, manifest); }
     catch (error) { outcome = error.code ?? error.status ?? "error"; }
     const wallMs = Math.round(Number(process.hrtime.bigint() - started) / 1e6);
-    const entries = timer.stop();
+    const { entries, statements, families } = timer.stop();
     const links = (await pool.query(`SELECT count(*)::integer AS n FROM "${schema}".telemetry_classification_correction_links`)).rows[0].n;
-    report.steps.push({ name, outcome, wallMs, statements: entries.length, links, families: summarize(entries) });
-    if (values.explain && name === (values["explain-step"] || name)) {
+    report.steps.push({ name, outcome, wallMs, statements, links, families });
+    if (explain) {
       // Re-plan the slowest statement of a family on the committed state.
       // Plans name only synthetic relations; they are printed to stderr.
       for (const family of values.explain.split(",")) {
@@ -105,6 +106,20 @@ try {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          // The activation dropped its transaction-local chunk selection.
+          // Recreate just the selected batch's prerequisites in this rollback.
+          const chunks = 'pg_temp."classification_v12_chunks"';
+          if (entry.text.includes(`FROM ${chunks} chunk`)) {
+            const prior = entries.slice(0, entries.indexOf(entry));
+            const start = prior.findLastIndex(item => item.text.startsWith(`CREATE TEMP TABLE ${chunks} `));
+            assert.ok(start >= 0, "missing v1.2 chunk selection");
+            for (const setup of prior.slice(start)) {
+              if (setup === prior[start] || setup.text.startsWith(`CREATE INDEX ON ${chunks}(`)
+                || (setup.family === family && setup.text.startsWith("CREATE TEMP TABLE "))) {
+                await client.query(setup.text, setup.values);
+              }
+            }
+          }
           const plan = (await client.query(`EXPLAIN (ANALYZE, BUFFERS, COSTS, TIMING OFF) ${entry.text}`, entry.values)).rows
             .map((row) => row["QUERY PLAN"]).join("\n");
           console.error(`---- ${name} ${family} (${Math.round(entry.ms)} ms) ----\n${plan}`);
