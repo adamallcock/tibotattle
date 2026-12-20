@@ -119,7 +119,7 @@
           </aside>
 
           <p class="verification-guide-link">
-            <a href="https://github.com/adamallcock/tibotattle/blob/v0.1.32/docs/verify-release.md" target="_blank" rel="noreferrer">Read the full verification guide on GitHub</a>
+            <a href="https://github.com/adamallcock/tibotattle/blob/v0.1.33/docs/verify-release.md" target="_blank" rel="noreferrer">Read the full verification guide on GitHub</a>
             for exact commands, release-manifest fields, direct-download versus
             Store distribution, and authoritative platform documentation.
           </p>
@@ -172,15 +172,31 @@
             <li>Allowance metadata and uncertainty when the evidence supports it.</li>
           </ul>
           <p>
-            Version 0.1.24 includes GPT-6 Sol and GPT-6 Luna in API-equivalent
-            estimates using <a href="https://openai.com/index/introducing-gpt-6-sol-and-luna/" target="_blank" rel="noreferrer">OpenAI’s published pricing</a>.
-            Rates depend on the recorded service tier, context length and cache
-            usage. These estimates describe API-equivalent value, not charges
-            to your ChatGPT subscription; missing pricing evidence stays unknown.
+            API-equivalent value estimates what the same work would cost at
+            published API rates. The app uses the recorded model, service
+            tier, context length and cache usage. To estimate the value of
+            a week, it compares that cost with the share of your Codex
+            allowance used. If the same work uses less of your allowance,
+            your estimated weekly value can rise even when API prices stay
+            the same.
           </p>
         </article>
         <article class="resource-card" id="evidence-states">
           <h2>Gaps are not zero</h2>
+          <p id="unknown-model">
+            <strong>Unknown model</strong> means the usage was counted but
+            a verified name was missing. A name can also be awaiting
+            review. To check older records, open the updated app and
+            choose <strong>Update local usage</strong>. It can recover a
+            name from a log still on your device. If the log is gone and
+            only “unknown” was saved, the name cannot be recovered.
+          </p>
+          <p>
+            With sharing enabled, corrections reach the charts after the
+            server verifies the same events and publishes new results.
+            Even with a model name, the cost stays unknown if the
+            applicable rate is missing.
+          </p>
           <p>
             <strong>Unknown</strong>, <strong>unavailable</strong>,
             <strong>stale</strong>, <strong>partial</strong>, and
