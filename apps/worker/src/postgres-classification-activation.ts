@@ -6,14 +6,17 @@ import { canonicalTelemetryV11Json, type TelemetryV11Record, type TelemetryV12Re
 import { sha256Hex } from "./crypto";
 import { prepareAnalyticsReplayUsageCorrectionAssertion } from "./telemetry-usage-reconciliation";
 import { quotePostgresIdentifier, type PostgresClient } from "./postgres-client";
-import { encodeTypedTelemetryId } from "./typed-telemetry-codec";
+import { decodeTypedTelemetryId, encodeTypedTelemetryId } from "./typed-telemetry-codec";
 import { telemetryV11LegacyProjection } from "./telemetry-v11-compatibility";
 import { telemetryV12AnalyticalProjection } from "./telemetry-v12-compatibility";
 import {
   POSTGRES_CLASSIFICATION_CORRECTION_METHOD, PostgresClassificationCorrectionError,
   preparePostgresClassificationCorrection, type PostgresClassificationFormat,
 } from "./postgres-classification-correction";
-import { readPostgresClassificationRecords, readPostgresClassificationHeaderProofs } from "./postgres-classification-records";
+import {
+  readPostgresClassificationRecords, readPostgresClassificationHeaderProofs,
+  type PostgresClassificationHeader, type PostgresClassificationRecord,
+} from "./postgres-classification-records";
 import { PAGE, HEX, fail, t, hex, number, readLinks, resolveLinks, type LinkRow } from "./postgres-classification-links";
 // The occurrence reader's own retained v1.2 authorization scope. Importing it
 // here leaves the kernel closure unchanged: no closure file imports this module.
@@ -21,6 +24,9 @@ import { v12RetainedAuthorizationScopeSql } from "./analytics-v2/owners";
 import type { TelemetryActivationFailureStage } from "./telemetry-activation-observation";
 
 const CLASSIFICATION_WORK_MEM = "64MB";
+// The v1.2 storage contract admits at most 200 records per chunk. One
+// statement therefore copies at most 102,400 records, even for a single day.
+const V12_CHUNKS_PER_BATCH = 512;
 
 export interface PostgresClassificationActivation {
   readonly participantId: string; readonly deviceId: string; readonly format: 11 | 12;
@@ -71,8 +77,8 @@ function failureStageContext(client: PostgresClient,
   };
 }
 
-function candidateSql(s: string, format: 11 | 12): string {
-  if(format===11) return `SELECT record.id,record.stream,record.occurrence_id,record.observed_at_ms,record.observed_day,
+function v11CandidateSql(s: string): string {
+  return `SELECT record.id,record.stream,record.occurrence_id,record.observed_at_ms,record.observed_day,
       record.canonical_digest,record.provider_id,usage.model_id,session.value AS session_id,$3::text AS source_device_id
     FROM ${t(s,"typed_telemetry_records")} record
     JOIN ${t(s,"typed_v11_record_admissions")} admission ON admission.typed_record_id=record.id
@@ -82,45 +88,51 @@ function candidateSql(s: string, format: 11 | 12): string {
     LEFT JOIN ${t(s,"typed_telemetry_identifiers")} session ON session.id=usage.session_id
     WHERE record.format=11 AND manifest.participant_id=$2 AND manifest.device_id=$3 AND manifest.state='ready'
       AND manifest.chunk_day=day.day`;
-  // The device's chunks are a small keyed set; joining a materialized copy
-  // hashes them once instead of probing the chunk key per record (2026-10-11
-  // production: 2.75M probes, 22 s of a 36 s statement).
-  return `WITH candidate_chunks AS MATERIALIZED (SELECT id,device_id FROM ${t(s,"telemetry_v12_chunks")}
-      WHERE participant_id=$2 AND device_id=$3)
-    SELECT record.id,CASE record.stream WHEN 'usage' THEN 1 WHEN 'session' THEN 3 ELSE 2 END AS stream,
-      record.occurrence_id,record.observed_at_ms,record.observed_day,record.canonical_digest,
-      record.provider_id,usage.model_id,usage.session_id,chunk.device_id AS source_device_id
-    FROM ${t(s,"telemetry_v12_typed_records")} record
-    JOIN candidate_chunks chunk ON chunk.id=record.chunk_id
-    JOIN candidate_days day ON day.manifest_id=record.manifest_id
-    JOIN ${t(s,"telemetry_v12_day_manifests")} manifest ON manifest.id=record.manifest_id
-    LEFT JOIN ${t(s,"telemetry_v12_typed_usage")} usage ON usage.record_id=record.id
-    WHERE manifest.state='ready' AND manifest.chunk_day=day.day`;
 }
 
-/** Every device's retained history of one format; a caller restricts it by source_device_id. */
-function oldSql(s: string, format: PostgresClassificationFormat): string {
-  // Both disjuncts below bind record.manifest_id to a head-day or predecessor
-  // manifest, so this implied prefilter only lets the scan start from those
-  // manifests instead of every retained v1.2 record; the predicate is unchanged.
-  if(format===12) return `WITH retained_v12_manifests AS MATERIALIZED (
+/** Resolve the two v1.2 scopes once, before paging. Each typed record is
+ * admitted against a chunk with the same manifest. Head and predecessor
+ * membership overlap. Membership tests keep one entry per chunk. */
+function v12ChunkScope(s: string, candidate: boolean): string {
+  if (candidate) return `SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
+    FROM ${t(s,"telemetry_v12_chunks")} chunk
+    JOIN candidate_days day ON day.manifest_id=chunk.manifest_id
+    JOIN ${t(s,"telemetry_v12_day_manifests")} manifest ON manifest.id=chunk.manifest_id
+    WHERE chunk.participant_id=$2 AND chunk.device_id=$3
+      AND manifest.state='ready' AND manifest.chunk_day=day.day`;
+  return `WITH retained_heads AS MATERIALIZED (
       SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domain_heads")} head
-        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id WHERE head.participant_id=$2
-      UNION SELECT bound.manifest_id FROM predecessor_days bound)
-    SELECT record.id,CASE record.stream WHEN 'usage' THEN 1 WHEN 'session' THEN 3 ELSE 2 END AS stream,
-      record.occurrence_id,record.observed_at_ms,record.observed_day,record.canonical_digest,record.provider_id,usage.model_id,usage.session_id,
-      chunk.device_id AS source_device_id
-    FROM ${t(s,"telemetry_v12_typed_records")} record
-    JOIN ${t(s,"telemetry_v12_chunks")} chunk ON chunk.id=record.chunk_id
-    JOIN ${t(s,"telemetry_v12_day_manifests")} retained_manifest ON retained_manifest.id=record.manifest_id
-    LEFT JOIN ${t(s,"telemetry_v12_typed_usage")} usage ON usage.record_id=record.id
-    WHERE record.manifest_id IN (SELECT manifest_id FROM retained_v12_manifests) AND chunk.participant_id=$2 AND (
-      EXISTS (SELECT 1 FROM ${t(s,"telemetry_v12_domain_heads")} head
-        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id
-        WHERE head.participant_id=$2 AND day.manifest_id=record.manifest_id)
+        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id WHERE head.participant_id=$2)
+    SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
+    FROM ${t(s,"telemetry_v12_chunks")} chunk
+    JOIN ${t(s,"telemetry_v12_day_manifests")} retained_manifest ON retained_manifest.id=chunk.manifest_id
+    WHERE chunk.participant_id=$2 AND (
+      chunk.manifest_id IN (SELECT manifest_id FROM retained_heads)
       OR (chunk.device_id=$3 AND retained_manifest.participant_id=$2 AND retained_manifest.device_id=$3 AND retained_manifest.state='ready'
-        AND EXISTS (SELECT 1 FROM predecessor_days bound WHERE bound.manifest_id=retained_manifest.id
-          AND bound.manifest_digest=retained_manifest.manifest_digest AND bound.day=retained_manifest.chunk_day)))`;
+        AND (retained_manifest.id,retained_manifest.manifest_digest,retained_manifest.chunk_day)
+          IN (SELECT manifest_id,manifest_digest,day FROM predecessor_days)))`;
+}
+
+/** Keep each batch on indexed chunk and usage lookups. Without the
+ * lateral fences a hash join can rescan all retained history for each batch. */
+function v12BatchSql(s: string): string {
+  return `SELECT record.id,CASE record.stream WHEN 'usage' THEN 1 WHEN 'session' THEN 3 ELSE 2 END AS stream,
+      record.occurrence_id,record.observed_at_ms,record.observed_day,record.canonical_digest,
+      record.provider_id,usage.model_id,usage.session_id,chunk.device_id AS source_device_id
+    FROM ${work("v12_chunks")} chunk
+    JOIN LATERAL (
+      SELECT id,stream,occurrence_id,observed_at_ms,observed_day,canonical_digest,provider_id,manifest_id
+      FROM ${t(s,"telemetry_v12_typed_records")} WHERE chunk_id=chunk.id OFFSET 0
+    ) record ON record.manifest_id=chunk.manifest_id
+    LEFT JOIN LATERAL (
+      SELECT model_id,session_id FROM ${t(s,"telemetry_v12_typed_usage")}
+      WHERE record.stream='usage' AND record_id=record.id OFFSET 0
+    ) usage ON true
+    WHERE chunk.batch=$1::bigint`;
+}
+
+/** Every device's retained legacy history; a caller restricts it by source_device_id. */
+function oldSql(s: string, format: 10 | 11): string {
   const parent=format===11
     ? `JOIN ${t(s,"typed_v11_record_admissions")} admission ON admission.typed_record_id=record.id
        JOIN ${t(s,"telemetry_v11_day_manifests")} retained_manifest ON retained_manifest.id=admission.manifest_id AND retained_manifest.state='ready'
@@ -161,10 +173,11 @@ function predecessorCte():string{
 }
 
 /** One activation's record and pair sets. Each is built once from the
- * candidateSql/oldSql text the per-page CTEs re-ran, then paged by index.
+ * selected chunks or legacy rows, then paged by index.
  * Session-private: dropped once the proof passes, and discarded with the
  * caller's rollback on any refusal or error (ON COMMIT DROP otherwise). */
-type WorkSet = "candidate" | "rekey_twins" | "rekey_accepted" | `source_${PostgresClassificationFormat}`
+type RecordSet = "candidate" | `source_${PostgresClassificationFormat}`;
+type WorkSet = RecordSet | "v12_chunks" | "rekey_twins" | "rekey_accepted"
   | `${"foreign" | "exact"}_${PostgresClassificationFormat}`;
 function work(name: WorkSet): string { return `pg_temp.${quotePostgresIdentifier(`classification_${name}`)}`; }
 const WORK_SETS: readonly WorkSet[] = ["candidate", "rekey_twins", "rekey_accepted", "source_10", "source_11", "source_12",
@@ -189,26 +202,64 @@ class ClassificationWork {
   private sessionIndexed = false;
   constructor(private readonly client: PostgresClient, private readonly s: string,
     private readonly input: PostgresClassificationActivation, private readonly stages: FailureStageContext) {}
-  private async records(name: WorkSet, sql: string): Promise<number> {
-    const operation = name === "candidate" ? "candidate"
-      : name === "source_10" || name === "source_11" || name === "source_12" ? name : null;
-    if (operation === null) fail();
+  private async v12Records(name: "candidate" | "source_12", values: unknown[]): Promise<number> {
+    const chunks = work("v12_chunks");
+    // Ready manifests may use legacy-only storage. Select only chunks with
+    // typed rows, like the original inner join. The first row's id also
+    // groups physically adjacent admissions without depending on that order.
+    const selected = await this.client.query(`CREATE TEMP TABLE ${chunks} ON COMMIT DROP AS ${workPrelude()}
+      SELECT chunk.*, (row_number() OVER (ORDER BY first_record.id) - 1) / ${V12_CHUNKS_PER_BATCH} AS batch
+      FROM (${v12ChunkScope(this.s, name === "candidate")}) chunk
+      JOIN LATERAL (
+        SELECT id FROM ${t(this.s,"telemetry_v12_typed_records")}
+        WHERE chunk_id=chunk.id ORDER BY record_index LIMIT 1
+      ) first_record ON true`, values);
+    if (selected.rowCount === null) fail();
+    const chunksSelected = number(selected.rowCount);
+    // Even an empty set needs a relation for later joins and closure checks.
+    const batches = Math.max(1, Math.ceil(chunksSelected / V12_CHUNKS_PER_BATCH));
+    if (batches > 1) await this.client.query(`CREATE INDEX ON ${chunks}(batch)`);
+    const sql = v12BatchSql(this.s);
+    let copied = 0;
+    for (let batch = 0; batch < batches; batch++) {
+      const action = batch === 0 ? `CREATE TEMP TABLE ${work(name)} ON COMMIT DROP AS` : `INSERT INTO ${work(name)}`;
+      const result = await this.client.query(`${action} ${sql}`, [batch]);
+      if (result.rowCount === null) fail();
+      copied = number(copied + number(result.rowCount));
+    }
+    // A READY typed chunk is immutable and complete. Refuse a short read
+    // across statements before any re-key, pair or session proof can run.
+    const mismatch = await this.client.query(`SELECT 1 FROM ${chunks}
+      HAVING count(*)<>$1::bigint OR coalesce(sum(record_count),0)<>$2::bigint`, [chunksSelected, copied]);
+    if (mismatch.rows.length) fail();
+    await this.stages.run("work_cleanup", () => this.client.query(`DROP TABLE ${chunks}`));
+    return copied;
+  }
+  private async records(operation: RecordSet): Promise<number> {
     const ctasStage: TelemetryActivationFailureStage = operation === "candidate" ? "candidate_ctas"
       : operation === "source_10" ? "source_10_ctas"
         : operation === "source_11" ? "source_11_ctas" : "source_12_ctas";
     const analyzeStage: TelemetryActivationFailureStage = operation === "candidate" ? "candidate_analyze"
       : operation === "source_10" ? "source_10_analyze"
         : operation === "source_11" ? "source_11_analyze" : "source_12_analyze";
-    const created = await this.stages.run(ctasStage, () => this.client.query(`CREATE TEMP TABLE ${work(name)} ON COMMIT DROP AS ${workPrelude()}
-      SELECT * FROM (${sql}) records`, [vector(this.input), this.input.participantId, this.input.deviceId]));
-    this.built.add(name);
+    const values = [vector(this.input), this.input.participantId, this.input.deviceId];
+    const count = await this.stages.run(ctasStage, async () => {
+      if (operation === "source_12" || (operation === "candidate" && this.input.format === 12)) {
+        return this.v12Records(operation, values);
+      }
+      const sql = operation === "candidate" ? v11CandidateSql(this.s) : oldSql(this.s, operation === "source_10" ? 10 : 11);
+      const created = await this.client.query(`CREATE TEMP TABLE ${work(operation)} ON COMMIT DROP AS ${workPrelude()}
+        SELECT * FROM (${sql}) records`, values);
+      return number(created.rowCount);
+    });
+    this.built.add(operation);
     // Temporary tables have no autovacuum statistics; the pair joins need them.
-    await this.stages.run(analyzeStage, () => this.client.query(`ANALYZE ${work(name)}`));
-    return number(created.rowCount);
+    await this.stages.run(analyzeStage, () => this.client.query(`ANALYZE ${work(operation)}`));
+    return count;
   }
-  candidate(): Promise<number> { return this.records("candidate", candidateSql(this.s, this.input.format)); }
+  candidate(): Promise<number> { return this.records("candidate"); }
   async source(format: PostgresClassificationFormat): Promise<string> {
-    if (!this.built.has(`source_${format}`)) await this.records(`source_${format}`, oldSql(this.s, format));
+    if (!this.built.has(`source_${format}`)) await this.records(`source_${format}`);
     return work(`source_${format}`);
   }
   private async setting(name: string, stage: TelemetryActivationFailureStage): Promise<string> {
@@ -533,6 +584,109 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
   await stages.run("work_mem_restore", () => client.query("SELECT set_config('work_mem',$1,true)",[workMem]));
 }
 
+/** Group already-verified links by the same decoded identity used by
+ * resolveLinks. Each call site supplies a single stream. Keep all variants
+ * and devices so duplicate and chain checks still see every matching link. */
+function byOccurrence(links: readonly LinkRow[]): Map<string, LinkRow[]> {
+  const groups = new Map<string, LinkRow[]>();
+  for (const link of links) {
+    const id = decodeTypedTelemetryId(link.occurrence_id);
+    const group = groups.get(id);
+    if (group) group.push(link);
+    else groups.set(id, [link]);
+  }
+  return groups;
+}
+
+/** An append can still pair every corrected occurrence with its earliest
+ * READY original. Read that proof once per bounded page. A repeated key can
+ * depend on a link written earlier in the same page, so leave those keys on
+ * the ordered single-pair path. Never carry this result across pages. */
+async function v12PairEvidence(
+  client: PostgresClient, s: string, input: PostgresClassificationActivation, stages: FailureStageContext,
+  page: readonly { before_id: string }[], before: ReadonlyMap<string, PostgresClassificationRecord>,
+  headers: Map<string, PostgresClassificationHeader>,
+): Promise<Map<string, PostgresClassificationRecord>> {
+  const proven = new Map<string, PostgresClassificationRecord>();
+  const redirected = new Map<string, string>();
+  for (const stream of ["usage", "session"] as const) {
+    const unique = new Map<string, PostgresClassificationRecord | null>();
+    for (const pair of page) {
+      const original = before.get(pair.before_id);
+      if (!original || original.stream !== stream) continue;
+      unique.set(original.occurrenceId, unique.has(original.occurrenceId) ? null : original);
+    }
+    const ids = [...unique].filter(([, record]) => record !== null).map(([id]) => id);
+    if (ids.length < 2) continue;
+    // A single occurrence can have many variants. Bound the combined
+    // fan-out before hydrating it, without imposing a new acceptance limit.
+    const dense = await stages.run("pair_link_evidence", () => client.query(`SELECT 1
+      FROM ${t(s, "telemetry_classification_correction_links")}
+      WHERE participant_id=$1 AND stream=$2 AND occurrence_id=ANY($3::bytea[])
+      LIMIT 1 OFFSET ${PAGE}`, [input.participantId, stream, ids.map(encodeTypedTelemetryId)]));
+    if (dense.rows.length) continue;
+    const links = byOccurrence(await stages.run("pair_link_evidence",
+      () => readLinks(client, s, input.participantId, stream, ids, input.generationId)));
+    for (const id of ids) {
+      const original = unique.get(id)!;
+      const terminal = resolveLinks(original, links.get(id) ?? []);
+      if (terminal.format !== 12) continue;
+      if (terminal.recordId === original.recordId) proven.set(original.recordId, original);
+      else redirected.set(original.recordId, terminal.recordId);
+    }
+  }
+  if (redirected.size) {
+    const terminal = await stages.run("pair_record_evidence",
+      () => readPostgresClassificationRecords(client, s, 12, [...redirected.values()]));
+    const proofs = await stages.run("pair_header_evidence",
+      () => readPostgresClassificationHeaderProofs(client, s, [...terminal.values()], input.participantId, input.deviceId));
+    for (const [key, value] of proofs) headers.set(key, value);
+    for (const [originalId, terminalId] of redirected) {
+      const record = terminal.get(terminalId);
+      if (!record) fail();
+      proven.set(originalId, record);
+    }
+  }
+  return proven;
+}
+
+// Each link has two canonical records capped at 16 KiB apiece. Bound the
+// payload to 1 MiB of record JSON per insert, even on a full 200-pair page.
+const LINKS_PER_INSERT = 32;
+type PendingLink = { values: unknown[]; key: unknown[]; digest: string };
+const LINK_VALUE_ROW = `($1,$2,$3,$4,decode($5,'hex'),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
+  decode($25,'hex'),decode($26,'hex'),decode($27,'hex'),decode($28,'hex'),$29,$30,$31,$32,$33,$34,$35,clock_timestamp())`;
+
+/** Only independent, ordered proofs share a statement. Bind every value.
+ * A conflict still requires the exact stored digest for that owner and key. */
+async function insertLinks(client: PostgresClient, s: string, stages: FailureStageContext, links: PendingLink[]): Promise<void> {
+  if (!links.length) return;
+  if (links.length > LINKS_PER_INSERT) fail();
+  const parameters: unknown[] = [];
+  const rows = links.map(link => {
+    const offset = parameters.length;
+    parameters.push(...link.values);
+    return LINK_VALUE_ROW.replace(/\$(\d+)/gu, (_, position) => "$" + (offset + Number(position)));
+  });
+  const inserted = await stages.run("pair_link_insert", () => client.query<{link_digest: Uint8Array}>(`INSERT INTO ${t(s,"telemetry_classification_correction_links")} (
+      method_version,kind,participant_id,device_id,owner_digest,owner_revision,authority_epoch,stream,occurrence_id,observed_at_ms,
+      before_format,after_format,before_record_id,after_record_id,before_namespace,after_namespace,before_chunk_id,after_chunk_id,
+      before_manifest_id,after_manifest_id,before_chunk_digest,after_chunk_digest,before_manifest_digest,after_manifest_digest,
+      before_digest,after_digest,invariant_digest,link_digest,before_record_json,after_record_json,
+      predecessor_token_hash,previous_generation_id,input_revision,generation_id,activation_manifest_digest,created_at)
+      VALUES ${rows.join(",")}
+      ON CONFLICT (participant_id,device_id,stream,occurrence_id,before_format,before_namespace,before_digest) DO NOTHING RETURNING link_digest`, parameters));
+  if (inserted.rows.length === links.length) return;
+  // RETURNING omits conflicted rows. Reconcile by key, never by the
+  // position of the remaining results.
+  for (const link of links) {
+    const prior = (await stages.run("pair_link_reconcile", () => client.query<{link_digest:Uint8Array}>(`SELECT link_digest FROM ${t(s,"telemetry_classification_correction_links")}
+        WHERE participant_id=$1 AND device_id=$2 AND stream=$3 AND occurrence_id=$4 AND before_format=$5
+        AND before_namespace=$6 AND before_digest=decode($7,'hex')`, link.key))).rows;
+    if (prior.length !== 1 || hex(prior[0]!.link_digest) !== link.digest) fail();
+  }
+}
+
 async function prepareClassificationPairs(client: PostgresClient, s: string, input: PostgresClassificationActivation,
   owner: {owner_digest:string;revision:string;authority_epoch:string}|null, sets: ClassificationWork,
   stages: FailureStageContext): Promise<void> {
@@ -570,20 +724,28 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
       // A historical replay may correct thousands of events. Fetch both header sets once per bounded page.
       const priorProofByRecord=await stages.run("pair_header_evidence", () => readPostgresClassificationHeaderProofs(client,s,[...before.values()],input.participantId,input.deviceId));
       const afterHeaders=await stages.run("pair_header_evidence", () => readPostgresClassificationHeaderProofs(client,s,[...after.values()],input.participantId,input.deviceId));
-      for(const row of page){
+      const resolved = beforeFormat === 12
+        ? await v12PairEvidence(client, s, input, stages, page, before, priorProofByRecord)
+        : null;
+      const prepareLink = async (row: typeof page[number]): Promise<PendingLink | null> => {
         let oldRecord=before.get(row.before_id);const newRecord=after.get(row.after_id);
         if(!oldRecord||!newRecord||oldRecord.deviceId!==input.deviceId||newRecord.deviceId!==input.deviceId
           ||oldRecord.stream!==newRecord.stream||oldRecord.occurrenceId!==newRecord.occurrenceId
           ||oldRecord.observedAtMs!==newRecord.observedAtMs||oldRecord.stream==="quota") fail();
-        const beforeStream=oldRecord.stream,beforeOccurrence=oldRecord.occurrenceId;
-        const links=await stages.run("pair_link_evidence", () => readLinks(client,s,input.participantId,beforeStream,[beforeOccurrence],input.generationId));
-        const terminal=resolveLinks(oldRecord,links);
-        if(terminal.recordId!==oldRecord.recordId||terminal.format!==oldRecord.format){
-          oldRecord=(await stages.run("pair_record_evidence", () => readPostgresClassificationRecords(client,s,terminal.format,[terminal.recordId]))).get(terminal.recordId)!;
-          if(!oldRecord) fail();
+        const proven = resolved?.get(row.before_id);
+        if (proven) oldRecord = proven;
+        else {
+          const beforeStream=oldRecord.stream,beforeOccurrence=oldRecord.occurrenceId;
+          const links=await stages.run("pair_link_evidence", () => readLinks(client,s,input.participantId,beforeStream,[beforeOccurrence],input.generationId));
+          const terminal=resolveLinks(oldRecord,links);
+          if(terminal.recordId!==oldRecord.recordId||terminal.format!==oldRecord.format){
+            oldRecord=(await stages.run("pair_record_evidence", () => readPostgresClassificationRecords(client,s,terminal.format,[terminal.recordId]))).get(terminal.recordId)!;
+            if(!oldRecord) fail();
+          }
         }
         if(oldRecord.stream==="quota") fail();
         const actualBeforeFormat=oldRecord.format;
+        if (proven && !priorProofByRecord.has(`${actualBeforeFormat}:${oldRecord.recordId}`)) fail();
         const oldHeader=priorProofByRecord.get(`${actualBeforeFormat}:${oldRecord.recordId}`)
           ?? (await stages.run("pair_header_evidence", () => readPostgresClassificationHeaderProofs(client,s,[oldRecord],input.participantId,input.deviceId))).get(`${actualBeforeFormat}:${oldRecord.recordId}`)!;
         const newHeader=afterHeaders.get(`${input.format}:${newRecord.recordId}`)!;
@@ -595,7 +757,7 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
           if(actualBeforeFormat<12&&input.format===12) candidateJson=telemetryV12AnalyticalProjection(oldRecord.stream,JSON.parse(candidateJson) as TelemetryV12Record);
           if(actualBeforeFormat===10&&input.format>10){const projection=telemetryV11LegacyProjection(oldRecord.stream,JSON.parse(candidateJson) as TelemetryV11Record);if(!projection) fail();candidateJson=projection.canonicalRecord;}
           if(candidateJson!==oldRecord.recordJson) fail();
-          continue;
+          return null;
         }
         const tuple=[POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
           oldRecord.stream,oldRecord.occurrenceId,oldRecord.observedAtMs,actualBeforeFormat,input.format,
@@ -604,29 +766,40 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
           proof.beforeDigest,proof.afterDigest,proof.invariantDigest,number(owner.revision),number(owner.authority_epoch),
           input.predecessorTokenHash,input.previousGenerationId,input.inputRevision,input.generationId,input.manifestDigest];
         const linkDigest=await sha256Hex(canonicalTelemetryV11Json(tuple));
-        const inserted=await stages.run("pair_link_insert", () => client.query<{link_digest:Uint8Array}>(`INSERT INTO ${t(s,"telemetry_classification_correction_links")} (
-          method_version,kind,participant_id,device_id,owner_digest,owner_revision,authority_epoch,stream,occurrence_id,observed_at_ms,
-          before_format,after_format,before_record_id,after_record_id,before_namespace,after_namespace,before_chunk_id,after_chunk_id,
-          before_manifest_id,after_manifest_id,before_chunk_digest,after_chunk_digest,before_manifest_digest,after_manifest_digest,
-          before_digest,after_digest,invariant_digest,link_digest,before_record_json,after_record_json,
-          predecessor_token_hash,previous_generation_id,input_revision,generation_id,activation_manifest_digest,created_at)
-          VALUES ($1,$2,$3,$4,decode($5,'hex'),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
-            decode($25,'hex'),decode($26,'hex'),decode($27,'hex'),decode($28,'hex'),$29,$30,$31,$32,$33,$34,$35,clock_timestamp())
-          ON CONFLICT (participant_id,device_id,stream,occurrence_id,before_format,before_namespace,before_digest) DO NOTHING RETURNING link_digest`,
-          [POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
+        return {
+          digest: linkDigest,
+          key: [input.participantId,input.deviceId,oldRecord.stream,
+            encodeTypedTelemetryId(oldRecord.occurrenceId),actualBeforeFormat,oldRecord.sourceNamespace,proof.beforeDigest],
+          values: [POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
             owner.revision,owner.authority_epoch,oldRecord.stream,encodeTypedTelemetryId(oldRecord.occurrenceId),oldRecord.observedAtMs,
             actualBeforeFormat,input.format,oldRecord.recordId,newRecord.recordId,oldRecord.sourceNamespace,newRecord.sourceNamespace,
             oldRecord.chunkId,newRecord.chunkId,oldRecord.manifestId,newRecord.manifestId,oldHeader.chunkDigest,newHeader.chunkDigest,
             oldHeader.manifestDigest,newHeader.manifestDigest,proof.beforeDigest,proof.afterDigest,proof.invariantDigest,linkDigest,
             proof.beforeRecordJson,proof.afterRecordJson,input.predecessorTokenHash,input.previousGenerationId,input.inputRevision,
-            input.generationId,input.manifestDigest]));
-        if(!inserted.rows.length){
-          const prior=(await stages.run("pair_link_reconcile", () => client.query<{link_digest:Uint8Array}>(`SELECT link_digest FROM ${t(s,"telemetry_classification_correction_links")}
-            WHERE participant_id=$1 AND device_id=$2 AND stream=$3 AND occurrence_id=$4 AND before_format=$5
-              AND before_namespace=$6 AND before_digest=decode($7,'hex')`,[input.participantId,input.deviceId,oldRecord.stream,
-              encodeTypedTelemetryId(oldRecord.occurrenceId),actualBeforeFormat,oldRecord.sourceNamespace,proof.beforeDigest]))).rows;
-          if(prior.length!==1||hex(prior[0]!.link_digest)!==linkDigest) fail();
+            input.generationId,input.manifestDigest],
+        };
+      };
+
+      // Only prefetched, independent v1.2 pairs have no further reads.
+      // Repeated occurrences must see the preceding write before resolving.
+      for (let start = 0; start < page.length;) {
+        let end = start + 1;
+        if (resolved?.has(page[start]!.before_id)) {
+          while (end < page.length && end - start < LINKS_PER_INSERT && resolved.has(page[end]!.before_id)) end++;
         }
+        const outcomes = await Promise.allSettled(page.slice(start, end).map(prepareLink));
+        const links: PendingLink[] = [];
+        for (const outcome of outcomes) {
+          if (outcome.status === "rejected") {
+            // Preserve the original proof order, including the valid prefix
+            // on a later refusal. The caller rolls the whole transaction back.
+            if (outcome.reason instanceof PostgresClassificationCorrectionError) await insertLinks(client, s, stages, links);
+            throw outcome.reason;
+          }
+          if (outcome.value) links.push(outcome.value);
+        }
+        await insertLinks(client, s, stages, links);
+        start = end;
       }
       oldCursor=page.at(-1)!.before_id;newCursor=page.at(-1)!.after_id;
       if(rows.length<=PAGE) break;
@@ -713,9 +886,9 @@ async function assertSessionClassificationClosure(client: PostgresClient,s:strin
         for(const format of [10,11,12] as const){
           const ids=page.filter(row=>row.format===format).map(row=>row.id);if(!ids.length) continue;
           const records=await stages.run("session_closure_usage_records", () => readPostgresClassificationRecords(client,s,format,ids));
-          const links=await stages.run("session_closure_links", () => readLinks(client,s,input.participantId,"usage",[...new Set([...records.values()].map(row=>row.occurrenceId))],input.generationId));
+          const links=byOccurrence(await stages.run("session_closure_links", () => readLinks(client,s,input.participantId,"usage",[...new Set([...records.values()].map(row=>row.occurrenceId))],input.generationId)));
           for(const record of records.values()){
-            const effective=resolveLinks(record,links);
+            const effective=resolveLinks(record,links.get(record.occurrenceId) ?? []);
             const provider=(JSON.parse(effective.recordJson) as {provider?:unknown}).provider;
             if(typeof provider!=="string") fail();providers.add(provider);
             if(provider!=="openai_codex"||providers.size>1) fail();

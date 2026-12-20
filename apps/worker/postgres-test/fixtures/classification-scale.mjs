@@ -129,18 +129,19 @@ async function v12Authorization(pool, schema, principal, chunkRowId, r2Key, nowE
   return { envelopeDigest, authorizationId };
 }
 
-/** Stage one READY v1.2 day of `records` (any streams) in 200-record chunks. */
+/** Stage one READY v1.2 day of `records` (any streams) in chunks of up to 200 records. */
 export async function stageScaleV12Day(modules, pool, schema, options, principal, day, records,
-  { parserVersion = "synthetic-scale-pg17" } = {}) {
+  { parserVersion = "synthetic-scale-pg17", recordsPerChunk = 200 } = {}) {
+  if (!Number.isInteger(recordsPerChunk) || recordsPerChunk < 1 || recordsPerChunk > 200) throw new RangeError("recordsPerChunk");
   const consent = telemetryV12RequiredConsent();
   const byStream = { quota: [], session: [], usage: [] };
   for (const record of records) byStream[recordStream(record)].push(record);
   const chunks = [];
   for (const stream of ["quota", "session", "usage"]) {
-    for (let offset = 0; offset < byStream[stream].length; offset += 200) {
-      const slice = byStream[stream].slice(offset, offset + 200);
+    for (let offset = 0; offset < byStream[stream].length; offset += recordsPerChunk) {
+      const slice = byStream[stream].slice(offset, offset + recordsPerChunk);
       chunks.push({ schemaVersion: "telemetry-contribution-v1.2", manifestDigest: "0".repeat(64),
-        chunkId: `${stream}:${day}:${offset / 200}`, chunkRevision: 1, parserVersion,
+        chunkId: `${stream}:${day}:${offset / recordsPerChunk}`, chunkRevision: 1, parserVersion,
         consent, records: slice, chunkDigest: sha256Hex(canonicalTelemetryV12Json(slice)) });
     }
   }
@@ -257,10 +258,11 @@ export function scaleV11DomainManifest(predecessor, days) {
   return value;
 }
 
-/** Wrap a pool so every statement's family and server-observed duration is recorded (no SQL or values kept). */
+/** Aggregate as each statement settles. Only explicit EXPLAIN steps need
+ * the synthetic SQL and bind values to reconstruct the temporary tables. */
 export function statementTimer(pool) {
-  const entries = [];
-  let active = false;
+  const entries = [], families = new Map();
+  let active = false, explain = false, statements = 0;
   pool.on("connect", (client) => {
     const query = client.query.bind(client);
     client.query = (...args) => {
@@ -268,19 +270,20 @@ export function statementTimer(pool) {
       const started = process.hrtime.bigint();
       const result = query(...args);
       if (!active || !result?.then) return result;
-      return result.then((value) => {
-        entries.push({ family: statementFamily(text), ms: Number(process.hrtime.bigint() - started) / 1e6, text,
-          values: Array.isArray(args[1]) ? args[1] : [] });
-        return value;
-      }, (error) => {
-        entries.push({ family: statementFamily(text), ms: Number(process.hrtime.bigint() - started) / 1e6, text, error: error.code ?? "error" });
-        throw error;
+      return result.finally(() => {
+        const ms = Number(process.hrtime.bigint() - started) / 1e6;
+        const family = statementFamily(text);
+        statements += 1;
+        const current = families.get(family) ?? { calls: 0, totalMs: 0, maxMs: 0 };
+        current.calls += 1; current.totalMs += ms; current.maxMs = Math.max(current.maxMs, ms);
+        families.set(family, current);
+        if (explain) entries.push({ family, ms, text, values: Array.isArray(args[1]) ? args[1] : [] });
       });
     };
   });
   return {
-    start() { entries.length = 0; active = true; },
-    stop() { active = false; return entries.splice(0); },
+    start(keepSql = false) { entries.length = 0; families.clear(); statements = 0; explain = keepSql; active = true; },
+    stop() { active = false; return { entries: entries.splice(0), statements, families: summarize(families) }; },
   };
 }
 
@@ -288,6 +291,7 @@ export function statementTimer(pool) {
 export function statementFamily(text) {
   const rules = [
     [/^CREATE TEMP TABLE pg_temp\."classification_rekey_twins"/u, () => "proof:rekeyed"],
+    [/^INSERT INTO (pg_temp\."classification_(?:candidate|source_12)") /u, (m) => `temp:${m[1]}`],
     [/^CREATE TEMP TABLE\s+(\S+)/u, (m) => `temp:${m[1]}`],
     [/^CREATE INDEX\s+ON\s+(\S+)/u, (m) => `temp_index:${m[1]}`],
     [/^ANALYZE\s+(\S+)/u, (m) => `temp_analyze:${m[1]}`],
@@ -309,13 +313,7 @@ export function statementFamily(text) {
   for (const [pattern, name] of rules) { const match = pattern.exec(text); if (match) return name(match); }
   return "other";
 }
-export function summarize(entries) {
-  const families = new Map();
-  for (const entry of entries) {
-    const current = families.get(entry.family) ?? { calls: 0, totalMs: 0, maxMs: 0 };
-    current.calls += 1; current.totalMs += entry.ms; current.maxMs = Math.max(current.maxMs, entry.ms);
-    families.set(entry.family, current);
-  }
+function summarize(families) {
   return Object.fromEntries([...families].sort((a, b) => b[1].maxMs - a[1].maxMs)
     .map(([family, value]) => [family, { calls: value.calls, totalMs: Math.round(value.totalMs), maxMs: Math.round(value.maxMs) }]));
 }
