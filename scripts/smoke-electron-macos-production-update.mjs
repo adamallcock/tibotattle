@@ -36,7 +36,8 @@ const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v5': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5, predecessorUserVersion: 12 }),
   'tibotattle-production-electron-update-intake-v6': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, predecessorUserVersion: 12, checkPostRestartActivity: true }),
   'tibotattle-production-electron-update-intake-v7': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, predecessorUserVersion: 12, checkPostRestartActivity: true }),
-  'tibotattle-production-electron-update-intake-v8': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8, predecessorUserVersion: 12, checkPostRestartActivity: true }),
+  'tibotattle-production-electron-update-intake-v8': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8,
+    predecessorUserVersion: 12, checkPostRestartActivity: true, expectV14ModelTokenColumn: true }),
 });
 const retainedProductionUpdateRoute = input => PRODUCTION_UPDATE_ROUTES[input.schemaVersion]?.predecessorUserVersion !== undefined;
 const ELECTRON_020 = resolveMacOSProductionUpdatePredecessor({ schemaVersion: 'tibotattle-production-electron-update-intake-v1' });
@@ -208,6 +209,23 @@ export async function writeProductionUpdatePostRestartActivity(codexHome) {
 
 export function readProductionUpdateHistoryPartition(stateRoot, index) {
   return readSignedReplacementState(stateRoot, index, { partitionAt: POST_RESTART_ACTIVITY_TIME });
+}
+
+export async function readProductionUpdateExpectedSuccessorHistory(stateRoot, index, schemaVersion, seeded, settings, sharing) {
+  const route = PRODUCTION_UPDATE_ROUTES[schemaVersion];
+  const before = await readSignedReplacementState(stateRoot, index, {
+    partitionAt: route?.checkPostRestartActivity ? POST_RESTART_ACTIVITY_TIME : undefined,
+    expectV14ModelTokenColumn: route?.expectV14ModelTokenColumn,
+  });
+  // Check the original v12 digest before using the expected v14 digest.
+  assertSignedReplacementContinuity(seeded, before, settings, sharing);
+  if (route?.checkPostRestartActivity && (before.quotaOccurrences !== 2 || before.additional.quotaOccurrences !== 0)) {
+    fail('predecessor_fixture_state');
+  }
+  if (!route?.expectV14ModelTokenColumn) return before;
+  const { v14RecordDigest, ...retained } = before;
+  if (typeof v14RecordDigest !== 'string') fail('predecessor_fixture_state');
+  return { ...retained, recordDigest: v14RecordDigest };
 }
 
 export async function readProductionUpdatePostRestartActivity({ stateRoot, before, settings, sharing, priorAdditional } = {}) {
@@ -649,12 +667,8 @@ export async function runProductionUpdate(options) {
       await until(async () => (await inspectNativeElectronHandoverCompletion({ userDataRoot: profile })).status === 'completed', 120000, 'predecessor_migration');
       const stateRoot = join(profile, 'companion-state'), settingsFile = join(profile, 'desktop-settings', 'desktop-settings-v1.json');
       const sharing = await until(async () => { const value = await active.readSharing(); return value?.available && value?.current ? value : null; }, 30000, 'sharing');
-      const before = route?.checkPostRestartActivity
-        ? await readProductionUpdateHistoryPartition(stateRoot, index) : await readSignedReplacementState(stateRoot, index);
-      assertSignedReplacementContinuity(seeded, before, JSON.parse(await readFile(settingsFile)), sharing);
-      if (route?.checkPostRestartActivity && (before.quotaOccurrences !== 2 || before.additional.quotaOccurrences !== 0)) {
-        fail('predecessor_fixture_state');
-      }
+      const before = await readProductionUpdateExpectedSuccessorHistory(stateRoot, index, input.schemaVersion,
+        seeded, JSON.parse(await readFile(settingsFile)), sharing);
       await absent(join(stateRoot, 'accountless-device-binding-v1.json'));
       // The namespace's static dependencies remain loaded after owned scratch
       // removal; the readiness probe uses only its read-only public API.

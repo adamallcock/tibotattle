@@ -140,6 +140,14 @@ It checks the earlier reader's exact refusal and the new reader's ability to
 read the same history. No intermediate format or altered metadata qualifies.
 Each poll binds the same process and the same readiness deadline.
 
+The v8 continuity check first verifies the complete format-12 rows against
+the seed. It derives the expected format-14 usage rows by appending
+`model_token_id: null` to each retained row. The retired synthetic source
+cannot supply a model token. The runner compares every column returned by
+the successor, including the new field. An absent field, a non-null token,
+an unexpected column or any change to the prior values fails the check.
+Earlier routes retain their original comparisons.
+
 Historical v4 through v7 require intact format-12 metadata and read-only continuity reads, checking
 the same updater-created process identity before and after each read. It does
 not accept another format or a current-format integrity failure. The same fixed

@@ -738,6 +738,48 @@ test('retained-source fixture uses real ingestion and leaves one discoverable co
   assert.deepEqual(await readSignedReplacementState(native), seeded);
 });
 
+test('v8 verifies the original v12 digest and requires exactly one new null model-token field', async t => {
+  const { stateRoot } = await successorStateFixture(t);
+  const settings = { language: 'es', appearance: 'dark', refreshIntervalSeconds: 900, startAtLogin: false };
+  const sharing = { enabled: false, transportStatus: 'off', noticeDue: false, basis: 'legacy_preserved' };
+  const schema = recoveryFixture('darwin-arm64').schemaVersion;
+  // Supply the signed readers' two different row shapes without changing a database.
+  const reader = ({ version = 12, fields = {}, used = 41 } = {}) => ({
+    openLocalUnifiedIndex(_path, options) {
+      assert.deepEqual(options, { readOnly: true });
+      return { close() {}, prepare(sql) {
+        if (sql === 'PRAGMA quick_check') return { get: () => ({ quick_check: 'ok' }) };
+        if (sql === 'PRAGMA user_version') return { get: () => ({ user_version: version }) };
+        const rows = [1, 2].map(id => ({ id, observed_at_ms: id }));
+        if (sql === 'SELECT * FROM usage_event ORDER BY event_key') {
+          return { all: () => rows.map(row => ({ ...row, tokens_in_uncached: 100 + row.id, tokens_out_text: 5, ...fields })) };
+        }
+        if (sql === 'SELECT * FROM quota_observation ORDER BY id') return { all: () => rows.map(row => ({ ...row, used_percent: used })) };
+        assert.equal(sql, 'SELECT * FROM quota_occurrence ORDER BY id');
+        return { all: () => rows };
+      } };
+    },
+  });
+  const baseline = await readSignedReplacementState(stateRoot, reader());
+  const expected = await runner.readProductionUpdateExpectedSuccessorHistory(stateRoot, reader(), schema, baseline, settings, sharing);
+  const migrated = { version: 14, fields: { model_token_id: null } };
+  const actual = await readSignedReplacementState(stateRoot, reader(migrated));
+  assert.notEqual(baseline.recordDigest, actual.recordDigest);
+  assert.equal(assertSignedReplacementContinuity(expected, actual, settings, sharing), true);
+  assert.equal((await runner.readProductionUpdateExpectedSuccessorHistory(stateRoot, reader(),
+    'tibotattle-production-electron-update-intake-v7', baseline, settings, sharing)).recordDigest, baseline.recordDigest);
+  for (const input of [{ version: 11 }, { fields: { model_token_id: null } }, { fields: { tokens_out_text: 8 } }]) {
+    await assert.rejects(runner.readProductionUpdateExpectedSuccessorHistory(stateRoot, reader(input), schema, baseline, settings, sharing),
+      { replacementStage: 'retained_state_changed' });
+  }
+  for (const input of [{ fields: {} }, { fields: { model_token_id: 1 } }, { fields: { ...migrated.fields, unexpected: null } },
+    { fields: { ...migrated.fields, tokens_out_text: 8 } }, { used: 90 }]) {
+    const changed = await readSignedReplacementState(stateRoot, reader({ ...migrated, ...input }));
+    assert.throws(() => assertSignedReplacementContinuity(expected, changed, settings, sharing),
+      { replacementStage: 'retained_state_changed' });
+  }
+});
+
 test('v6 post-restart activity adds one indexed event and quota observation without changing retired history', async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'production-restart-activity-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
