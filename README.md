@@ -286,8 +286,11 @@ TiboTattle publishes desktop installers for macOS, Windows x64 and Linux x64,
 with an operational optional hosted service. The current published version and
 user-facing history are listed in the [changelog](CHANGELOG.md) and on the
 [GitHub Releases page](https://github.com/adamallcock/tibotattle/releases).
-Version 0.1.32 recognizes GPT-6.3 Astra and GPT-6.3 Astra Healthcare in local
-Codex usage. [0.1.32 release notes](release-notes/0.1.32.md)
+Version 0.1.33 keeps eligible model names for future catalog updates.
+Choose **Update local usage** to recover names from retained Codex logs.
+Read the [release notes](release-notes/0.1.33.md) for the one-way index
+upgrade and how optional sharing handles custom model names.
+
 TiboTattle is not a provider-authoritative billing dashboard: quota estimates
 carry explicit uncertainty, and unknown models or tiers remain explicit rather
 than silently defaulted. The maintained [current status matrix](docs/current-status.md)
