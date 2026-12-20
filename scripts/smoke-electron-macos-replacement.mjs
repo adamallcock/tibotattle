@@ -126,7 +126,8 @@ function summarizeReplacementRows(usage, quota) {
     recordDigest: replacementRecordDigest({ usage, quota }) };
 }
 
-export async function readSignedReplacementState(root, index = { openLocalUnifiedIndex }, { partitionAt } = {}) {
+export async function readSignedReplacementState(root, index = { openLocalUnifiedIndex },
+  { partitionAt, expectV14ModelTokenColumn = false } = {}) {
   const database = index.openLocalUnifiedIndex(join(root, INDEX), { readOnly: true });
   let rows;
   try {
@@ -141,8 +142,20 @@ export async function readSignedReplacementState(root, index = { openLocalUnifie
         return { ...summarizeReplacementRows(usage.filter(select), quota.filter(select)),
           quotaOccurrences: selectedOccurrences.length, quotaOccurrenceDigest: replacementRecordDigest(selectedOccurrences) };
       };
-      rows = { ...summarizePartition(row => row.observed_at_ms < partitionAt),
+      const retained = row => row.observed_at_ms < partitionAt;
+      rows = { ...summarizePartition(retained),
         additional: summarizePartition(row => row.observed_at_ms >= partitionAt) };
+      if (expectV14ModelTokenColumn) {
+        // The retired fixture has no source from which to recover a name. Model
+        // the one additive change on the predecessor only. The successor must
+        // match in full, including the new column and its exact null value.
+        if (database.prepare('PRAGMA user_version').get().user_version !== 12
+          || usage.some(row => Object.hasOwn(row, 'model_token_id'))) fail('retained_state_changed');
+        rows.v14RecordDigest = replacementRecordDigest({
+          usage: usage.filter(retained).map(row => ({ ...row, model_token_id: null })),
+          quota: quota.filter(retained),
+        });
+      }
     }
   } finally { database.close(); }
   return { ...rows, saltDigest: await fileHash(join(root, SALT)),
