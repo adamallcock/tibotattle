@@ -50,12 +50,9 @@ import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { runTelemetryV11Sync } from "../test/helpers/contribution-v11-runner.js";
 import {
   createTelemetryV11Envelope,
-  createUnifiedIndexWriter,
-  openLocalUnifiedIndex,
-  outcomeOrdinal,
-  reasoningEffortOrdinal,
   runIncrementalContributionSyncOnce,
   syncPreparedContributionEntryOnce,
+  writeUnifiedIndex,
 } from "../test/helpers/contribution-shipped-client.js";
 
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
@@ -536,33 +533,6 @@ test("a shipped accountless v1.1-only client enrolls, uploads under the v1.1 gra
   assert.equal((await base.query(`SELECT revision::int AS revision FROM ${t("telemetry_v11_domain_heads")}
     WHERE participant_id = $1`, [participantId])).rows[0].revision, 1);
 }));
-
-/** root test/contribution-v1-sync-engine.test.js writeEvents: a real local unified index. */
-async function writeUnifiedIndex(file, events) {
-  const database = openLocalUnifiedIndex(file, { readOnly: false, create: true });
-  const writer = createUnifiedIndexWriter(database, { contractVersion: "telemetry-contribution-v0.1" });
-  const accountScopeId = writer.internAccountScope({
-    status: "unavailable", reason: "missing_account", planType: null, scopeLocal: null,
-  });
-  for (const event of events) {
-    writer.writeUsageEvent({
-      eventKey: event.eventKey, observedAtMs: event.observedAtMs, sessionLocal: Buffer.alloc(32, 0x0c),
-      accountScopeId, modelId: writer.internModel("gpt-5.6-sol", "recognized"),
-      tierId: writer.internTier({
-        apiServiceTier: "unknown", billingSurface: "chatgpt_subscription", codexSpeedMode: "standard",
-        tierSource: "rollout_thread_settings", providerTierRaw: "default",
-      }),
-      surfaceId: writer.internSurface({
-        agentScope: "root", surface: "extension_or_ide", threadSource: "rollout", lineageDisposition: "standalone",
-      }),
-      quotaObservationId: null, reasoningEffort: reasoningEffortOrdinal("medium"), outcome: outcomeOrdinal("unknown"),
-      tokensInUncached: event.tokens, tokensInCacheRead: null, tokensInCacheWrite: null,
-      tokensInCacheWrite5m: null, tokensInCacheWrite1h: null, tokensOutText: 1, tokensOutReasoning: null,
-      tokensOutCombined: null, totalInputContext: null,
-    });
-  }
-  await writer.close({ integrityCheck: true, fsyncPath: null });
-}
 
 test("the shipped v1.0 sync engine authorizes with three keys, uploads through the real preamble, and re-runs idempotently", {
   skip: !PG_TEST_SOCKET, timeout: 300_000,
