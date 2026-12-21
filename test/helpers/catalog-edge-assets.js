@@ -109,10 +109,15 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
       }
       priorTag = currentTag;
       priorVersion = verified.latestVersion;
+      // Read the full response before disposing the Worker. A missing
+      // version must serve the site's 404 page without any catalog bytes.
+      const notFound = await readFile(join(output, "404.html"));
       for (const missing of [2, verified.signedHighest + 1]) {
         const response = await mf.dispatchFetch(origin + "/catalog/v1/manifest-" + missing + ".json", { redirect: "manual" });
         assert.equal(response.status, 404);
-        await response.body?.cancel();
+        assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+        assert.match(response.headers.get("content-type"), /^text\/html(?:;|$)/iu);
+        assert.ok(notFound.equals(Buffer.from(await response.arrayBuffer())), "expected the generated 404 page");
       }
       assert.equal(outbound, 0, "the feed must be served from static assets");
       return served;
