@@ -19,6 +19,8 @@ on:
       - "packages/telemetry-contract/src/catalog-manifest*.js"
       - "src/platform/catalog-manifest-crypto.js"
       - "test/helpers/catalog-*.js"
+      - "test/tool-inventory.test.js"
+      - "tools/tool-inventory.json"
       - "test/web-release-lane.test.js"
       - "test/public-release-site-preview.test.js"
       - "test/electron-public-site.test.js"
@@ -71,6 +73,8 @@ on:
       - "packages/telemetry-contract/src/catalog-manifest*.js"
       - "src/platform/catalog-manifest-crypto.js"
       - "test/helpers/catalog-*.js"
+      - "test/tool-inventory.test.js"
+      - "tools/tool-inventory.json"
       - "test/web-release-lane.test.js"
       - "test/public-release-site-preview.test.js"
       - "test/electron-public-site.test.js"
@@ -141,6 +145,9 @@ jobs:
 
       - name: Enforce immutable workflow dependencies and runner policy
         run: node ./scripts/check-release-workflow-policy.mjs
+
+      - name: Check the catalog tooling inventory
+        run: node --test test/tool-inventory.test.js
 
       - name: Verify the catalog change against its Git base
         env:

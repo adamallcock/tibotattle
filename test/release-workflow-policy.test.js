@@ -88,6 +88,7 @@ function assertCatalogReleaseWorkflow(workflow, siteTests) {
       "scripts/build-public-release-site.js", "apps/worker/scripts/stage-production-assets.mjs",
       "apps/worker/package.json", "apps/worker/package-lock.json", "apps/worker/scripts/production-*.mjs",
       "packages/telemetry-contract/src/catalog-manifest*.js", "src/platform/catalog-manifest-crypto.js",
+      "test/tool-inventory.test.js", "tools/tool-inventory.json",
       "test/helpers/catalog-*.js", "test/web-release-lane.test.js", "test/public-release-site.test.js",
     ]) assert.ok(section.includes(`      - "${path}"\n`), path + " must trigger both events");
   }
@@ -97,6 +98,7 @@ function assertCatalogReleaseWorkflow(workflow, siteTests) {
   const steps = workflow.split("\n      - name: ");
   const at = steps.findIndex(step => step.startsWith("Verify the catalog change against its Git base\n"));
   assert.ok(at > 0 && steps.slice(0, at).some(step => step.includes("pnpm install --frozen-lockfile --ignore-scripts")));
+  assert.equal(steps[at - 1].trim(), "Check the catalog tooling inventory\n        run: node --test test/tool-inventory.test.js");
   assert.equal(steps[at].trim(), `Verify the catalog change against its Git base
         env:
           CATALOG_BASE_COMMIT: \${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.base.sha || github.event.before }}
@@ -116,6 +118,7 @@ test("release trust checks the selected Git catalog and both publication lanes w
   const siteTests = scripts["product:release-site:test"];
   assertCatalogReleaseWorkflow(workflow, siteTests);
   for (const mutate of [
+    text => text.replace("node --test test/tool-inventory.test.js", "node --test test/tool-inventory.test.js || true"),
     text => text.replace('- "config/catalog/**"', '- "config/unrelated/**"'),
     text => text.replace("github.event.pull_request.base.sha", "github.sha"),
     text => text.replace("ci --omit=dev --ignore-scripts", "install"),

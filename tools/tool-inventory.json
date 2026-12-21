@@ -3172,7 +3172,8 @@
       "additionalAliases": [],
       "callers": [
         "scripts/web-release-lane.js",
-        "test/web-release-lane.test.js"
+        "test/web-release-lane.test.js",
+        "test/helpers/catalog-baseline.js"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "docs/decisions/2026-09-03-astra-pricing-and-model-identity.md",
