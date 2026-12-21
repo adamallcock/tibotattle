@@ -1,7 +1,7 @@
 /**
  * Synthetic catalog release sequence for local acceptance tests. The v3
- * payload is the pinned unsigned baseline. A new Ed25519 key is generated in
- * memory for each invocation. Only its public key and signed envelopes leave
+ * payload is the pinned unsigned baseline. Two Ed25519 keys are generated in
+ * memory for each invocation. Only public keys and signed envelopes leave
  * this module. No production key or credentials are used.
  */
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -156,9 +156,14 @@ export async function catalogE2eSequence({
     display.display.publicPins.reverse();
     manifests.push(display);
   }
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const keyId = "catalog-test-rehearsal";
-  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+  // Both slots are trusted from the start. The first dated price change
+  // switches signers while earlier catalog versions remain verifiable.
+  const signers = ["catalog-test-rehearsal", "catalog-test-rehearsal-next"].map(keyId => ({
+    keyId, ...generateKeyPairSync("ed25519"),
+  }));
+  const trustedKeys = signers.map(({ keyId, publicKey }) => ({
+    keyId, publicKey: publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64"),
+  }));
   const digest = sha;
   const envelopes = [];
   for (const [index, manifest] of manifests.entries()) {
@@ -167,12 +172,13 @@ export async function catalogE2eSequence({
       heldDigest: sha(canonicalCatalogPayloadText(manifests[index - 1])), next: manifest, digest });
     const payloadText = canonicalCatalogPayloadText(manifest);
     const bytes = Buffer.from(payloadText);
+    const { keyId, privateKey } = signers[manifest.version < 6 ? 0 : 1];
     const signature = sign(null, catalogSignedMessage(bytes), privateKey);
     const envelopeText = JSON.stringify({ format: CATALOG_ENVELOPE_FORMAT, keyId,
       payload: encodeBase64Url(bytes), signature: encodeBase64Url(signature) });
     envelopes.push({ version: manifest.version, digest: sha(payloadText), envelopeText });
   }
-  return { trustedKeys: [{ keyId, publicKey: raw }], envelopes };
+  return { trustedKeys, envelopes };
 }
 
 // The retained-source fixture has usage in September. Publication and
