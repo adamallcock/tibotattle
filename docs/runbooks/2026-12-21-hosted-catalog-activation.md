@@ -267,9 +267,19 @@ publication date. Confirm that the website labels these amounts as historical.
 After a rollback to version 1, verify that `compiledCatalogPricing` still
 names the active method and registry once no historical groups remain.
 Website code can have a different built-in registry from the service.
+Each daily request checks at most eight prior signed price versions,
+starting with the highest versions represented in that window. The compiled
+table is separate. Without matching pricing evidence or a verified
+equivalence, the service withholds the amount and keeps the usage.
+Check the oldest affected dates as well as recent dates before advancing
+again. A verified correction can legitimately leave amounts unchanged.
+
 A signed preview stays tied to its own verified roster until replaced. An
 incompatible built-in preview or an unverifiable prior roster remains
-unavailable until refresh.
+unavailable until refresh. A chart pin selects a public comparison. Older
+priced primary models can still have values in the response without a chart.
+New and previously unpriced models require a reviewed public pin and pricing
+before their estimates can appear. Separate plan totals remain independent.
 
 The separate saved-input repricing job cannot recover a name already masked
 in its inputs. Both its plan and execution must wait for source replay.

@@ -17,7 +17,7 @@ import { applyPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import { postgresTestEndpoint } from "../postgres-test/staged-migrations-harness.mjs";
 import analyticsConfig from "../vitest.analytics-v2.config.mjs";
 import {
-  catalogE2eSequence, CATALOG_E2E_MODEL, CATALOG_E2E_COMPILED_MODEL, CATALOG_RETAINED_BOUNDARY, retainedCatalogSequence,
+  catalogTestRouteKeys, catalogE2eSequence, CATALOG_E2E_MODEL, CATALOG_E2E_COMPILED_MODEL, CATALOG_RETAINED_BOUNDARY, retainedCatalogSequence,
 } from "./catalog-e2e-fixtures.mjs";
 import { createCatalogTestRoles } from "../postgres-test/fixtures/catalog-roles.mjs";
 import * as seed from "../postgres-test/fixtures/analytics-v2/direct-seed.mjs";
@@ -106,14 +106,7 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
   const pool = new pg.Pool({ ...endpoint, ssl: false, max: 4, options: "-c search_path=pg_catalog" });
   const schema = `catalog_e2e_${randomBytes(6).toString("hex")}`;
   const scratch = await mkdtemp(resolve(tmpdir(), "catalog-e2e-"));
-  // Only this in-process SSR test substitutes its synthetic public keys. The
-  // product route and bundled jobs retain their normal pinned-key checks.
-  const testRouteKeys = { name: "catalog-e2e-route-test-keys", enforce: "post", transform(source, id) {
-    if (!id.endsWith("/src/catalog-manifest-keys.ts")) return null;
-    return `${source}\nexport function catalogTrustedKeys(channel) {\n`
-      + `if (channel !== "production") throw new Error("CATALOG_E2E_CHANNEL_INVALID");\n`
-      + `return ${JSON.stringify(trustedKeys)};\n}`;
-  } };
+  const testRouteKeys = catalogTestRouteKeys(trustedKeys);
   const vite = await createServer({ root: ROOT, configFile: false, plugins: [...analyticsConfig.plugins, testRouteKeys],
     resolve: analyticsConfig.resolve, server: { middlewareMode: true, hmr: false, watch: null },
     appType: "custom", logLevel: "silent" });

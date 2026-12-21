@@ -178,7 +178,10 @@ export interface OriginCatalogView {
   readonly pricing: OriginCatalogPricing;
   /** The compiled preview validator's catalog inputs are this catalog's. */
   readonly compiledPreviewEquivalent: boolean;
-  readonly allowanceCatalog: BoundAllowanceCatalog;
+  readonly allowanceCatalog: BoundAllowanceCatalog & {
+    /** Priced primary identities eligible for a public fit, independently of chart order. */
+    readonly tupleModelIds: readonly string[];
+  };
   /** Compiled registry, compiled preview inputs and the compiled roster's bytes. */
   readonly compiledEquivalent: boolean;
   readonly roster: readonly PublicModelMetadataEntry[] | null;
@@ -286,6 +289,13 @@ export function deriveOriginCatalogView(selection: OriginManifestSelection): Ori
     if (rosterValue === null) rosterCode = "ORIGIN_CATALOG_DISPLAY_MISSING";
     else if (!isPublicModelMetadataBlock(rosterValue)) rosterCode = "ORIGIN_CATALOG_DISPLAY_INVALID";
     else roster = rosterValue;
+    // Keep historic, priced primary tuples even if the comparison does
+    // not chart them. New and formerly unpriced identities require an
+    // explicit public pin before the reader can interpret their fits.
+    const tupleIds = new Set<string>(ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG
+      .filter(({ allowanceTrack, pricingStatus }) => allowanceTrack === "primary" && pricingStatus !== "unpriced")
+      .map(({ modelId }) => modelId));
+    for (const { id } of roster ?? []) tupleIds.add(id);
     const codexModels = manifest.models.filter((model) => model.provider === CODEX_PROVIDER);
     const compiledPreviewEquivalent = manifest.compat.catalogVersion === ORIGIN_COMPILED_CATALOG_VERSION
       && previewModelConfigJson(codexModels.map((model) => ({ modelId: model.id, label: model.label,
@@ -308,6 +318,9 @@ export function deriveOriginCatalogView(selection: OriginManifestSelection): Ori
       pricing: originCatalogPricing(selection),
       compiledPreviewEquivalent,
       allowanceCatalog: Object.freeze({ version: manifest.compat.catalogVersion,
+        tupleModelIds: Object.freeze(codexModels.filter((model) => tupleIds.has(model.id) && model.allowanceTrack === "primary"
+          && model.hidden === false && (model.pricingStatus === "published" || model.pricingStatus === "assumed_alias"))
+          .map((model) => model.id)),
         models: Object.freeze(codexModels.map((model) => Object.freeze({ modelId: model.id, label: model.label,
           allowanceTrack: model.allowanceTrack, pricingStatus: model.pricingStatus }))) }),
       compiledEquivalent,
@@ -405,7 +418,7 @@ export function isCurrentSpendFor(value: unknown, identity: SpendIdentity): valu
 
 export type OriginPreviewAdmission =
   /** `roster` undefined means the compiled roster (buildCurrentPublicModelMetadata, built only for a v1.4 or v1.5 graph). */
-  | { readonly ok: true; readonly roster: readonly PublicModelMetadataEntry[] | undefined; readonly catalog?: BoundAllowanceCatalog }
+  | { readonly ok: true; readonly roster: readonly PublicModelMetadataEntry[] | undefined; readonly catalog?: OriginCatalogView["allowanceCatalog"] }
   | { readonly ok: false; readonly code: "ORIGIN_PREVIEW_STAMP_UNSERVED" | "ORIGIN_PREVIEW_VALIDATOR_UNAVAILABLE"
       | "ORIGIN_CATALOG_DISPLAY_MISSING" | "ORIGIN_CATALOG_DISPLAY_INVALID" };
 
