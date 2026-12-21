@@ -481,8 +481,8 @@
     "resourcePolicySourceSha256": "d9748895468534062e9c8c436db75cbf5acf4ccf54f84319db37e88197627870",
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
-    "workloadCodeFileCount": 452,
-    "workloadCodeSha256": "6a8a4eac5792c5a136897f2d9f4f8b831e2e7383231f6dc9b1348fb9098405ce"
+    "workloadCodeFileCount": 457,
+    "workloadCodeSha256": "a5317c912c917edf8a3f2d8a4013cfbcc590e33ee8b231936d74db07b63a8f4e"
   },
   "determinism": {
     "comparisons": {
@@ -939,7 +939,7 @@
         "decision": "unresolved",
         "dimension": "export_set_encoded_bytes",
         "exactBoundaryValue": "not_identified",
-        "realHistoryValue": 30253587,
+        "realHistoryValue": 30253568,
         "selectionBasis": "not_identified",
         "unit": "bytes"
       },
@@ -989,7 +989,7 @@
         "decision": "unresolved",
         "dimension": "elapsed_time",
         "exactBoundaryValue": "not_identified",
-        "realHistoryValue": 276181,
+        "realHistoryValue": 382457,
         "selectionBasis": "not_identified",
         "unit": "milliseconds"
       },
@@ -999,7 +999,7 @@
         "decision": "unresolved",
         "dimension": "rss",
         "exactBoundaryValue": "not_identified",
-        "realHistoryValue": 1159331840,
+        "realHistoryValue": 1184579584,
         "selectionBasis": "not_identified",
         "unit": "bytes"
       }
@@ -1007,20 +1007,20 @@
     "headroomBasisPoints": 2000,
     "inputReceipts": {
       "materializedBoundaries": {
-        "node24Sha256": "f2b0bc62b6bafc5dabd0e35033b4a8894eed9fa4feb4622d6c53732f7b8d2ac9",
-        "node26Sha256": "b678460ee399d733b3d097c3f4a3cb202cfba69eab2adf95e61f5ccc26de68ae"
+        "node24Sha256": "6405e626ec59d6ba1560ff486dbeab125db90d406ccbfc4eb4848bbb95130c08",
+        "node26Sha256": "071129f94858220b1b82a653a2e5c1eca4e966924d033af44ba80a869129a3b3"
       },
       "realLocalHistory": {
-        "node24Sha256": "07222f60fb54ba039ffdb911b35bbe7e3d76ce2973709ed88d20d3bdf5dcd0e6",
-        "node26Sha256": "0c9196d4709881267ac02a33af1da4939eb40e216ab7c5d64f06e79a344e2d0d"
+        "node24Sha256": "abc253c5234dd99afbfd5ca86bc1f0b0af6511617d6c54e6d5147de751bdabeb",
+        "node26Sha256": "db4a89907c5dd3f751aa348556e845dbcbdb9e1b036a6261e58e98e7ad1c076f"
       },
       "syntheticPressure": {
-        "node24Sha256": "fe7274ccc5361fa51f5a9cd588771edfff1fc5ac0f4761f9aa668bb15c60cb22",
-        "node26Sha256": "f95f553c1efac087e6ad2292ef3ba152a7dbdd69dd30185afe4f40032029a521"
+        "node24Sha256": "ed05ef4a91d434b36d50e52a5708674e5f1a3b84a2abe02d3fdd09062be2cc13",
+        "node26Sha256": "454c2eed02f039d7a8a40b528faca5517b12afe7c18a5d8aa9a92d534698d139"
       },
       "syntheticSemantics": {
-        "node24Sha256": "4fb43929c61e31c4214c1591765ce3eb6251c7b18367e6e93ee724b6934849ea",
-        "node26Sha256": "367f78ae7eba9fabf1af217a38bfe890c0dd74297be5ac81ff1d9f195c705ddb"
+        "node24Sha256": "71faa6bba75d20bcba65c72cbe6318b870d97d783b43f10b9e16b2a8d6a2b1bb",
+        "node26Sha256": "13a38f1c3429717fec6deacfa39f264134b34b0869a8b54e64b446cb1dada1a7"
       }
     },
     "kind": "release_decision",
@@ -1039,7 +1039,7 @@
     "singleMachineLimitation": true
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "f240f7ac5f396bf4b45ef356e0cb82622ae046fe646bf3ef331b44cf74c84b46",
+  "receiptSha256": "ac0733585681924fd375d567cdc6f895e1d3fccabf0b34b7d9388df7088743ef",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",
