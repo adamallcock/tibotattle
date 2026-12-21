@@ -67,7 +67,9 @@ deployments and writes to existing databases remain separate operations.
 The [joined rehearsal](../../test/catalog-e2e.test.js) passed with main on
 all surfaces and with the desktop using the separate API and edge checkouts.
 The [hosted runbook](../runbooks/2026-12-21-hosted-catalog-activation.md#rehearse-locally)
-lists both invocations. The same synthetic signatures and bytes went through
+lists both invocations. The operator tools reproduced all seven successors
+from the editable source while the application stayed fixed. The same
+synthetic signatures and bytes went through
 immutable staging, the PostgreSQL operator, the refresh job, the public API
 and browser cache, promotion and the running companion. Each rehearsal
 built 15 release sites and served them through the website Worker locally.

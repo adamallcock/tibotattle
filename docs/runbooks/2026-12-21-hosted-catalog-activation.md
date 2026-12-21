@@ -78,8 +78,14 @@ executes local test code from both paths. From the desktop checkout run
 node test/catalog-e2e.test.js --api ../tibotattle-api --edge ../tibotattle-edge
 ```
 
-The joined check builds a release site for every stage and promotion. It
-loads the website checkout's edge bundle and generated assets in local
+The joined check starts from the bundled baseline in a temporary checkout.
+It records new identities, prepares each successor from the editable source
+format and checks the bytes against the independent signed fixture. It
+reviews and accepts each version, then reuses the same review digest for
+promotion after the service replay. The bundled app files stay fixed.
+
+The check builds a release site for every stage and promotion. It loads
+the website checkout's edge bundle and generated assets in local
 workerd, with outbound requests blocked. The publication verifier checks
 the release manifest, exact signed files and conditional requests. Missing
 versions must return 404 and a promoted head must invalidate the old ETag.

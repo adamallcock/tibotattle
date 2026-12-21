@@ -1,7 +1,7 @@
 // Serve generated releases with the real edge bundle and static asset router.
 // Only the public origin is simulated. No credentials or upstream are needed.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,8 +9,9 @@ import { pathToFileURL } from "node:url";
 import { buildEdgeBundle, EDGE_E2E_WORKER_ROOT } from "../../apps/worker/scripts/edge-e2e/edge-bundle.mjs";
 import { runCatalogPublication } from "../../scripts/catalog-publication.mjs";
 import {
-  CATALOG_FEED_LATEST_PATH, CATALOG_PUBLISHED_DIRECTORY, PRODUCTION_CATALOG_TRUST, catalogPublishedPath,
+  CATALOG_FEED_LATEST_PATH, CATALOG_PUBLISHED_DIRECTORY, PRODUCTION_CATALOG_TRUST,
 } from "../../scripts/lib/catalog-published.mjs";
+import { createCatalogPublisher } from "./catalog-authoring.js";
 import { grayscalePng } from "./social-preview-png.js";
 
 // Use the Worker workspace's own pinned development dependencies.
@@ -31,25 +32,16 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
   t.after(bundle.cleanup);
   const root = await mkdtemp(join(await realpath(tmpdir()), "catalog-assets-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const catalogPublishedDirectory = join(root, CATALOG_PUBLISHED_DIRECTORY);
-  await mkdir(catalogPublishedDirectory, { recursive: true });
+  const { repositoryRoot, publish } = await createCatalogPublisher(root, catalogTrust);
+  const catalogPublishedDirectory = join(repositoryRoot, CATALOG_PUBLISHED_DIRECTORY);
   const socialImage = join(root, "social.png");
   await writeFile(socialImage, grayscalePng(1200, 630));
-  const written = new Map();
   let priorTag;
   let priorVersion;
 
-  return async ({ payloads, envelopes, promotions, verified }) => {
-    for (const [kind, entries] of [["payload", payloads], ["envelope", envelopes], ["promotion", promotions]]) {
-      for (const [version, text] of entries) {
-        const file = catalogPublishedPath(version, kind);
-        if (written.has(file)) assert.equal(written.get(file), text, "published inputs are append-only");
-        else {
-          await writeFile(join(root, file), text, { flag: "wx" });
-          written.set(file, text);
-        }
-      }
-    }
+  return async (release) => {
+    await publish(release);
+    const { verified } = release;
     const output = join(root, "site-" + verified.signedHighest + "-" + verified.latestVersion);
     await buildPublicReleaseSite({
       output, source: join(checkout, "apps/web/public"), siteUrl: origin + "/", socialImage, replace: false,
@@ -88,11 +80,14 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
         const path = target.pathname.slice(1);
         if (response.status === 200 && path.startsWith("catalog/")) {
           served.set(path, await response.clone().text());
-          if (path === CATALOG_FEED_LATEST_PATH) currentTag = response.headers.get("etag");
+          if (path === CATALOG_FEED_LATEST_PATH) {
+            currentTag = response.headers.get("etag");
+            assert.match(response.headers.get("cache-control"), /(?:^|,)\s*(?:max-age=0|no-cache|no-store)\s*(?:,|$)/iu);
+          }
         }
         return response;
       };
-      const report = await runCatalogPublication(["verify-live"], { fetch: get, repositoryRoot: root, catalogTrust });
+      const report = await runCatalogPublication(["verify-live"], { fetch: get, repositoryRoot, catalogTrust });
       assert.equal(report.latestVersion, verified.latestVersion);
       assert.equal(report.files, served.size);
       assert.ok(currentTag);
