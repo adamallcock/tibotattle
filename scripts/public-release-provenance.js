@@ -8,6 +8,15 @@ export const PUBLIC_RELEASE_MANIFEST_SCHEMA =
 export const PUBLIC_RELEASE_SOURCE_PROVENANCE_SCHEMA =
   "usage-monitor-release-site-source-v0.1";
 export const PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN = /^[a-f0-9]{40,64}$/u;
+/**
+ * The files a public-site source closure must name. Another provenance root,
+ * such as the published catalog records a release site serves, passes its own
+ * list (possibly empty) and proves its exact file set itself.
+ */
+export const PUBLIC_RELEASE_REQUIRED_SOURCE_FILES = Object.freeze([
+  "community.html",
+  "community.js",
+]);
 
 function pathWithin(parent, child) {
   const value = relative(parent, child);
@@ -102,10 +111,14 @@ export async function verifyPublicReleaseSourceProvenance({
   expectedSourceCommit,
   provenance,
   requiredRoot = "apps/web/public",
+  requiredFiles = PUBLIC_RELEASE_REQUIRED_SOURCE_FILES,
   sourceReader = null,
 }) {
   if (sourceReader !== null && typeof sourceReader !== "function") {
     throw new TypeError("Public release provenance source reader is invalid");
+  }
+  if (!Array.isArray(requiredFiles) || !requiredFiles.every(safeRelativePath)) {
+    throw new TypeError("Public release provenance required files are invalid");
   }
   if (typeof expectedSourceCommit !== "string"
       || !PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN.test(expectedSourceCommit)) {
@@ -173,7 +186,7 @@ export async function verifyPublicReleaseSourceProvenance({
     }
     entries.push({ path: row.path, bytes: row.bytes, sha256: row.sha256 });
   }
-  if (!seen.has("community.html") || !seen.has("community.js")
+  if (requiredFiles.some((path) => !seen.has(path))
       || canonicalEntriesDigest(entries) !== provenance.sha256) {
     throw new TypeError("Generated public release provenance is incomplete");
   }

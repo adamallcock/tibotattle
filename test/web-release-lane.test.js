@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, createPrivateKey, createPublicKey, sign as signBytes } from "node:crypto";
 import {
   copyFile,
   mkdtemp,
   mkdir,
   readdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 import {
@@ -29,25 +31,39 @@ import {
 } from "../scripts/deploy-web-release.js";
 import {
   inspectWebReleaseScope,
+  assertCatalogPublicationScope,
   assertI18nCatalogScope,
-  assertModelCatalogScope,
   isAllowedWebReleasePath,
+  verifyWebReleaseCatalogPublicationProof,
   verifyWebReleaseI18nProof,
-  verifyWebReleaseModelCatalogProof,
   verifyWebReleaseReceipt,
   I18N_BROWSER_MIRROR_PATH,
   I18N_CANONICAL_PATH,
   MODEL_CATALOG_BROWSER_MIRROR_PATH,
   MODEL_CATALOG_CANONICAL_PATH,
+  MODEL_CATALOG_GENERATED_PATH,
   TELEMETRY_SHARED_MIRROR_PATH,
   WEB_RELEASE_OUTPUT_DIRECTORY,
   writeWebReleaseReceipt,
 } from "../scripts/web-release-lane.js";
 import { buildI18nBrowserMirror } from "../scripts/generate-i18n-browser-mirror.js";
 import {
-  buildPublicModelCatalogMirror,
-  buildTelemetryBrowserMirror,
-} from "../scripts/generate-telemetry-browser-mirror.js";
+  catalogSourceDigests, projectCatalogManifestFromSource, updateCatalogIdentities,
+} from "../scripts/lib/catalog-source.mjs";
+import {
+  CATALOG_ANCHORED_PAYLOAD_DIGESTS,
+  CATALOG_PUBLISHED_DIRECTORY,
+  catalogPublishedFileName,
+  createCatalogPromotionReceipt,
+  readPublishedCatalog,
+  verifyPublishedCatalog,
+} from "../scripts/lib/catalog-published.mjs";
+import {
+  CATALOG_ENVELOPE_FORMAT,
+  catalogSignedMessage,
+  encodeBase64Url,
+} from "../packages/telemetry-contract/src/catalog-manifest.js";
+import { CATALOG_RELEASE_PAYLOADS as CATALOG_PAYLOADS } from "./helpers/catalog-release-fixtures.js";
 
 function git(root, arguments_) {
   return execFileSync("/usr/bin/git", ["-C", root, ...arguments_], {
@@ -652,384 +668,10 @@ test("web-only release refuses runtime code smuggled beside a catalogue copy cha
   });
   t.after(() => rm(value.root, { recursive: true, force: true }));
 
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed i18n runtime code, not only catalogue copy/u,
-  );
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit }),
+    /changed i18n runtime code, not only catalogue copy/u);
 });
 
-
-const TELEMETRY_CANONICAL_SOURCE = "packages/telemetry-contract/src";
-const FIXTURE_MODEL_ID = "gpt-4.1";
-const FIXTURE_MODEL_LABEL = "GPT-4.1 Site Label";
-
-/** Rename one reviewed identity's site-visible label in the real canonical module. */
-const relabelModel = (id = FIXTURE_MODEL_ID, label = FIXTURE_MODEL_LABEL) => (source) => {
-  const result = source.replace(
-    new RegExp(`^ {2}\\["${id}", "[^"]*"\\],$`, "mu"),
-    `  ["${id}", "${label}"],`,
-  );
-  assert.notEqual(result, source, `${id} is a reviewed identity row in the canonical module`);
-  return result;
-};
-
-/**
- * A candidate carrying the real canonical model catalogue and both really
- * generated mirrors, so the lane's proof runs against the reviewed generator
- * rather than a simplified stand-in.
- */
-async function modelCatalogCandidateFixture({
-  canonicalEdit = null,
-  browserMirrorEdit = null,
-  sharedMirrorEdit = null,
-  regenerateBrowserMirror = true,
-  regenerateSharedMirror = true,
-  renameBrowserMirrorTo = null,
-} = {}) {
-  const root = await mkdtemp(join(tmpdir(), "usage-monitor-web-release-model-catalog-lane-"));
-  const publicSource = join(root, "apps", "web", "public");
-  const sourceDirectory = join(root, TELEMETRY_CANONICAL_SOURCE);
-  const canonicalPath = join(root, MODEL_CATALOG_CANONICAL_PATH);
-  const browserMirrorPath = join(root, MODEL_CATALOG_BROWSER_MIRROR_PATH);
-  const sharedMirrorPath = join(root, TELEMETRY_SHARED_MIRROR_PATH);
-  await mkdir(publicSource, { recursive: true });
-  await mkdir(sourceDirectory, { recursive: true });
-  await writeFile(join(root, ".gitignore"), ".release-build/\n");
-  await writeFile(
-    join(publicSource, "community.html"),
-    '<!doctype html><script type="module" src="./community.js"></script>\n',
-  );
-  await writeFile(join(publicSource, "community.js"), "export const version = 1;\n");
-  const reviewedSource = fileURLToPath(
-    new URL(`../${TELEMETRY_CANONICAL_SOURCE}`, import.meta.url),
-  );
-  for (const basename of await readdir(reviewedSource)) {
-    await copyFile(join(reviewedSource, basename), join(sourceDirectory, basename));
-  }
-  const baseCanonical = await readFile(canonicalPath, "utf8");
-  const baseBrowserMirror = await buildPublicModelCatalogMirror({ sourceDirectory });
-  const baseSharedMirror = await buildTelemetryBrowserMirror({ sourceDirectory });
-  await writeFile(browserMirrorPath, baseBrowserMirror);
-  await writeFile(sharedMirrorPath, baseSharedMirror);
-  git(root, ["init", "--quiet"]);
-  git(root, ["config", "user.email", "test@example.invalid"]);
-  git(root, ["config", "user.name", "Web release lane test"]);
-  git(root, ["add", ".gitignore", "apps/web/public", "packages"]);
-  git(root, ["commit", "--quiet", "-m", "deployed base"]);
-  const baseCommit = git(root, ["rev-parse", "HEAD"]);
-
-  await writeFile(canonicalPath, canonicalEdit ? canonicalEdit(baseCanonical) : baseCanonical);
-  let candidateBrowserMirror = regenerateBrowserMirror
-    ? await buildPublicModelCatalogMirror({ sourceDirectory })
-    : baseBrowserMirror;
-  if (browserMirrorEdit) candidateBrowserMirror = browserMirrorEdit(candidateBrowserMirror);
-  await writeFile(browserMirrorPath, candidateBrowserMirror);
-  let candidateSharedMirror = regenerateSharedMirror
-    ? await buildTelemetryBrowserMirror({ sourceDirectory })
-    : baseSharedMirror;
-  if (sharedMirrorEdit) candidateSharedMirror = sharedMirrorEdit(candidateSharedMirror);
-  await writeFile(sharedMirrorPath, candidateSharedMirror);
-  if (renameBrowserMirrorTo) {
-    git(root, ["mv", MODEL_CATALOG_BROWSER_MIRROR_PATH, renameBrowserMirrorTo]);
-  }
-  git(root, ["add", "--all", "packages", "apps/web/public"]);
-  git(root, ["commit", "--quiet", "-m", "candidate model vocabulary change"]);
-
-  return {
-    baseCommit,
-    output: join(root, WEB_RELEASE_OUTPUT_DIRECTORY),
-    publicSource,
-    root,
-    sourceCommit: git(root, ["rev-parse", "HEAD"]),
-  };
-}
-
-test("web-only model catalogue admission permits reviewed rows only and refuses contract changes", () => {
-  const before = [
-    'export const REVIEWED_MODEL_CATALOG_VERSION = "reviewed-model-catalog-2026-09-03.1";',
-    "const reviewedOpenAiModelRows = [",
-    '  ["gpt-5.5", "GPT-5.5"],',
-    "];",
-    'export const track = (id) => id === "gpt-5.3-codex-spark" ? "spark" : "primary";',
-  ].join("\n");
-  const edited = before.replace(
-    '  ["gpt-5.5", "GPT-5.5"],',
-    '  ["gpt-5.5", "GPT-5.5"],\n  ["gpt-6-nova", "GPT-6 Nova", "unpriced", null],',
-  );
-  const check = (after) => assertModelCatalogScope({
-    repositoryRoot: "/fixture",
-    baseCommit: "before",
-    sourceCommit: "after",
-    git: (_root, args) => (args[1].startsWith("before:") ? before : after),
-  });
-  assert.doesNotThrow(() => check(edited));
-  assert.doesNotThrow(() => check(before.replace('"GPT-5.5"]', '"GPT-5.5 Renamed"]')));
-  assert.throws(
-    () => check(edited.replace("2026-09-03.1", "2026-09-19.1")),
-    /model catalogue contract code/u,
-  );
-  assert.throws(
-    () => check(edited.replace('"spark" : "primary"', '"primary" : "primary"')),
-    /model catalogue contract code/u,
-  );
-  assert.throws(
-    () => check(edited.replace('"unpriced", null]', '"unpriced", null, runCode()]')),
-    /model catalogue contract code/u,
-  );
-  assert.throws(
-    () => check(`${edited}\nexport function weakenedIdentity() {}`),
-    /model catalogue contract code/u,
-  );
-  for (const path of [MODEL_CATALOG_CANONICAL_PATH, MODEL_CATALOG_BROWSER_MIRROR_PATH,
-    TELEMETRY_SHARED_MIRROR_PATH]) assert.equal(isAllowedWebReleasePath(path), true);
-  for (const path of ["packages/telemetry-contract/src/constants.js",
-    "packages/telemetry-contract/src/telemetry-v1.1.js", "packages/telemetry-contract/index.js",
-    "packages/telemetry-contract/index.d.ts", "packages/telemetry-contract/package.json",
-    "packages/telemetry-contract/AGENTS.md",
-    "packages/telemetry-contract/schemas/v0.2/usage-event.schema.json",
-  ]) assert.equal(isAllowedWebReleasePath(path), false);
-});
-
-test("web-only release admits a reviewed model relabel with both regenerated mirrors", async (t) => {
-  const value = await modelCatalogCandidateFixture({ canonicalEdit: relabelModel() });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  const scope = inspectWebReleaseScope({
-    repositoryRoot: value.root,
-    baseCommit: value.baseCommit,
-  });
-  assert.deepEqual(
-    scope.changes.map((change) => change.path),
-    [
-      MODEL_CATALOG_BROWSER_MIRROR_PATH,
-      TELEMETRY_SHARED_MIRROR_PATH,
-      MODEL_CATALOG_CANONICAL_PATH,
-    ],
-  );
-  const proof = await verifyWebReleaseModelCatalogProof({
-    repositoryRoot: value.root,
-    scope,
-  });
-  for (const digest of [proof.canonicalSha256, proof.browserMirrorSha256,
-    proof.sharedMirrorSha256]) assert.match(digest, /^[a-f0-9]{64}$/u);
-  assert.equal(proof.browserMirrorBytes > 0, true);
-  assert.equal(proof.sharedMirrorBytes > proof.browserMirrorBytes, true);
-
-  await writeBoundManifest({ root: value.root, publicSource: value.publicSource });
-  const written = await writeWebReleaseReceipt({
-    repositoryRoot: value.root,
-    scope,
-    replace: true,
-  });
-  assert.equal(written.receipt.sourceCommit, value.sourceCommit);
-  const verified = await verifyWebReleaseReceipt({ repositoryRoot: value.root });
-  assert.equal(verified.scope.sha256, scope.sha256);
-});
-
-test("web-only release refuses a hand-edited app-only telemetry mirror", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    sharedMirrorEdit: (mirror) => mirror.replace('"GPT-4.1"]', '"Hand edited"]'),
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed apps\/web\/public\/telemetry-shared\.generated\.js without a matching packages\/telemetry-contract\/src\/model-catalog\.js change/u,
-  );
-});
-
-test("web-only release refuses a catalogue change without its regenerated public mirror", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    canonicalEdit: relabelModel(),
-    regenerateBrowserMirror: false,
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed packages\/telemetry-contract\/src\/model-catalog\.js without its regenerated apps\/web\/public\/model-catalog\.generated\.js/u,
-  );
-});
-
-test("web-only release refuses a catalogue change that leaves the shared mirror stale", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    canonicalEdit: relabelModel(),
-    regenerateSharedMirror: false,
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed packages\/telemetry-contract\/src\/model-catalog\.js without its regenerated apps\/web\/public\/telemetry-shared\.generated\.js/u,
-  );
-});
-
-test("web-only release refuses a hand-edited model mirror with no canonical change", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    browserMirrorEdit: (mirror) => mirror.replace('"GPT-4.1"]', '"Hand edited"]'),
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed apps\/web\/public\/model-catalog\.generated\.js without a matching packages\/telemetry-contract\/src\/model-catalog\.js change/u,
-  );
-});
-
-test("web-only release refuses a model mirror renamed away from the public site", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    renameBrowserMirrorTo: "apps/web/public/ui-format.js",
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed apps\/web\/public\/model-catalog\.generated\.js without a matching packages\/telemetry-contract\/src\/model-catalog\.js change/u,
-  );
-});
-
-test("web-only release refuses a model mirror that was not regenerated from its canonical source", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    canonicalEdit: relabelModel(),
-    browserMirrorEdit: (mirror) =>
-      mirror.replace(`"${FIXTURE_MODEL_LABEL}"]`, '"Hand edited label"]'),
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  const scope = inspectWebReleaseScope({
-    repositoryRoot: value.root,
-    baseCommit: value.baseCommit,
-  });
-  await assert.rejects(
-    verifyWebReleaseModelCatalogProof({ repositoryRoot: value.root, scope }),
-    /model-catalog\.generated\.js was not regenerated from packages\/telemetry-contract\/src\/model-catalog\.js/u,
-  );
-  await writeBoundManifest({ root: value.root, publicSource: value.publicSource });
-  await assert.rejects(
-    writeWebReleaseReceipt({ repositoryRoot: value.root, scope, replace: true }),
-    /was not regenerated from/u,
-    "the receipt writer cannot be reached past the mirror proof",
-  );
-});
-
-test("web-only release refuses contract code smuggled beside a reviewed model row", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    canonicalEdit: (source) =>
-      `${relabelModel()(source)}\nexport const smuggledIdentity = () => 1;\n`,
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  assert.throws(
-    () => inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    }),
-    /changed model catalogue contract code, not only reviewed identity rows/u,
-  );
-});
-
-/** Append a new reviewed identity: legal row shape, but a vocabulary change. */
-const addModelIdentity = (source) => {
-  const result = source.replace(
-    '  ["gpt-4.1", "GPT-4.1"],',
-    '  ["gpt-4.1", "GPT-4.1"],\n  ["gpt-6-nova", "GPT-6 Nova"],',
-  );
-  assert.notEqual(result, source, "the reviewed catalogue carries the anchor row");
-  return result;
-};
-
-/** Drop an explicit alias's pricing columns: legal row shape, different vocabulary. */
-const repriceModelIdentity = (source) => {
-  const result = source.replace(
-    '  ["gpt-5.5-codex", "GPT-5.5 Codex", "assumed_alias", "gpt-5.5"],',
-    '  ["gpt-5.5-codex", "GPT-5.5 Codex"],',
-  );
-  assert.notEqual(result, source, "the reviewed catalogue carries the alias row");
-  return result;
-};
-
-/** Move a row into the other provider's array: legal row shape, different provider. */
-const moveModelBetweenProviders = (id) => (source) => {
-  const row = source.match(new RegExp(`^ {2}\\["${id}", "[^"]*"\\],$`, "mu"));
-  assert.notEqual(row, null, `${id} is a reviewed identity row`);
-  const result = source
-    .replace(`${row[0]}\n`, "")
-    .replace(
-      "const reviewedOpenAiModelRows = [\n",
-      `const reviewedOpenAiModelRows = [\n${row[0]}\n`,
-    );
-  assert.notEqual(result, source, "the reviewed catalogue carries both provider arrays");
-  return result;
-};
-
-for (const [name, canonicalEdit] of [
-  ["adds a reviewed identity", addModelIdentity],
-  ["reprices an explicit alias", repriceModelIdentity],
-  ["moves an identity between providers", moveModelBetweenProviders("claude-sonnet-5")],
-]) {
-  test(`web-only release refuses a candidate that ${name}`, async (t) => {
-    const value = await modelCatalogCandidateFixture({ canonicalEdit });
-    t.after(() => rm(value.root, { recursive: true, force: true }));
-
-    // The row shape and both regenerated mirrors are genuinely correct here;
-    // only the package's own vocabulary contract catches the change.
-    const scope = inspectWebReleaseScope({
-      repositoryRoot: value.root,
-      baseCommit: value.baseCommit,
-    });
-    await assert.rejects(
-      verifyWebReleaseModelCatalogProof({ repositoryRoot: value.root, scope }),
-      /changed the reviewed model identity vocabulary, not only its site-visible labels/u,
-    );
-    await writeBoundManifest({ root: value.root, publicSource: value.publicSource });
-    await assert.rejects(
-      writeWebReleaseReceipt({ repositoryRoot: value.root, scope, replace: true }),
-      /reviewed model identity vocabulary/u,
-      "the receipt writer cannot be reached past the vocabulary proof",
-    );
-  });
-}
-
-test("web-only release refuses a candidate whose model vocabulary is itself incomplete", async (t) => {
-  const value = await modelCatalogCandidateFixture({
-    canonicalEdit: (source) => {
-      const result = source.replace(
-        '  ["gpt-4.1", "GPT-4.1"],',
-        '  ["gpt-4.1", "GPT-4.1"],\n  ["gpt-4.1", "GPT-4.1 Duplicate"],',
-      );
-      assert.notEqual(result, source, "the reviewed catalogue carries the anchor row");
-      return result;
-    },
-  });
-  t.after(() => rm(value.root, { recursive: true, force: true }));
-
-  const scope = inspectWebReleaseScope({
-    repositoryRoot: value.root,
-    baseCommit: value.baseCommit,
-  });
-  await assert.rejects(
-    verifyWebReleaseModelCatalogProof({ repositoryRoot: value.root, scope }),
-    /candidate model vocabulary is incomplete: .*is listed more than once/u,
-  );
-});
 
 test("installer-only scope preserves the ordinary nonempty gate and refuses public source changes", async t => {
   const fixture = await candidateFixture(); t.after(() => rm(fixture.root, { recursive: true, force: true }));
@@ -1054,6 +696,23 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
   execFileSync("/usr/bin/git", ["clone", "--quiet", "--no-hardlinks", repository, checkout]);
   git(checkout, ["config", "user.email", "test@example.invalid"]);
   git(checkout, ["config", "user.name", "Installer proof test"]);
+  // The clone starts at HEAD. Install the current release tooling's new
+  // imports before creating the synthetic predecessor.
+  const dependencies = [
+    "scripts/lib/catalog-published.mjs", "scripts/lib/catalog-source.mjs",
+    "scripts/lib/catalog-price-runtime.txt", "scripts/lib/catalog-model-runtime.txt",
+    "src/platform/catalog-manifest-crypto.js",
+    "packages/telemetry-contract/src/catalog-manifest.js",
+    "packages/telemetry-contract/src/catalog-manifest-keys.js",
+  ];
+  for (const path of dependencies) {
+    await mkdir(dirname(join(checkout, path)), { recursive: true });
+    await copyFile(join(repository, path), join(checkout, path));
+  }
+  git(checkout, ["add", ...dependencies]);
+  if (git(checkout, ["diff", "--cached", "--name-only"])) {
+    git(checkout, ["commit", "--quiet", "-m", "Synthetic catalog tooling baseline"]);
+  }
   // The receipt predecessor is a synthetic web-only change. The repository's
   // current HEAD may be an integration, desktop or backend commit and must not
   // decide whether this isolated installer-only proof fixture is admissible.
@@ -1183,4 +842,417 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
   await assert.rejects(lane.verifyWebReleaseReceipt({ repositoryRoot: checkout }), /pinned bytes/u);
   const badPriorProof = { ...proof, previousReceipt: { path: priorPath, sha256: hash(await readFile(priorPath)) } };
   await assert.rejects(lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout, scope, proof: badPriorProof, site: current }), /predecessor receipt/u);
+});
+
+// ---------------------------------------------------------------------------
+// Feed-only candidates (K-MANIFEST KC-5b). Payloads 1 and 2 are the committed
+// published records; version 3 is synthetic (manifest 2 with only its release
+// fields moved on). Every signature is made here with the golden test keys,
+// re-derived from their public seed labels and never written to a file; trust
+// in them is injected through the `catalogTrust` seam only.
+// ---------------------------------------------------------------------------
+
+const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+function derivedCatalogTestKey(label, keyId) {
+  const seed = createHash("sha256").update(label, "utf8").digest();
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicKey = createPublicKey(privateKey).export({ format: "der", type: "spki" })
+    .subarray(12).toString("base64");
+  return Object.freeze({ keyId, privateKey, trust: Object.freeze({ keyId, publicKey }) });
+}
+
+const GOLDEN = derivedCatalogTestKey("tibotattle-catalog-golden-test-key-v1", "catalog-test-golden-a");
+const GOLDEN_B = derivedCatalogTestKey("tibotattle-catalog-golden-test-key-b-v1", "catalog-test-golden-b");
+const GOLDEN_TRUST = Object.freeze({
+  trustedKeys: Object.freeze([GOLDEN.trust]),
+  anchors: CATALOG_ANCHORED_PAYLOAD_DIGESTS,
+});
+
+function signedCatalogEnvelope(payloadText, key = GOLDEN) {
+  const bytes = Buffer.from(payloadText, "utf8");
+  return JSON.stringify({
+    format: CATALOG_ENVELOPE_FORMAT,
+    keyId: key.keyId,
+    payload: encodeBase64Url(bytes),
+    signature: encodeBase64Url(signBytes(null, catalogSignedMessage(bytes), key.privateKey)),
+  });
+}
+
+const publishedPath = (version, kind) => `${CATALOG_PUBLISHED_DIRECTORY}/${catalogPublishedFileName(version, kind)}`;
+
+async function writeRecord(root, version, kind, contents) {
+  await writeFile(join(root, ...publishedPath(version, kind).split("/")), contents);
+}
+
+/**
+ * A deployed base carrying the community entry and published records 1 and 2
+ * (both signed), and a candidate made by `edit`, which stages its own changes.
+ */
+async function catalogCandidateFixture(edit, { staged = false } = {}) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "usage-monitor-web-release-catalog-")));
+  const publicSource = join(root, "apps", "web", "public");
+  await mkdir(publicSource, { recursive: true });
+  await mkdir(join(root, ...CATALOG_PUBLISHED_DIRECTORY.split("/")), { recursive: true });
+  for (const path of ["config/catalog/catalog.source.json", "config/catalog/identities.json"]) {
+    await copyFile(new URL(`../${path}`, import.meta.url), join(root, path));
+  }
+  await writeFile(join(root, ".gitignore"), ".release-build/\n");
+  await writeFile(join(publicSource, "community.html"),
+    '<!doctype html><script type="module" src="./community.js"></script>\n');
+  await writeFile(join(publicSource, "community.js"), "export const version = 1;\n");
+  for (const version of [1, 2, 3]) {
+    await writeRecord(root, version, "payload", CATALOG_PAYLOADS[version]);
+    if (version >= 3) await writeRecord(root, version, "envelope", signedCatalogEnvelope(CATALOG_PAYLOADS[version]));
+  }
+  git(root, ["init", "--quiet"]);
+  git(root, ["config", "user.email", "test@example.invalid"]);
+  git(root, ["config", "user.name", "Web release lane test"]);
+  git(root, ["add", ".gitignore", "apps", "config"]);
+  git(root, ["commit", "--quiet", "-m", "deployed base"]);
+  if (staged) {
+    await addSignedVersionFour(root);
+    git(root, ["commit", "--quiet", "-m", "staged signed version"]);
+  }
+  const baseCommit = git(root, ["rev-parse", "HEAD"]);
+  await edit(root);
+  git(root, ["commit", "--quiet", "--allow-empty", "-m", "candidate"]);
+  return { root, publicSource, baseCommit, sourceCommit: git(root, ["rev-parse", "HEAD"]) };
+}
+
+async function addPromotion(root) {
+  const directory = join(root, CATALOG_PUBLISHED_DIRECTORY);
+  const verified = await verifyPublishedCatalog(await readPublishedCatalog({ directory }), { catalogTrust: GOLDEN_TRUST });
+  await writeRecord(root, 4, "promotion", createCatalogPromotionReceipt(verified, 4));
+  git(root, ["add", "config/catalog/published"]);
+}
+
+async function addSignedVersionFour(root, key = GOLDEN, kind = "label") {
+  const sourcePath = join(root, "config/catalog/catalog.source.json");
+  const ledgerPath = join(root, "config/catalog/identities.json");
+  const source = JSON.parse(await readFile(sourcePath, "utf8"));
+  const ledger = JSON.parse(await readFile(ledgerPath, "utf8"));
+  if (kind === "label") {
+    source.models.find(({ id }) => id === "gpt-4.1").label = "GPT-4.1 Test";
+    source.modelCatalogVersion = "reviewed-model-catalog-2026-12-20.2";
+  } else if (kind === "model") {
+    source.models.push({ id: "gpt-test-catalog-nova", label: "GPT Test Nova", provider: "openai_codex",
+      allowanceTrack: "primary", pricingStatus: "unpriced", priceModelId: null });
+    source.display.publicHidden.push("gpt-test-catalog-nova");
+    source.modelCatalogVersion = "reviewed-model-catalog-2026-12-20.2";
+  } else if (kind === "price") {
+    const old = source.priceCards.find((card) => card.provider === "openai" && card.model === "gpt-5.2-pro"
+      && card.service_tier === "standard" && !card.aliases
+      && card.metadata.total_input_context_band === null && !Object.keys(card.effective).length);
+    assert.ok(old);
+    const correction = structuredClone(old);
+    correction.id += ":synthetic-correction";
+    correction.components[0].price.amount = "999";
+    source.priceCards.push(correction);
+    source.retractions.push({ cardId: old.id, inVersion: 4, reason: "price_correction", supersededBy: [correction.id] });
+    source.registry.version = "app-official-api-prices-v0.13";
+    source.registry.observedAt = "2026-12-21T00:00:00Z";
+    source.registry.sha256 = catalogSourceDigests(source).registry;
+  }
+  const previousText = CATALOG_PAYLOADS[3];
+  const previous = JSON.parse(previousText);
+  const release = { version: 4, previousVersion: 3,
+    previousDigest: createHash("sha256").update(previousText).digest("hex"),
+    publishedAt: "2026-12-21T00:00:00Z", activateAt: "2026-12-21T00:00:00Z", projectedFromCommit: null };
+  const payload = JSON.stringify(projectCatalogManifestFromSource(source, { release, previous, display: source.display }));
+  const nextLedger = updateCatalogIdentities(ledger, source, { record: true });
+  await writeFile(sourcePath, `${JSON.stringify(source, null, 2)}\n`);
+  await writeFile(ledgerPath, `${JSON.stringify(nextLedger, null, 2)}\n`);
+  await writeRecord(root, 4, "payload", payload);
+  await writeRecord(root, 4, "envelope", signedCatalogEnvelope(payload, key));
+  git(root, ["add", "config/catalog"]);
+}
+
+async function writeCatalogBoundManifest(value, catalogFeed) {
+  const manifestPath = await writeBoundManifest(value);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  if (catalogFeed !== null) manifest.catalogFeed = catalogFeed;
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+test("web-only release admits published catalog records only by their canonical names", () => {
+  for (const path of [
+    publishedPath(1, "payload"), publishedPath(3, "envelope"), publishedPath(12345, "payload"),
+    "config/catalog/catalog.source.json", "config/catalog/identities.json",
+  ]) assert.equal(isAllowedWebReleasePath(path), true, path);
+  for (const path of [
+    "config/catalog/published/manifest-1.payload.json",
+    "config/catalog/published/manifest-00003.envelope.json",
+    "config/catalog/published/manifest-0000.payload.json",
+    "config/catalog/published/manifest-0003.signature.json",
+    "config/catalog/published/nested/manifest-0003.envelope.json",
+    "config/catalog/published/README.md",
+    "config/catalog/README.md",
+    "apps/local/catalog-bundled-envelopes.js",
+    "scripts/lib/catalog-published.mjs",
+    "scripts/catalog-publication.mjs",
+    "packages/telemetry-contract/src/catalog-manifest-keys.js",
+  ]) assert.equal(isAllowedWebReleasePath(path), false, path);
+});
+
+test("web-only release admits an added envelope and payload and proves the feed they serve", async (t) => {
+  const value = await catalogCandidateFixture((root) => addSignedVersionFour(root));
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const scope = inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit });
+  assert.deepEqual(scope.changes, [
+    { path: "config/catalog/catalog.source.json", status: "M" },
+    { path: "config/catalog/identities.json", status: "M" },
+    { path: publishedPath(4, "envelope"), status: "A" },
+    { path: publishedPath(4, "payload"), status: "A" },
+  ]);
+  const proof = await verifyWebReleaseCatalogPublicationProof({
+    repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST,
+  });
+  const envelope = (version) => version === 3 ? signedCatalogEnvelope(CATALOG_PAYLOADS[3])
+    : null;
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const fourth = await readFile(join(value.root, publishedPath(4, "envelope")), "utf8");
+  assert.deepEqual(proof, {
+    signedHighest: 4,
+    latestVersion: 3,
+    feed: [
+      { path: "catalog/v1/manifest-3.json", version: 3, sha256: sha(envelope(3)) },
+      { path: "catalog/v1/manifest-4.json", version: 4, sha256: sha(fourth) },
+      { path: "catalog/v1/latest.json", version: 3, sha256: sha(envelope(3)) },
+    ],
+  });
+  // The production pins never trust the golden key.
+  await assert.rejects(
+    verifyWebReleaseCatalogPublicationProof({ repositoryRoot: value.root, scope }),
+    /published catalog records do not verify \(CATALOG_PUBLICATION_ENVELOPE_INVALID at config\/catalog\/published\/manifest-0003\.envelope\.json: CATALOG_KEY_UNTRUSTED\)/u,
+  );
+  // A candidate that adds no published record carries no catalog proof.
+  assert.equal(await verifyWebReleaseCatalogPublicationProof({
+    repositoryRoot: value.root,
+    scope: { ...scope, changes: [{ path: "apps/web/public/community.js", status: "M" }] },
+  }), null);
+
+  // The receipt binds the generated site to exactly the proven feed.
+  const block = {
+    latestVersion: 3,
+    files: proof.feed.map((row) => ({ ...row, sourcePath: catalogPublishedFileName(row.version, "envelope") })),
+  };
+  await writeCatalogBoundManifest(value, block);
+  const receipt = await writeWebReleaseReceipt({ repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST });
+  await verifyWebReleaseReceipt({
+    repositoryRoot: value.root, receiptPath: receipt.path, catalogTrust: GOLDEN_TRUST,
+  });
+  await assert.rejects(verifyWebReleaseReceipt({ repositoryRoot: value.root, receiptPath: receipt.path }),
+    /CATALOG_KEY_UNTRUSTED/u);
+  for (const [name, catalogFeed] of [
+    ["no feed", null],
+    ["a dropped manifest", { ...block, files: block.files.filter((row) => row.version !== 3) }],
+    ["an unpromoted latest", { ...block, latestVersion: 4 }],
+    ["other bytes", { ...block, files: block.files.map((row) => ({ ...row, sha256: "0".repeat(64) })) }],
+  ]) {
+    await writeCatalogBoundManifest(value, catalogFeed);
+    await assert.rejects(
+      writeWebReleaseReceipt({ repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST, replace: true }),
+      /does not serve the candidate's verified catalog feed/u,
+      name,
+    );
+  }
+});
+
+test("web-only release promotes an already staged signed version without changing source", async (t) => {
+  const value = await catalogCandidateFixture(addPromotion, { staged: true });
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const scope = inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit });
+  assert.deepEqual(scope.changes, [{ path: publishedPath(4, "promotion"), status: "A" }]);
+  const proof = await verifyWebReleaseCatalogPublicationProof({ repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST });
+  assert.equal(proof.signedHighest, 4);
+  assert.equal(proof.latestVersion, 4);
+  assert.equal(proof.feed.at(-1).version, 4);
+  await writeCatalogBoundManifest(value, { latestVersion: 4,
+    files: proof.feed.map((row) => ({ ...row, sourcePath: catalogPublishedFileName(row.version, "envelope") })) });
+  await writeWebReleaseReceipt({ repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST });
+  await verifyWebReleaseReceipt({ repositoryRoot: value.root, catalogTrust: GOLDEN_TRUST });
+});
+
+test("web-only release refuses unproven or simultaneous promotion", async (t) => {
+  const simultaneous = await catalogCandidateFixture(async (root) => {
+    await addSignedVersionFour(root);
+    await addPromotion(root);
+  });
+  t.after(() => rm(simultaneous.root, { recursive: true, force: true }));
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: simultaneous.root, baseCommit: simultaneous.baseCommit }),
+    /must promote an already staged signed version/u);
+  const corrupt = await catalogCandidateFixture(async (root) => {
+    await addPromotion(root);
+    await writeRecord(root, 4, "promotion", "{}\n");
+    git(root, ["add", CATALOG_PUBLISHED_DIRECTORY]);
+  }, { staged: true });
+  t.after(() => rm(corrupt.root, { recursive: true, force: true }));
+  const scope = inspectWebReleaseScope({ repositoryRoot: corrupt.root, baseCommit: corrupt.baseCommit });
+  await assert.rejects(verifyWebReleaseCatalogPublicationProof({ repositoryRoot: corrupt.root, scope, catalogTrust: GOLDEN_TRUST }),
+    /CATALOG_PUBLICATION_PROMOTION_INVALID/u);
+});
+
+for (const kind of ["label", "model", "price"]) {
+  test(`a signed ${kind} change ships from v3 without changing compiled outputs`, async (t) => {
+    const value = await catalogCandidateFixture((root) => addSignedVersionFour(root, GOLDEN, kind));
+    t.after(() => rm(value.root, { recursive: true, force: true }));
+    const scope = inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit });
+    assert.equal(scope.changes.some(({ path }) => path.startsWith("packages/") || path.startsWith("apps/")), false);
+    const proof = await verifyWebReleaseCatalogPublicationProof({
+      repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST,
+    });
+    assert.equal(proof.signedHighest, 4);
+    assert.deepEqual(proof.feed.map(({ path }) => path), [
+      "catalog/v1/manifest-3.json", "catalog/v1/manifest-4.json", "catalog/v1/latest.json",
+    ]);
+    await writeCatalogBoundManifest(value, { latestVersion: 3,
+      files: proof.feed.map((row) => ({ ...row, sourcePath: catalogPublishedFileName(row.version, "envelope") })) });
+    await writeWebReleaseReceipt({ repositoryRoot: value.root, scope, catalogTrust: GOLDEN_TRUST });
+    await verifyWebReleaseReceipt({ repositoryRoot: value.root, catalogTrust: GOLDEN_TRUST });
+  });
+}
+
+test("catalog state requires a signed publication and an exact append-only ledger", async (t) => {
+  for (const [name, path] of [
+    ["source", "config/catalog/catalog.source.json"], ["ledger", "config/catalog/identities.json"],
+  ]) {
+    const value = await catalogCandidateFixture(async (root) => {
+      const file = join(root, path);
+      const json = JSON.parse(await readFile(file, "utf8"));
+      if (name === "source") json.models[0].label = "Synthetic changed label";
+      else json.catalog[0].sha256 = "0".repeat(64);
+      await writeFile(file, `${JSON.stringify(json, null, 2)}\n`);
+      git(root, ["add", path]);
+    });
+    t.after(() => rm(value.root, { recursive: true, force: true }));
+    assert.throws(() => inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit }),
+      /without an added signed envelope/u);
+  }
+  const tampered = await catalogCandidateFixture(async (root) => {
+    await addSignedVersionFour(root);
+    const path = "config/catalog/identities.json";
+    const ledger = JSON.parse(await readFile(join(root, path), "utf8"));
+    ledger.catalog[0].sha256 = "0".repeat(64);
+    await writeFile(join(root, path), `${JSON.stringify(ledger, null, 2)}\n`);
+    git(root, ["add", path]);
+  });
+  t.after(() => rm(tampered.root, { recursive: true, force: true }));
+  const scope = inspectWebReleaseScope({ repositoryRoot: tampered.root, baseCommit: tampered.baseCommit });
+  await assert.rejects(verifyWebReleaseCatalogPublicationProof({
+    repositoryRoot: tampered.root, scope, catalogTrust: GOLDEN_TRUST,
+  }), /identity ledger/u);
+});
+
+test("web-only release refuses compiled catalog outputs even beside a signed change", async (t) => {
+  for (const path of [MODEL_CATALOG_GENERATED_PATH, MODEL_CATALOG_BROWSER_MIRROR_PATH, TELEMETRY_SHARED_MIRROR_PATH]) {
+    const value = await catalogCandidateFixture(async (root) => {
+      await addSignedVersionFour(root);
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), "// synthetic compiled output change\n");
+      git(root, ["add", path]);
+    });
+    t.after(() => rm(value.root, { recursive: true, force: true }));
+    assert.throws(() => inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit }),
+      /changed an unsupported path/u, path);
+  }
+});
+
+test("web-only release refuses a modified, deleted or renamed published record", async (t) => {
+  for (const [name, edit] of [
+    ["modified", async (root) => {
+      await writeRecord(root, 3, "envelope", signedCatalogEnvelope(CATALOG_PAYLOADS[3], GOLDEN_B));
+      git(root, ["add", CATALOG_PUBLISHED_DIRECTORY]);
+    }],
+    ["deleted", async (root) => {
+      git(root, ["rm", "--quiet", publishedPath(3, "envelope")]);
+    }],
+    ["renamed", async (root) => {
+      git(root, ["mv", publishedPath(3, "envelope"), publishedPath(4, "envelope")]);
+    }],
+  ]) {
+    const value = await catalogCandidateFixture(edit);
+    t.after(() => rm(value.root, { recursive: true, force: true }));
+    assert.throws(
+      () => inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit }),
+      /Web-only release may only add published catalog records; it changed config\/catalog\/published\/manifest-000[34]\.envelope\.json\./u,
+      name,
+    );
+  }
+  for (const status of ["M", "D", "T", "R100", "C100"]) {
+    assert.throws(() => assertCatalogPublicationScope([{ status, path: publishedPath(3, "envelope") }]),
+      /may only add published catalog records/u, status);
+  }
+  assert.throws(() => assertCatalogPublicationScope([
+    { status: "R100", from: publishedPath(3, "envelope"), path: "apps/web/public/community.js" },
+  ]), /may only add published catalog records/u);
+});
+
+test("web-only release refuses an added payload without its envelope and an envelope that does not verify", async (t) => {
+  const pending = await catalogCandidateFixture(async (root) => {
+    await writeRecord(root, 4, "payload", CATALOG_PAYLOADS[4]);
+    git(root, ["add", CATALOG_PUBLISHED_DIRECTORY]);
+  });
+  t.after(() => rm(pending.root, { recursive: true, force: true }));
+  assert.throws(
+    () => inspectWebReleaseScope({ repositoryRoot: pending.root, baseCommit: pending.baseCommit }),
+    /added config\/catalog\/published\/manifest-0004\.payload\.json without its signed envelope/u,
+  );
+
+  const untrusted = await catalogCandidateFixture((root) => addSignedVersionFour(root, GOLDEN_B));
+  t.after(() => rm(untrusted.root, { recursive: true, force: true }));
+  const scope = inspectWebReleaseScope({ repositoryRoot: untrusted.root, baseCommit: untrusted.baseCommit });
+  await assert.rejects(
+    verifyWebReleaseCatalogPublicationProof({ repositoryRoot: untrusted.root, scope, catalogTrust: GOLDEN_TRUST }),
+    /\(CATALOG_PUBLICATION_ENVELOPE_INVALID at config\/catalog\/published\/manifest-0004\.envelope\.json: CATALOG_KEY_UNTRUSTED\)/u,
+  );
+
+  // A published directory that grew an unknown entry fails closed without naming it.
+  const unknown = await catalogCandidateFixture(async (root) => {
+    await addSignedVersionFour(root);
+    await writeFile(join(root, ...CATALOG_PUBLISHED_DIRECTORY.split("/"), "notes.txt"), "not a record\n");
+    git(root, ["add", CATALOG_PUBLISHED_DIRECTORY]);
+  });
+  t.after(() => rm(unknown.root, { recursive: true, force: true }));
+  assert.throws(
+    () => inspectWebReleaseScope({ repositoryRoot: unknown.root, baseCommit: unknown.baseCommit }),
+    /changed an unsupported path: config\/catalog\/published\/notes\.txt/u,
+  );
+  await assert.rejects(
+    verifyWebReleaseCatalogPublicationProof({
+      repositoryRoot: unknown.root,
+      scope: {
+        baseCommit: unknown.baseCommit,
+        sourceCommit: unknown.sourceCommit,
+        changes: [{ path: publishedPath(4, "envelope"), status: "A" }, { path: publishedPath(4, "payload"), status: "A" }],
+      },
+      catalogTrust: GOLDEN_TRUST,
+    }),
+    /^Error: Web-only release candidate has an unsupported published catalog entry\.$/u,
+  );
+});
+
+test("web-only release refuses a feed candidate that also changes the bundled list, other config or tooling", async (t) => {
+  for (const path of [
+    "apps/local/catalog-bundled-envelopes.js",
+    "config/catalog/README.md",
+    "scripts/lib/catalog-published.mjs",
+  ]) {
+    const value = await catalogCandidateFixture(async (root) => {
+      await addSignedVersionFour(root);
+      await mkdir(join(root, ...path.split("/").slice(0, -1)), { recursive: true });
+      await writeFile(join(root, ...path.split("/")), "// synthetic change\n");
+      git(root, ["add", path]);
+    });
+    t.after(() => rm(value.root, { recursive: true, force: true }));
+    assert.throws(
+      () => inspectWebReleaseScope({ repositoryRoot: value.root, baseCommit: value.baseCommit }),
+      new RegExp(`changed an unsupported path: ${path.replaceAll(".", "\\.")}`, "u"),
+      path,
+    );
+  }
 });
