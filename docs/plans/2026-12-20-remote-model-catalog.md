@@ -41,6 +41,12 @@ deployments and writes to existing databases remain separate operations.
   contracts separately on `codex/remote-model-catalog-api` from `2272e70e7`
   and `codex/remote-model-catalog-edge` from `3358cc6fb`. Recheck the deployed
   revisions before any rollout. Do not replace either service with main.
+- The separate `codex/catalog-refresh-rehearsal` branch tests the case where
+  the refresh work at `fdc4287c2` ships before the API change. The two
+  candidates allocate overlapping analytics registry entries after 35.
+  The rehearsal preserves the refresh entries through 38 and records the
+  combined inputs at 39. Recompute this against the actual serving history
+  if the order or either source changes.
 - Prepared version 3 preserves the compiled 58 models and 226 price cards.
   Its canonical payload occupies 564,390 of 778,240 bytes. Verification starts
   at its pinned digest following the historical version 2. All rehearsal
@@ -80,8 +86,23 @@ promotion and missing files. No upstream request was needed.
 Twenty API reads per replay covered pending and settled days, rollback to
 the built-in table and re-activation. The web reader retains the service's
 registry identity even after the last signed day has been replaced. The
-four PostgreSQL 17 CI shards passed locally with no skips on both source
-lines, with 763 tests on main and 948 on the API branch.
+initial four PostgreSQL 17 CI groups passed locally with no skips on both
+source lines, with 763 tests on main and 948 on the API branch. The replay
+now also checks that four refresh workers produce the same results as an
+inline repeat without publishing another revision.
+
+The separate [sharing test](../../test/contribution-accountless-client-local-worker.e2e.test.js)
+uses a disposable local Worker. The base migrations alone left the history
+retention triggers missing, so a disconnect after a successful replay
+returned HTTP 503 even on unchanged main. The fixture now installs the
+same journal and retention bridges as the Worker ownership test. Disconnect
+revoked all upload authority, preserved the exact accepted head and all five
+records, and a subsequent opted-out sync made no request. To repeat locally
+with the Worker dependencies installed, run
+
+```sh
+TIBOTATTLE_RUN_LOCAL_WORKER_E2E=1 node --test --test-concurrency=1 test/contribution-accountless-client-local-worker.e2e.test.js
+```
 
 Browser checks on the synthetic nine-million-token fixture showed $8.60 with
 the new name unpriced, $14.60 with the first price and $16.80 after both
