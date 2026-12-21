@@ -56,7 +56,8 @@ async function until(condition, message) {
   }
 }
 
-async function publication(t, { trustedKeys, envelopes }) {
+async function publication(t, { trustedKeys, envelopes }, createAssetSite) {
+  const render = createAssetSite && await createAssetSite(trustedKeys);
   const { payloads: retained } = await readPublishedCatalog({
     directory: fileURLToPath(new URL("../../config/catalog/published", import.meta.url)),
   });
@@ -78,13 +79,16 @@ async function publication(t, { trustedKeys, envelopes }) {
   const verify = () => verifyPublishedCatalog({ payloads, envelopes: signed, promotions }, {
     catalogTrust: { ...PRODUCTION_CATALOG_TRUST, trustedKeys },
   });
-  function deploy(verified) {
+  async function deploy(verified) {
+    const served = render && await render({ payloads, envelopes: signed, promotions, verified });
     for (const { path, text } of catalogFeedFiles(verified)) {
       const location = "/" + path;
       if (files.has(location) && !location.endsWith("/latest.json")) {
         assert.equal(files.get(location), text, "immutable publication");
       }
-      files.set(location, text);
+      const observed = served ? served.get(path) : text;
+      assert.equal(observed, text, "the edge serves the exact signed bytes");
+      files.set(location, observed);
     }
     assert.equal(files.get("/catalog/v1/latest.json"), signed.get(verified.latestVersion));
   }
@@ -99,7 +103,7 @@ async function publication(t, { trustedKeys, envelopes }) {
       const verified = await verify();
       assert.equal(verified.signedHighest, version);
       assert.equal(verified.latestVersion, version === 3 ? 3 : version - 1);
-      deploy(verified);
+      await deploy(verified);
       assert.equal(files.get("/catalog/v1/manifest-" + version + ".json"), row.envelopeText);
       return row.digest;
     },
@@ -107,7 +111,7 @@ async function publication(t, { trustedKeys, envelopes }) {
       promotions.set(version, createCatalogPromotionReceipt(await verify(), version));
       const verified = await verify();
       assert.equal(verified.latestVersion, version);
-      deploy(verified);
+      await deploy(verified);
     },
     async withInvalidHead(head, check) {
       const path = "/catalog/v1/latest.json";
@@ -324,7 +328,7 @@ async function installation(t, site, historical) {
 
 export async function exerciseCatalogDelivery(t, hosted = null) {
   const sequence = await (hosted ? retainedCatalogSequence() : catalogE2eSequence({ includeDisplayOnly: true }));
-  const site = await publication(t, sequence);
+  const site = await publication(t, sequence, hosted?.createAssetSite);
   const start = await installation(t, site, hosted !== null);
   let companion = await start();
   await companion.refresh();

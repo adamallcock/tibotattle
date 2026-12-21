@@ -69,10 +69,16 @@ all surfaces and with the desktop using the separate API and edge checkouts.
 The [hosted runbook](../runbooks/2026-12-21-hosted-catalog-activation.md#rehearse-locally)
 lists both invocations. The same synthetic signatures and bytes went through
 immutable staging, the PostgreSQL operator, the refresh job, the public API
-and browser cache, promotion and the running companion. Twenty API reads per
-replay covered pending and settled days, rollback to the built-in table and
-re-activation. The web reader retains the service's registry identity even
-after the last signed day has been replaced.
+and browser cache, promotion and the running companion. Each rehearsal
+built 15 release sites and served them through the website Worker locally.
+Checks covered exact signed JSON, the release manifest, revalidation after
+promotion and missing files. No upstream request was needed.
+
+Twenty API reads per replay covered pending and settled days, rollback to
+the built-in table and re-activation. The web reader retains the service's
+registry identity even after the last signed day has been replaced. The
+four PostgreSQL 17 CI shards passed locally with no skips on both source
+lines, with 763 tests on main and 948 on the API branch.
 
 Browser checks on the synthetic nine-million-token fixture showed $8.60 with
 the new name unpriced, $14.60 with the first price and $16.80 after both
@@ -82,6 +88,11 @@ mixed pricing and rollback state in English, Spanish and Simplified Chinese.
 Concurrent startup exposed a pre-existing race in the collector database.
 The new database is now private before the first SQL statement. The affected
 account-switch test passed 25 consecutive runs after the fix.
+
+The main product gate passed. A development macOS arm64 package opened
+and quit cleanly. The extracted application files also passed the joined
+rehearsal under Electron's Node runtime using a separate test harness.
+The development channel keeps automatic catalog checks disabled.
 
 ## Remaining release work
 

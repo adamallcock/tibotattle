@@ -78,9 +78,16 @@ executes local test code from both paths. From the desktop checkout run
 node test/catalog-e2e.test.js --api ../tibotattle-api --edge ../tibotattle-edge
 ```
 
-The same signed files pass through loopback publication, privileged and
-runtime database roles, the bundled jobs, the public route and browser cache,
-and the running companion. Check prices and coverage against the published
+The joined check builds a release site for every stage and promotion. It
+loads the website checkout's edge bundle and generated assets in local
+workerd, with outbound requests blocked. The publication verifier checks
+the release manifest, exact signed files and conditional requests. Missing
+versions must return 404 and a promoted head must invalidate the old ETag.
+The loopback server then relays those verified bytes to both consumers.
+
+The same signed files pass through privileged and runtime database roles,
+the bundled jobs, the public route and browser cache, and the running
+companion. Check prices and coverage against the published
 days while replay is pending, after refresh, through rollback to the built-in
 catalog and on reactivation. The desktop verifies that promotion changes
 accounting after refresh and leaves frozen upload bytes unchanged. These

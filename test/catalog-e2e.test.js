@@ -19,11 +19,15 @@ test("one signed chain reaches PostgreSQL, the public reader and the desktop in 
   skip: !api && process.env.CATALOG_E2E_BUNDLED !== "1" ? "requires the built jobs and disposable PostgreSQL 17" : false,
   timeout: 1_800_000,
 }, async (t) => {
+  const { createCatalogAssetSite } = await import("./helpers/catalog-edge-assets.js");
   const { runCatalogE2eReplay } = api
     ? await import(pathToFileURL(resolve(api, "apps/worker/scripts/catalog-e2e.mjs")))
     : await import("../apps/worker/scripts/catalog-e2e.mjs");
   const { normalizeCommunityDailySeries, projectCommunityDailyPayloadForCache } = edge
     ? await import(pathToFileURL(resolve(edge, "apps/web/public/community-data.js")))
     : await import("../apps/web/public/community-data.js");
-  await exerciseCatalogDelivery(t, { runCatalogE2eReplay, normalizeCommunityDailySeries, projectCommunityDailyPayloadForCache });
+  await exerciseCatalogDelivery(t, {
+    runCatalogE2eReplay, normalizeCommunityDailySeries, projectCommunityDailyPayloadForCache,
+    createAssetSite: (keys) => createCatalogAssetSite(t, edge, keys),
+  });
 });
