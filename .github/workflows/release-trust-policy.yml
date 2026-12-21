@@ -6,6 +6,17 @@ on:
       - ".github/**"
       - "CHANGELOG.md"
       - "config/release-evidence.js"
+      - "config/catalog/**"
+      - "config/deployment-endpoints.js"
+      - "scripts/generate-catalog.mjs"
+      - "scripts/catalog-publication.mjs"
+      - "scripts/lib/catalog-*"
+      - "src/platform/**"
+      - "packages/accounting/**"
+      - "packages/telemetry-contract/**"
+      - "test/helpers/catalog-baseline.js"
+      - "test/catalog-source.test.js"
+      - "test/catalog-publication.test.js"
       - "release-notes/**"
       - "scripts/check-release-notes.mjs"
       - "scripts/lib/electron-macos-qualification-identity.mjs"
@@ -41,6 +52,17 @@ on:
       - ".github/**"
       - "CHANGELOG.md"
       - "config/release-evidence.js"
+      - "config/catalog/**"
+      - "config/deployment-endpoints.js"
+      - "scripts/generate-catalog.mjs"
+      - "scripts/catalog-publication.mjs"
+      - "scripts/lib/catalog-*"
+      - "src/platform/**"
+      - "packages/accounting/**"
+      - "packages/telemetry-contract/**"
+      - "test/helpers/catalog-baseline.js"
+      - "test/catalog-source.test.js"
+      - "test/catalog-publication.test.js"
       - "release-notes/**"
       - "scripts/check-release-notes.mjs"
       - "scripts/lib/electron-macos-qualification-identity.mjs"
@@ -118,6 +140,11 @@ jobs:
 
       - name: Test future-release Mac qualification admission
         run: node --test test/electron-macos-qualification-identity.test.mjs
+
+      - name: Verify catalog data and publication contracts
+        run: |
+          npm run catalog:check
+          node --test --test-concurrency=1 test/catalog-source.test.js test/catalog-publication.test.js
 
       - name: Check the checked-in Codex contract
         run: npm run codex:contract:check

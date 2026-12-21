@@ -10,6 +10,7 @@ import {
   CATALOG_ENVELOPE_FORMAT, CATALOG_MAX_PAYLOAD_BYTES,
   activeCatalogPriceCards, canonicalCatalogPayloadText, catalogSignedMessage, encodeBase64Url,
 } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
+import { writeCatalogBaseline } from "./helpers/catalog-baseline.js";
 import { DEPLOYMENT_ENDPOINTS } from "../config/deployment-endpoints.js";
 import { catalogPublicationReview, parseCatalogPublicationArgs, runCatalogPublication } from "../scripts/catalog-publication.mjs";
 import { catalogSourceDigests, generateCatalog } from "../scripts/lib/catalog-source.mjs";
@@ -46,9 +47,8 @@ async function fixture({ withGenerated = false } = {}) {
     const path = catalogPublishedPath(version, "payload");
     await copyFile(join(ROOT, path), join(root, path));
   }
-  await copyFile(join(ROOT, "config/catalog/catalog.source.json"), join(root, "config/catalog/catalog.source.json"));
+  await writeCatalogBaseline(root);
   if (withGenerated) {
-    await copyFile(join(ROOT, "config/catalog/identities.json"), join(root, "config/catalog/identities.json"));
     for (const path of ["packages/accounting/src/price-registry.js", "packages/telemetry-contract/src/model-catalog.js"]) {
       await mkdir(join(root, path, ".."), { recursive: true });
       await copyFile(join(ROOT, path), join(root, path));

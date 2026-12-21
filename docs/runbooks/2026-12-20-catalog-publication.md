@@ -52,6 +52,12 @@ source projection, price-card additivity, identity reuse, display validity,
 runtime compatibility and premium-speed price consistency. A check may report
 unpublished changes while the last signed version remains valid.
 
+The read-only release trust workflow runs `npm run catalog:check` against
+the submitted source and ledger, then runs the source and publication
+tests. The historical test cases start from the pinned version 3 snapshot
+so they still exercise the original transition after later publications.
+The serving website also checks each catalog change against its Git base.
+
 ## Prepare and review
 
 For the first release, review the existing version 3. For a later release,
