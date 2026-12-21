@@ -121,7 +121,7 @@ function assertCatalogWorkflow(workflow) {
     "src/platform/**",
     "packages/accounting/**",
     "packages/telemetry-contract/**",
-    "test/helpers/catalog-baseline.js",
+    "test/helpers/catalog-*.js",
     "test/catalog-source.test.js",
     "test/catalog-publication.test.js"
   ]) {

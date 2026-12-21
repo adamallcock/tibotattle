@@ -308,7 +308,8 @@
         "scripts/web-release-lane.js",
         "scripts/preview-public-release-site.js",
         "test/public-release-site.test.js",
-        "test/electron-public-site.test.js"
+        "test/electron-public-site.test.js",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_and_relocate_after_inventory",
       "provenance": null,
@@ -402,7 +403,8 @@
         "test/web-release-lane.test.js",
         "scripts/reconcile-release-publication.mjs",
         "apps/worker/scripts/production-deploy.mjs",
-        "apps/worker/scripts/production-release-archive.mjs"
+        "apps/worker/scripts/production-release-archive.mjs",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_as_release_qualification_entrypoint",
       "provenance": "docs/runbooks/2026-08-17-web-only-release.md",
@@ -3161,7 +3163,9 @@
         "test/catalog-publication.test.js",
         "test/catalog-trust-seams.test.js",
         "apps/worker/scripts/catalog-manifest.mjs",
-        "apps/worker/scripts/catalog-manifest.check.mjs"
+        "apps/worker/scripts/catalog-manifest.check.mjs",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
@@ -3181,7 +3185,9 @@
         "scripts/catalog-publication.mjs",
         "test/catalog-source.test.js",
         "test/web-release-lane.test.js",
-        "test/catalog-publication.test.js"
+        "test/catalog-publication.test.js",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-baseline.js"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
@@ -3208,7 +3214,9 @@
         "apps/worker/scripts/stage-production-assets.check.mjs",
         "apps/worker/scripts/production-deploy.mjs",
         "apps/worker/scripts/production-deploy.check.mjs",
-        "scripts/lib/catalog-source.mjs"
+        "scripts/lib/catalog-source.mjs",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
