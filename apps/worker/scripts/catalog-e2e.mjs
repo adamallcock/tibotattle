@@ -138,6 +138,23 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
   const heads = async () => (await pool.query(
     `SELECT to_char(day,'YYYY-MM-DD') AS day, revision, payload_sha256, payload, manifest_version
        FROM "${schema}".analytics_v2_published_daily ORDER BY day`)).rows;
+  // Repeat the inline result with the configured worker count. Exercise
+  // model-block workers as well as owner workers on the first price split.
+  const checkWorkerReplay = async (manifestVersion, manifestDigest, published) => {
+    const flags = ["--mode=full", "--workers=4"];
+    if (manifestVersion === 6) flags.push("--model-fanout=all", "--model-block-size=3");
+    const receipt = await job("analytics-refresh", flags);
+    assert.equal(receipt.state, "complete");
+    assert.equal(receipt.workers, 4);
+    assert.equal(receipt.catalog.manifestVersion, manifestVersion);
+    assert.equal(receipt.catalog.manifestDigest, manifestDigest);
+    assert.ok(receipt.memory.workerPool.started > 0, "the replay dispatched real workers");
+    if (manifestVersion === 6) {
+      assert.ok(receipt.memory.workerPool.modelBlocks?.grantsGranted > 0, "model-block workers used the signed transfer");
+    }
+    assert.deepEqual(receipt.published, [], "worker replay produces no new public revisions");
+    assert.deepEqual(await heads(), published, "inline and worker runs preserve the same published evidence");
+  };
   const pendingWork = async (version) => (await pool.query(`SELECT count(*)::integer AS total,
       count(*) FILTER (WHERE c.run_id IS NULL)::integer AS pending
     FROM "${schema}".catalog_recompute_days d JOIN "${schema}".catalog_pin_events p USING(event_no)
@@ -409,6 +426,7 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
       const again = await job("analytics-refresh", ["--mode=full"]);
       assert.equal(again.state, "complete");
       assert.deepEqual(await heads(), published, "repeated refresh is idempotent");
+      await checkWorkerReplay(envelope.version, envelope.digest, published);
       assert.equal(publicDaily.catalogPricing?.manifestVersion, envelope.version);
       assert.equal(publicDaily.catalogPricing.manifestDigest, envelope.digest);
       assert.equal(publicDaily.catalogPricing.registrySha256, selection.registrySha256);
@@ -533,7 +551,10 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
         assert.deepEqual(completed.body.compiledCatalogPricing, completed.snapshot.spendIdentity,
           "after replay the edge still needs the selected compiled registry and method");
       }
-      return heads();
+      const published = await heads();
+      await checkWorkerReplay(version, version === 1 ? null : envelopes.find(entry => entry.version === version).digest,
+        published);
+      return published;
     };
     const rolledBack = await switchPin(1, "rollback", "rollback-1");
     for (const row of rolledBack) {

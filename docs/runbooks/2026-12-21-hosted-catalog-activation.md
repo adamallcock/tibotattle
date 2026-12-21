@@ -87,6 +87,13 @@ accounting after refresh and leaves frozen upload bytes unchanged. These
 checks use a local test origin and do not establish deployment or installed
 application behavior.
 
+For each signed version and both recovery transitions, the rehearsal repeats
+the inline calculation with four workers. It checks the selected version and
+digest, confirms that the job dispatched work, and compares each published
+day’s payload, hash, revision and catalog version. All four must remain
+unchanged. The first price split also exercises workers that calculate
+separate groups of models under the same signed catalog.
+
 ## Separate service and operator access
 
 Plan and review the [infrastructure changes](../../apps/worker/cloud-run/infra/README.md#catalog-operator)
