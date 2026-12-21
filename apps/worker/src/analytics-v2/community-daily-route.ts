@@ -953,9 +953,10 @@ export function createAnalyticsV2CommunityDailyRoute(
       : preview === null ? null : previewAdmission(catalog, preview.manifestVersion);
     const cache = preview !== null && admission !== null && admission.ok ? previewCacheRow(preview.text, nowMs, admission.catalog) : null;
     const allowanceReadState = cache === null ? "temporarily_unavailable" : "confirmed";
+    const previewCatalog = admission?.ok ? admission.catalog : undefined;
     const graph = withCurrentPublicModelMetadata(projectPublicAllowanceGraphForGcp(cache, {
       publishedDays: days.map((day) => day.day), nowMs,
-    }, modelMetadata, admission?.ok ? admission.catalog : undefined), admission !== null && admission.ok ? admission.roster : null);
+    }, modelMetadata, previewCatalog), admission?.ok ? admission.roster : null, previewCatalog?.tupleModelIds);
     const allowanceState = graph !== null ? "ready" : "updating";
     const allowanceBreakdowns = graph?.breakdowns ?? null;
     const publishedCatalogPricing = new Map<number, PublishedPricing & { days: string[] }>();

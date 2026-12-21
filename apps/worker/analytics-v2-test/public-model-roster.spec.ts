@@ -148,6 +148,27 @@ describe("U3 public model roster", () => {
     expect(analyticsV2PublicModelMetadata()).toHaveLength(6);
   });
 
+  it("admits priced primary tuples independently of chart pins and excludes undisplayable identities", () => {
+    const view = (manifest: CatalogManifest) => deriveOriginCatalogView(selectionOf(manifest));
+    const { allowanceCatalog, roster } = view(BASE_MANIFEST);
+    expect(Object.isFrozen(allowanceCatalog.tupleModelIds)).toBe(true);
+    expect(allowanceCatalog.tupleModelIds).toContain("gpt-5.5");
+    expect(allowanceCatalog.tupleModelIds).toContain("gpt-5.5-codex");
+    expect(roster!.map(({ id }) => id)).not.toContain("gpt-5.5");
+    expect(allowanceCatalog.tupleModelIds).not.toContain("gpt-6.3-astra-healthcare");
+    const priced = edited((manifest) => {
+      const healthcare = manifest.models.find(({ id }) => id === "gpt-6.3-astra-healthcare")!;
+      healthcare.pricingStatus = "published";
+      healthcare.priceModelId = healthcare.id;
+    }) as Editable;
+    expect(view(priced).allowanceCatalog.tupleModelIds).not.toContain("gpt-6.3-astra-healthcare");
+    priced.display.publicHidden = priced.display.publicHidden.filter(id => id !== "gpt-6.3-astra-healthcare");
+    priced.display.publicPins.push({ modelId: "gpt-6.3-astra-healthcare", family: "astra" });
+    expect(view(priced).allowanceCatalog.tupleModelIds).toContain("gpt-6.3-astra-healthcare");
+    const hidden = edited((manifest) => { manifest.models.find(({ id }) => id === "gpt-5.5")!.hidden = true; });
+    expect(view(hidden).allowanceCatalog.tupleModelIds).not.toContain("gpt-5.5");
+  });
+
   it("5: compiledPreviewEquivalent is true for manifest 2 and false for an added model, a changed label, track or status, or another catalog version", () => {
     const equivalent = (manifest: CatalogManifest) => deriveOriginCatalogView(selectionOf(manifest)).compiledPreviewEquivalent;
     expect(equivalent(BASE_MANIFEST)).toBe(true);

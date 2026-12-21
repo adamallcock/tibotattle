@@ -116,6 +116,16 @@ function replaceCompiledCard(previous, next, { correction, boundary }) {
     reason: correction ? "price_correction" : "superseded", supersededBy: replacements.map((card) => card.id) });
 }
 
+/** Substitute synthetic public keys in the in-process Vite route only. */
+export function catalogTestRouteKeys(trustedKeys) {
+  return { name: "catalog-e2e-route-test-keys", enforce: "post", transform(source, id) {
+    if (!id.endsWith("/src/catalog-manifest-keys.ts")) return null;
+    return `${source}\nexport function catalogTrustedKeys(channel) {\n`
+      + `if (channel !== "production") throw new Error("CATALOG_E2E_CHANNEL_INVALID");\n`
+      + `return ${JSON.stringify(trustedKeys)};\n}`;
+  } };
+}
+
 /** Build, validate and sign the full test-only chain. No private key is returned. */
 export async function catalogE2eSequence({
   boundary = CATALOG_E2E_BOUNDARY, firstFrom = "2026-12-21T00:00:00.000Z", includeDisplayOnly = false,
