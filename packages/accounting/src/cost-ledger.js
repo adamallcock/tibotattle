@@ -1,5 +1,5 @@
 import { aggregateCostLedgers, calculateCost, compilePriceCatalog } from "runcost/browser";
-import { APP_OFFICIAL_PRICE_CARDS, priceCardEffectiveBoundary } from "./price-registry.js";
+import { priceCardEffectiveBoundary } from "./price-registry.js";
 
 // Runtime-neutral accounting kernel. Platform adapters belong in consuming apps.
 
@@ -215,8 +215,8 @@ function compiledTierCatalog(priceCards, serviceTier, inputContextUnavailable, p
   return tiers.get(key)(pricedAt);
 }
 
-function emptyOfficialOpenAiPriceWarning(identity, serviceTier, pricedAt, inputContextUnavailable) {
-  const cards = APP_OFFICIAL_PRICE_CARDS.filter((card) => cardMatchesIdentity(card, identity));
+function emptyOpenAiPriceWarning(priceCards, identity, serviceTier, pricedAt, inputContextUnavailable) {
+  const cards = priceCards.filter((card) => cardMatchesIdentity(card, identity));
   const metadata = { ...identity, serviceTier };
   if (cards.length === 0) {
     return warning("unknown_model", "No official API price card covers the requested model.", metadata);
@@ -593,9 +593,9 @@ export function priceUsageEvent(event, { priceCards = [], pricingContext = {} } 
   // RunCost need not select a card when all observed quantities are zero.
   // Claiming coverage still requires a published model, tier, epoch and context.
   const emptyEventPriceWarning = pricedAt && provider === "openai"
-    && priceCards === APP_OFFICIAL_PRICE_CARDS && candidates.length === 0
+    && candidates.length === 0
     && preUnpriced.length === 0 && observation.unavailable.length === 0
-    ? emptyOfficialOpenAiPriceWarning(identity, serviceTier, pricedAt, inputContextUnavailable)
+    ? emptyOpenAiPriceWarning(priceCards, identity, serviceTier, pricedAt, inputContextUnavailable)
     : null;
   if (emptyEventPriceWarning) coverageWarnings.push(emptyEventPriceWarning);
   const contextDependentComponents = new Set(inputContextUnavailable

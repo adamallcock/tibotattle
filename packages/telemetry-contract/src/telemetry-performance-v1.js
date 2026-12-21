@@ -127,8 +127,8 @@ function performanceV1Token(value) {
   return typeof value === "string" && performanceV1TokenPattern.test(value);
 }
 
-function performanceV1ReviewedModelPair(provider, modelId) {
-  return performanceV1ReviewedModelPairs.has(`${provider}\u0000${modelId}`);
+function performanceV1ReviewedModelPair(provider, modelId, pairs = performanceV1ReviewedModelPairs) {
+  return pairs.has(`${provider}\u0000${modelId}`);
 }
 
 function performanceV1UtcDay(value) {
@@ -175,12 +175,12 @@ function performanceV1RateBoundsInCentiTokensPerSecond(tokens, duration) {
   };
 }
 
-function performanceV1ValidateRecord(value, dictionary) {
+function performanceV1ValidateRecord(value, dictionary, pairs = performanceV1ReviewedModelPairs) {
   if (!hasTelemetryExactKeys(value, performanceV1RecordKeys)
       || value.schemaVersion !== PERFORMANCE_RECORD_SCHEMA_VERSION
       || !performanceV1UtcDay(value.day)
       || ![value.provider, value.modelId].every(performanceV1Token)
-      || !performanceV1ReviewedModelPair(value.provider, value.modelId)
+      || !performanceV1ReviewedModelPair(value.provider, value.modelId, pairs)
       || !PERFORMANCE_REASONING_EFFORTS.includes(value.reasoningEffort)
       || !PERFORMANCE_SPEED_METHODS.includes(value.speedMethod)
       || !dictionary.speedModes.includes(value.speedMode)
@@ -276,10 +276,10 @@ export function parseTelemetryPerformanceRecord(
  * report Ultrafast turns as `other`), so `other` is never comparable across
  * source dictionaries.
  */
-export function adaptTelemetryPerformanceRecord(value, fieldDictionaryVersion) {
+function performanceV1AdaptRecord(value, fieldDictionaryVersion, pairs = performanceV1ReviewedModelPairs) {
   const dictionary = performanceV1DictionaryFor(fieldDictionaryVersion);
   const latest = PERFORMANCE_FIELD_DICTIONARIES[PERFORMANCE_LATEST_FIELD_DICTIONARY_VERSION];
-  const record = performanceV1Guard(value, () => performanceV1ValidateRecord(value, dictionary));
+  const record = performanceV1Guard(value, () => performanceV1ValidateRecord(value, dictionary, pairs));
   if (!latest.speedModes.includes(record.speedMode)
       || !latest.apiServiceTiers.includes(record.apiServiceTier)) {
     performanceV1Invalid("performance_field_dictionary_not_adaptable");
@@ -288,8 +288,13 @@ export function adaptTelemetryPerformanceRecord(value, fieldDictionaryVersion) {
     sourceFieldDictionaryVersion: dictionary.fieldDictionaryVersion,
     labelVocabularyVersion: latest.fieldDictionaryVersion,
     bucketSchemeVersion: record.bucketSchemeVersion,
-    record: performanceV1RecordSnapshot(record, dictionary),
+    record: performanceV1RecordSnapshot(record, dictionary, pairs),
   });
+}
+
+/** Validate an upload against the frozen wire vocabulary. */
+export function adaptTelemetryPerformanceRecord(value, fieldDictionaryVersion) {
+  return performanceV1AdaptRecord(value, fieldDictionaryVersion);
 }
 
 function performanceV1CanonicalJson(value) {
@@ -327,8 +332,8 @@ function performanceV1HistogramSnapshot(value) {
   };
 }
 
-function performanceV1RecordSnapshot(value, dictionary) {
-  performanceV1ValidateRecord(value, dictionary);
+function performanceV1RecordSnapshot(value, dictionary, pairs = performanceV1ReviewedModelPairs) {
+  performanceV1ValidateRecord(value, dictionary, pairs);
   return Object.fromEntries(performanceV1RecordKeys.map((key) => [
     key,
     key.endsWith("Histogram") ? performanceV1HistogramSnapshot(value[key]) : value[key],
@@ -474,10 +479,10 @@ function performanceV1CommunityCount(value, minimum = 0) {
   return Number.isSafeInteger(value) && value >= minimum;
 }
 
-function performanceV1CommunityModel(value, interval, startEpoch, endEpoch) {
+function performanceV1CommunityModel(value, interval, startEpoch, endEpoch, pairs) {
   if (!hasTelemetryExactKeys(value, performanceV1CommunityModelKeys)
       || ![value.provider, value.modelId].every(performanceV1Token)
-      || !performanceV1ReviewedModelPair(value.provider, value.modelId)
+      || !performanceV1ReviewedModelPair(value.provider, value.modelId, pairs)
       || ![value.turns, value.speedTurns, value.ttftTurns, value.timedResponses,
         value.toolFreeTurns].every((count) => performanceV1CommunityCount(count))
       || !performanceV1CommunityCount(value.contributors, 1)
@@ -500,7 +505,7 @@ function performanceV1CommunityModel(value, interval, startEpoch, endEpoch) {
   return value;
 }
 
-function performanceV1CommunityValidate(value) {
+function performanceV1CommunityValidate(value, pairs) {
   if (!hasTelemetryExactKeys(value, performanceV1CommunityKeys)
       || value.schemaVersion !== COMMUNITY_MODEL_PERFORMANCE_SCHEMA_VERSION
       || value.methodVersion !== COMMUNITY_MODEL_PERFORMANCE_METHOD_VERSION
@@ -530,7 +535,7 @@ function performanceV1CommunityValidate(value) {
   }
   const seen = new Set();
   for (const model of value.models) {
-    performanceV1CommunityModel(model, value.interval, startEpoch, endEpoch);
+    performanceV1CommunityModel(model, value.interval, startEpoch, endEpoch, pairs);
     const key = `${model.provider}\u0000${model.modelId}`;
     if (seen.has(key) || model.contributors > value.contributors || model.devices > value.devices) {
       performanceV1CommunityInvalid("community_model_performance_model_invalid");
@@ -541,7 +546,7 @@ function performanceV1CommunityValidate(value) {
 }
 
 /** Validate one closed community model-performance publication. */
-export function parseCommunityModelPerformance(value) {
+function performanceV1ParseCommunity(value, pairs = performanceV1ReviewedModelPairs) {
   try {
     assertTelemetryClientBounds(value, {
       maxSerializedBytes: MAX_COMMUNITY_MODEL_PERFORMANCE_BYTES,
@@ -551,11 +556,37 @@ export function parseCommunityModelPerformance(value) {
     if (telemetryPrivacyCanary(value)) {
       telemetryContractFailure("PRIVACY_CANARY_DETECTED", "community_model_performance_privacy_canary");
     }
-    return performanceV1CommunityValidate(value);
+    return performanceV1CommunityValidate(value, pairs);
   } catch (error) {
     if (isTelemetryContractError(error)) throw error;
     performanceV1CommunityInvalid();
   }
+}
+
+/** Validate the frozen public v1 contract against the compiled vocabulary. */
+export function parseCommunityModelPerformance(value) {
+  return performanceV1ParseCommunity(value);
+}
+
+/**
+ * Server-side reader for a separately verified catalog. The upload validators
+ * above deliberately retain the compiled vocabulary. Callers must establish
+ * catalog trust before constructing this reader; it snapshots only exact pairs.
+ */
+export function createTelemetryPerformanceCatalogReader(catalog) {
+  if (!Array.isArray(catalog) || catalog.length > 4096) throw new TypeError("PERFORMANCE_CATALOG_INVALID");
+  const pairs = new Set();
+  for (const row of catalog) {
+    if (row === null || typeof row !== "object" || !performanceV1Token(row.provider)
+        || !performanceV1Token(row.id)) throw new TypeError("PERFORMANCE_CATALOG_INVALID");
+    const key = `${row.provider}\u0000${row.id}`;
+    if (pairs.has(key)) throw new TypeError("PERFORMANCE_CATALOG_INVALID");
+    pairs.add(key);
+  }
+  return Object.freeze({
+    adaptRecord: (value, version) => performanceV1AdaptRecord(value, version, pairs),
+    parsePublication: (value) => performanceV1ParseCommunity(value, pairs),
+  });
 }
 
 // Published values keep three decimals.  Bounds round outward, so a rounded

@@ -261,9 +261,9 @@ export const ARCHITECTURE_BOUNDARY_CATEGORIES = Object.freeze({
   }),
   workspace_package_public_api: Object.freeze({
     description:
-      "Production apps and owned root source must consume workspace packages through each package's reviewed public export.",
+      "Production apps and owned root source must consume workspace packages through each package's reviewed public exports.",
     remediation:
-      "Import the bare workspace package name instead of a relative path or package subpath.",
+      "Import the bare workspace package name, or an exact subpath that REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS names and the package.json exports map declares with the same target, instead of a relative path or any other package subpath.",
   }),
   product_tooling_independence: Object.freeze({
     description:
@@ -376,6 +376,39 @@ export const RETIRED_PRODUCTION_TREE_PATHS = Object.freeze([
 ]);
 const RETIRED_PRODUCTION_TREE_PATH_SET = new Set(
   RETIRED_PRODUCTION_TREE_PATHS,
+);
+
+/**
+ * Exact reviewed subpath exports of workspace packages. A package's root is
+ * its reviewed public export; a subpath becomes public only when this ledger
+ * names it AND the package's exports map declares the same literal key with
+ * the same target. Declaring a subpath in package.json alone never makes it
+ * public: this executable ledger is the review point, it grows only by an
+ * explicit reviewed entry, and globs or patterns are intentionally unsupported.
+ * Deep paths into a package stay private even when they reach a target listed
+ * here.
+ */
+export const REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS = Object.freeze([
+  Object.freeze({
+    exportKey: "./catalog-manifest",
+    packageDirectory: "packages/telemetry-contract",
+    rationale:
+      "Signed catalog manifest client verifier. The package index is a server analytics kernel compute-closure input, so the verifier is served beside it rather than through it.",
+    target: "packages/telemetry-contract/src/catalog-manifest.js",
+  }),
+  Object.freeze({
+    exportKey: "./catalog-manifest-keys",
+    packageDirectory: "packages/telemetry-contract",
+    rationale:
+      "Pinned catalog signing keys. Kept out of the kernel-closure package index so that a key rotation or revocation is a client release, never a new kernel.",
+    target: "packages/telemetry-contract/src/catalog-manifest-keys.js",
+  }),
+]);
+const REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORT_SET = new Set(
+  REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS.map(
+    ({ exportKey, packageDirectory, target }) =>
+      `${packageDirectory}\0${exportKey}\0${target}`,
+  ),
 );
 
 export const CURRENT_ARCHITECTURE_BOUNDARY_BASELINE = Object.freeze(
@@ -768,6 +801,10 @@ async function discoverWorkspacePackages(rootDirectory) {
             );
           }
           packages.set(manifest.name, {
+            declaredSubpaths: workspacePackageDeclaredSubpaths({
+              directory: `${container}/${entry.name}`,
+              manifest,
+            }),
             directory: `${container}/${entry.name}`,
             publicRoot: workspacePackagePublicRoot({
               directory: `${container}/${entry.name}`,
@@ -840,6 +877,70 @@ function workspacePackagePublicRoot({ directory, manifest }) {
     : directory;
 }
 
+/**
+ * The exact subpaths a package's exports map declares beside its root, each
+ * mapped to the repository path of its target. Resolution follows the map, as
+ * Node does, so a declared subpath is scanned as the file it really loads.
+ * Declaration is necessary but not sufficient for a public import: the
+ * subpath must also be named in REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS.
+ * Pattern keys and targets outside the package are never recorded, so they
+ * stay private with every undeclared or deep path.
+ */
+function workspacePackageDeclaredSubpaths({ directory, manifest }) {
+  const subpaths = new Map();
+  const exportsMap = manifest.exports;
+  if (!exportsMap || typeof exportsMap !== "object" || Array.isArray(exportsMap)) {
+    return subpaths;
+  }
+  for (const [key, value] of Object.entries(exportsMap)) {
+    if (!/^\.\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/u.test(key)) {
+      continue;
+    }
+    const targets = runtimeExportTargets(value);
+    const [declared] = targets ?? [];
+    if (targets?.size !== 1 || !declared.startsWith("./")) {
+      continue;
+    }
+    const target = declared.slice(2);
+    if (
+      target.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+    ) {
+      continue;
+    }
+    subpaths.set(key.slice(2), portablePath(join(directory, target)));
+  }
+  return subpaths;
+}
+
+/**
+ * Every runtime target a subpath export can load, ignoring only the
+ * TypeScript "types" condition. Node takes the first matching condition in
+ * key order, so a subpath whose conditions disagree (or exclude it with null)
+ * loads different files in different runtimes; returning null or a set of
+ * more than one target keeps such a subpath unrecorded, and therefore
+ * private, rather than modelling one condition the runtime may not take.
+ */
+function runtimeExportTargets(value, targets = new Set()) {
+  if (typeof value === "string") {
+    targets.add(value);
+    return targets;
+  }
+  if (Array.isArray(value)) {
+    for (const candidate of value) {
+      if (runtimeExportTargets(candidate, targets) === null) return null;
+    }
+    return targets;
+  }
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  for (const [condition, candidate] of Object.entries(value)) {
+    if (condition === "types") continue;
+    if (runtimeExportTargets(candidate, targets) === null) return null;
+  }
+  return targets;
+}
+
 function resolveFirstPartyTarget({
   importer,
   packageLocations,
@@ -875,12 +976,18 @@ function resolveFirstPartyTarget({
       return null;
     }
     const [name, packageMetadata] = workspacePackage;
-    const { directory: packageDirectory, publicRoot } = packageMetadata;
+    const {
+      declaredSubpaths,
+      directory: packageDirectory,
+      publicRoot,
+    } = packageMetadata;
     const subpath =
       cleanSpecifier === name ? "" : cleanSpecifier.slice(name.length + 1);
     absoluteTarget = resolve(
       rootDirectory,
-      subpath === "" ? publicRoot : join(packageDirectory, subpath),
+      subpath === ""
+        ? publicRoot
+        : declaredSubpaths?.get(subpath) ?? join(packageDirectory, subpath),
     );
   }
 
@@ -972,7 +1079,22 @@ function workspacePackagePublicApiViolation({
   const targetPackage = packageLocations.find(([, { directory }]) => (
     target === directory || target.startsWith(`${directory}/`)
   ));
-  return Boolean(targetPackage && specifier !== targetPackage[0]);
+  if (!targetPackage) {
+    return false;
+  }
+  const [name, { declaredSubpaths, directory }] = targetPackage;
+  if (specifier === name) {
+    return false;
+  }
+  const subpath = specifier.startsWith(`${name}/`)
+    ? specifier.slice(name.length + 1)
+    : null;
+  if (subpath === null || declaredSubpaths?.get(subpath) !== target) {
+    return true;
+  }
+  return !REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORT_SET.has(
+    `${directory}\0./${subpath}\0${target}`,
+  );
 }
 
 function sourceTargetCandidates(target) {

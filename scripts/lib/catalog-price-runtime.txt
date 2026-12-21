@@ -1,0 +1,152 @@
+const ALLOWED_TIERS = Object.freeze({
+  openai: new Set(["standard", "batch", "flex", "priority", "ultrafast"]),
+  anthropic: new Set(["standard", "batch", "fast"]),
+});
+
+// Both endpoints are inclusive. A date-only upper endpoint covers the full
+// UTC day, while an instant represents the exact recorded millisecond.
+export function priceCardEffectiveBoundary(card, edge) {
+  const value = card.effective?.[edge];
+  if (value === undefined) return edge === "from" ? -Infinity : Infinity;
+  return Date.parse(value) + (edge === "to" && value.length === 10 ? 86_399_999 : 0);
+}
+
+export function priceCardEffectiveRangesOverlap(left, right) {
+  return priceCardEffectiveBoundary(left, "from") <= priceCardEffectiveBoundary(right, "to")
+    && priceCardEffectiveBoundary(right, "from") <= priceCardEffectiveBoundary(left, "to");
+}
+
+function sameContext(left, right) {
+  return left.provider === right.provider
+    && left.model === right.model
+    && (left.surface || null) === (right.surface || null)
+    && (left.service_tier || "standard") === (right.service_tier || "standard")
+    && (left.region || null) === (right.region || null)
+    && (left.pricing_period || null) === (right.pricing_period || null);
+}
+
+function contextBandsOverlap(left, right) {
+  const leftBand = left.metadata?.total_input_context_band ?? null;
+  const rightBand = right.metadata?.total_input_context_band ?? null;
+  return leftBand === null || rightBand === null || leftBand === rightBand;
+}
+
+function assertDecimalString(value, label) {
+  if (typeof value !== "string" || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) {
+    throw new TypeError(`${label} must be a non-negative decimal string.`);
+  }
+}
+
+export function validateOfficialPriceRegistry(cards = APP_OFFICIAL_PRICE_CARDS) {
+  const ids = new Set();
+  const claimedNames = new Map();
+
+  for (const [index, card] of cards.entries()) {
+    const label = `price card at index ${index}`;
+    if (!card || typeof card !== "object") throw new TypeError(`${label} must be an object.`);
+    if (!card.id || ids.has(card.id)) throw new TypeError(`${label} has a missing or duplicate id.`);
+    ids.add(card.id);
+    if (!card.provider || !card.model) throw new TypeError(`${card.id} must declare provider and model.`);
+    if (!ALLOWED_TIERS[card.provider]?.has(card.service_tier)) {
+      throw new TypeError(`${card.id} has unsupported API service tier ${String(card.service_tier)}.`);
+    }
+    if (!card.source?.url || !card.source?.retrieved_at || !card.source?.version) {
+      throw new TypeError(`${card.id} must include official URL, observed timestamp, and evidence version.`);
+    }
+    for (const edge of ["from", "to"]) {
+      const value = card.effective?.[edge];
+      if (value === undefined) continue;
+      const parsed = Date.parse(value);
+      if (typeof value !== "string" || !Number.isFinite(parsed)
+          || ![new Date(parsed).toISOString(), new Date(parsed).toISOString().slice(0, 10)].includes(value)) {
+        throw new TypeError(card.id + " has a malformed effective price boundary.");
+      }
+    }
+    if (priceCardEffectiveBoundary(card, "from") > priceCardEffectiveBoundary(card, "to")) {
+      throw new TypeError(card.id + " has an inverted effective price window.");
+    }
+    const cardProvenance = card.metadata?.provenance;
+    if (!cardProvenance?.observed_at || !cardProvenance?.evidence_version
+      || !/^[a-f0-9]{64}$/.test(cardProvenance?.evidence_sha256 || "")) {
+      throw new TypeError(`${card.id} has absent or invalid evidence provenance.`);
+    }
+    if (cardProvenance.observed_at !== card.source.retrieved_at
+      || cardProvenance.evidence_version !== card.source.version) {
+      throw new TypeError(`${card.id} has inconsistent source and provenance observations.`);
+    }
+    if (!Array.isArray(card.components) || card.components.length === 0) {
+      throw new TypeError(`${card.id} must include at least one price component.`);
+    }
+    const contextBand = card.metadata?.total_input_context_band ?? null;
+    if (![null, "short", "long"].includes(contextBand)) {
+      throw new TypeError(`${card.id} has an invalid total-input context band.`);
+    }
+    for (const priceComponent of card.components) {
+      assertDecimalString(priceComponent.price?.amount, `${card.id} component price amount`);
+      assertDecimalString(priceComponent.price?.per, `${card.id} component price divisor`);
+      if (contextBand === "short"
+        && (!["271999", "272000"].includes(priceComponent.conditions?.max_total_input_tokens)
+          || priceComponent.conditions?.max_total_input_tokens !== card.components[0].conditions?.max_total_input_tokens
+          || priceComponent.conditions?.min_total_input_tokens !== undefined)) {
+        throw new TypeError(`${card.id} has a malformed short-context component boundary.`);
+      }
+      if (contextBand === "long"
+        && (!["272000", "272001"].includes(priceComponent.conditions?.min_total_input_tokens)
+          || priceComponent.conditions?.min_total_input_tokens !== card.components[0].conditions?.min_total_input_tokens
+          || priceComponent.conditions?.max_total_input_tokens !== undefined)) {
+        throw new TypeError(`${card.id} has a malformed long-context component boundary.`);
+      }
+    }
+
+    for (const name of [card.model, ...(card.aliases || [])]) {
+      const prior = claimedNames.get(`${card.provider}\u0000${name}`);
+      if (prior && prior !== card.model) {
+        throw new TypeError(`${card.id} alias/model ${name} destructively overlaps canonical model ${prior}.`);
+      }
+      claimedNames.set(`${card.provider}\u0000${name}`, card.model);
+    }
+  }
+
+  for (let leftIndex = 0; leftIndex < cards.length; leftIndex += 1) {
+    for (let rightIndex = leftIndex + 1; rightIndex < cards.length; rightIndex += 1) {
+      const left = cards[leftIndex];
+      const right = cards[rightIndex];
+      if (sameContext(left, right) && priceCardEffectiveRangesOverlap(left, right) && contextBandsOverlap(left, right)) {
+        throw new TypeError(`${left.id} and ${right.id} overlap in the same pricing context.`);
+      }
+    }
+  }
+
+  return cards;
+}
+
+export function addOfficialPriceRegistry(resolution, cards = APP_OFFICIAL_PRICE_CARDS) {
+  validateOfficialPriceRegistry(cards);
+  const existingCards = Array.isArray(resolution?.price_cards) ? resolution.price_cards : [];
+  const existingIds = new Set(existingCards.map((card) => card.id));
+  const added = cards.filter((card) => !existingIds.has(card.id));
+  const sourceEntries = SOURCE_DEFINITIONS.map((definition) => ({
+    name: definition.name,
+    status: "selected",
+    url: definition.url,
+    retrieved_at: definition.observedAt,
+    version: definition.evidenceVersion,
+    evidence_urls: definition.evidenceUrls,
+    card_count: cards.filter((card) => card.source?.name === definition.name).length,
+    selected: true,
+  }));
+
+  return {
+    ...(resolution || {}),
+    selected_source: resolution?.selected_source
+      ? `${resolution.selected_source}+app-official-price-registry`
+      : "app-official-price-registry",
+    // App-owned cards are first so equally specific external cards cannot silently
+    // override reviewed evidence. Existing cards are retained; replacement is never
+    // performed by model name alone.
+    price_cards: [...added, ...existingCards],
+    sources: [...(resolution?.sources || []), ...sourceEntries],
+  };
+}
+
+validateOfficialPriceRegistry();

@@ -62,13 +62,31 @@ const MODEL_CATALOG_CONTRACT_BASENAME = "model-catalog-contract.js";
 /** The reviewed source directory is a small flat module set; refuse a tree that grew. */
 const MAXIMUM_TELEMETRY_CANONICAL_MODULES = 64;
 
-/**
- * A literal reviewed identity row, with the optional reviewed pricing columns:
- * `  ["gpt-5.5", "GPT-5.5"],` or `  ["x", "X", "unpriced", null],`. The label is
- * literal text with no escape or quote, so presentation cannot carry expressions.
- */
-const MODEL_CATALOG_ROW_PATTERN =
-  /^ {2}\["[a-z0-9][a-z0-9.-]*", "[^"\\]*"(?:, "[a-z][a-z_]*", (?:"[a-z0-9][a-z0-9.-]*"|null))?\],$/u;
+// Only JSON data rows inside the generated catalog array may vary. The
+// surrounding projection and all runtime code remain byte-for-byte pinned.
+const MODEL_CATALOG_ROW_PATTERN = /^ {2}(\[.*\]),$/u;
+function isReviewedModelCatalogRow(line) {
+  const match = MODEL_CATALOG_ROW_PATTERN.exec(line);
+  if (!match) return false;
+  try {
+    const row = JSON.parse(match[1]);
+    if (!Array.isArray(row) || (row.length !== 2 && row.length !== 3)
+        || typeof row[0] !== "string" || !/^[a-z0-9][a-z0-9.-]{0,79}$/u.test(row[0])
+        || typeof row[1] !== "string" || !/^[^\p{C}]{1,80}$/u.test(row[1])
+        || JSON.stringify(row) !== match[1]) return false;
+    if (row.length === 2) return true;
+    const options = row[2];
+    if (options === null || typeof options !== "object" || Array.isArray(options)
+        || !Object.keys(options).every((key) => ["provider", "allowanceTrack", "pricingStatus", "priceModelId"].includes(key))) return false;
+    return (!Object.hasOwn(options, "provider") || ["openai_codex", "anthropic_claude_code"].includes(options.provider))
+      && (!Object.hasOwn(options, "allowanceTrack") || ["primary", "spark"].includes(options.allowanceTrack))
+      && (!Object.hasOwn(options, "pricingStatus") || ["published", "assumed_alias", "unpriced"].includes(options.pricingStatus))
+      && (!Object.hasOwn(options, "priceModelId") || options.priceModelId === null
+        || (typeof options.priceModelId === "string" && /^[a-z0-9][a-z0-9.-]{0,79}$/u.test(options.priceModelId)));
+  } catch {
+    return false;
+  }
+}
 
 const PUBLIC_RELEASE_SOURCE_BASENAMES = new Set([
   "apple.svg",
@@ -324,9 +342,17 @@ export function assertI18nCatalogScope({ repositoryRoot, baseCommit, sourceCommi
  * along with a site-visible model name.
  */
 export function assertModelCatalogScope({ repositoryRoot, baseCommit, sourceCommit, git }) {
-  const strip = (value) => value.split("\n")
-    .filter((line) => !MODEL_CATALOG_ROW_PATTERN.test(line))
-    .join("\n");
+  const strip = (value) => {
+    let inRows = false;
+    return value.split("\n").filter((line) => {
+      if (line === "export const REVIEWED_MODEL_CATALOG = Object.freeze([") {
+        inRows = true;
+        return true;
+      }
+      if (line === "].map(") inRows = false;
+      return !(inRows && isReviewedModelCatalogRow(line));
+    }).join("\n");
+  };
   const before = git(repositoryRoot, ["show", `${baseCommit}:${MODEL_CATALOG_CANONICAL_PATH}`]);
   const after = git(repositoryRoot, ["show", `${sourceCommit}:${MODEL_CATALOG_CANONICAL_PATH}`]);
   if (strip(before) !== strip(after)) {

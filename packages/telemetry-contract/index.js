@@ -182,6 +182,7 @@ export {
   parseTelemetryPerformanceHistogram,
   parseTelemetryPerformanceRecord,
   adaptTelemetryPerformanceRecord,
+  createTelemetryPerformanceCatalogReader,
   canonicalTelemetryPerformanceJson,
   telemetryPerformanceRowDigestInput,
   COMMUNITY_MODEL_PERFORMANCE_SCHEMA_VERSION,

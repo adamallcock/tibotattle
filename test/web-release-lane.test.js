@@ -658,15 +658,23 @@ const TELEMETRY_CANONICAL_SOURCE = "packages/telemetry-contract/src";
 const FIXTURE_MODEL_ID = "gpt-4.1";
 const FIXTURE_MODEL_LABEL = "GPT-4.1 Site Label";
 
-/** Rename one reviewed identity's site-visible label in the real canonical module. */
-const relabelModel = (id = FIXTURE_MODEL_ID, label = FIXTURE_MODEL_LABEL) => (source) => {
-  const result = source.replace(
-    new RegExp(`^ {2}\\["${id}", "[^"]*"\\],$`, "mu"),
-    `  ["${id}", "${label}"],`,
-  );
-  assert.notEqual(result, source, `${id} is a reviewed identity row in the canonical module`);
+/** Edit one JSON row in the generated catalog without changing runtime code. */
+const editModelRow = (source, id, edit) => {
+  let found = false;
+  const result = source.split("\n").map((line) => {
+    const match = /^ {2}(\[.*\]),$/u.exec(line);
+    if (!match) return line;
+    let row;
+    try { row = JSON.parse(match[1]); } catch { return line; }
+    if (!Array.isArray(row) || row[0] !== id) return line;
+    found = true;
+    return `  ${JSON.stringify(edit(row))},`;
+  }).join("\n");
+  assert.ok(found, `${id} is a reviewed identity row in the canonical module`);
   return result;
 };
+const relabelModel = (id = FIXTURE_MODEL_ID, label = FIXTURE_MODEL_LABEL) => (source) =>
+  editModelRow(source, id, ([modelId, , ...options]) => [modelId, label, ...options]);
 
 /**
  * A candidate carrying the real canonical model catalogue and both really
@@ -741,15 +749,18 @@ async function modelCatalogCandidateFixture({
 
 test("web-only model catalogue admission permits reviewed rows only and refuses contract changes", () => {
   const before = [
-    'export const REVIEWED_MODEL_CATALOG_VERSION = "reviewed-model-catalog-2026-09-03.1";',
-    "const reviewedOpenAiModelRows = [",
-    '  ["gpt-5.5", "GPT-5.5"],',
-    "];",
-    'export const track = (id) => id === "gpt-5.3-codex-spark" ? "spark" : "primary";',
+    'export const REVIEWED_MODEL_CATALOG_VERSION = "reviewed-model-catalog-2026-12-11.1";',
+    "export const REVIEWED_MODEL_CATALOG = Object.freeze([",
+    '  ["gpt-5.5","GPT-5.5"],',
+    "].map(",
+    '  ([id, label, options = {}]) => Object.freeze({',
+    '    allowanceTrack: options.allowanceTrack ?? "primary",',
+    "  }),",
+    "));",
   ].join("\n");
   const edited = before.replace(
-    '  ["gpt-5.5", "GPT-5.5"],',
-    '  ["gpt-5.5", "GPT-5.5"],\n  ["gpt-6-nova", "GPT-6 Nova", "unpriced", null],',
+    '  ["gpt-5.5","GPT-5.5"],',
+    '  ["gpt-5.5","GPT-5.5"],\n  ["gpt-6-nova","GPT-6 Nova",{"pricingStatus":"unpriced","priceModelId":null}],',
   );
   const check = (after) => assertModelCatalogScope({
     repositoryRoot: "/fixture",
@@ -758,17 +769,17 @@ test("web-only model catalogue admission permits reviewed rows only and refuses 
     git: (_root, args) => (args[1].startsWith("before:") ? before : after),
   });
   assert.doesNotThrow(() => check(edited));
-  assert.doesNotThrow(() => check(before.replace('"GPT-5.5"]', '"GPT-5.5 Renamed"]')));
+  assert.doesNotThrow(() => check(before.replace('"GPT-5.5"', '"GPT-5.5 Renamed"')));
   assert.throws(
-    () => check(edited.replace("2026-09-03.1", "2026-09-19.1")),
+    () => check(edited.replace("2026-12-11.1", "2026-12-19.1")),
     /model catalogue contract code/u,
   );
   assert.throws(
-    () => check(edited.replace('"spark" : "primary"', '"primary" : "primary"')),
+    () => check(edited.replace('?? "primary"', '?? "spark"')),
     /model catalogue contract code/u,
   );
   assert.throws(
-    () => check(edited.replace('"unpriced", null]', '"unpriced", null, runCode()]')),
+    () => check(edited.replace('"priceModelId":null', '"priceModelId":null,runCode()')),
     /model catalogue contract code/u,
   );
   assert.throws(
@@ -938,39 +949,21 @@ test("web-only release refuses contract code smuggled beside a reviewed model ro
   );
 });
 
-/** Append a new reviewed identity: legal row shape, but a vocabulary change. */
-const addModelIdentity = (source) => {
-  const result = source.replace(
-    '  ["gpt-4.1", "GPT-4.1"],',
-    '  ["gpt-4.1", "GPT-4.1"],\n  ["gpt-6-nova", "GPT-6 Nova"],',
-  );
-  assert.notEqual(result, source, "the reviewed catalogue carries the anchor row");
-  return result;
-};
+/** Append a reviewed identity without changing the projection code. */
+const addModelIdentity = (source) => editModelRow(source, "gpt-4.1", (row) => row)
+  .replace('  ["gpt-4.1","GPT-4.1"],', '  ["gpt-4.1","GPT-4.1"],\n  ["gpt-6-nova","GPT-6 Nova"],');
 
-/** Drop an explicit alias's pricing columns: legal row shape, different vocabulary. */
-const repriceModelIdentity = (source) => {
-  const result = source.replace(
-    '  ["gpt-5.5-codex", "GPT-5.5 Codex", "assumed_alias", "gpt-5.5"],',
-    '  ["gpt-5.5-codex", "GPT-5.5 Codex"],',
-  );
-  assert.notEqual(result, source, "the reviewed catalogue carries the alias row");
-  return result;
-};
+/** Remove an explicit alias's pricing metadata. */
+const repriceModelIdentity = (source) => editModelRow(source, "gpt-5.5-codex", ([id, label, options]) => {
+  assert.equal(options?.pricingStatus, "assumed_alias");
+  return [id, label];
+});
 
-/** Move a row into the other provider's array: legal row shape, different provider. */
-const moveModelBetweenProviders = (id) => (source) => {
-  const row = source.match(new RegExp(`^ {2}\\["${id}", "[^"]*"\\],$`, "mu"));
-  assert.notEqual(row, null, `${id} is a reviewed identity row`);
-  const result = source
-    .replace(`${row[0]}\n`, "")
-    .replace(
-      "const reviewedOpenAiModelRows = [\n",
-      `const reviewedOpenAiModelRows = [\n${row[0]}\n`,
-    );
-  assert.notEqual(result, source, "the reviewed catalogue carries both provider arrays");
-  return result;
-};
+/** Change the provider of an existing row. */
+const moveModelBetweenProviders = (id) => (source) => editModelRow(source, id, ([modelId, label, options]) => {
+  assert.equal(options?.provider, "anthropic_claude_code");
+  return [modelId, label, { ...options, provider: "openai_codex" }];
+});
 
 for (const [name, canonicalEdit] of [
   ["adds a reviewed identity", addModelIdentity],
@@ -1004,8 +997,8 @@ test("web-only release refuses a candidate whose model vocabulary is itself inco
   const value = await modelCatalogCandidateFixture({
     canonicalEdit: (source) => {
       const result = source.replace(
-        '  ["gpt-4.1", "GPT-4.1"],',
-        '  ["gpt-4.1", "GPT-4.1"],\n  ["gpt-4.1", "GPT-4.1 Duplicate"],',
+        '  ["gpt-4.1","GPT-4.1"],',
+        '  ["gpt-4.1","GPT-4.1"],\n  ["gpt-4.1","GPT-4.1 Duplicate"],',
       );
       assert.notEqual(result, source, "the reviewed catalogue carries the anchor row");
       return result;

@@ -933,6 +933,13 @@ export function adaptTelemetryPerformanceRecord(
   value: unknown,
   fieldDictionaryVersion: PerformanceFieldDictionaryVersion,
 ): AdaptedTelemetryPerformanceRecord;
+/** Construct only from a verified catalog; wire validators remain compiled. */
+export function createTelemetryPerformanceCatalogReader(catalog: readonly {
+  readonly provider: string; readonly id: string;
+}[]): Readonly<{
+  adaptRecord(value: unknown, version: PerformanceFieldDictionaryVersion): AdaptedTelemetryPerformanceRecord;
+  parsePublication(value: unknown): CommunityModelPerformance;
+}>;
 export function canonicalTelemetryPerformanceJson(
   value: unknown,
   fieldDictionaryVersion?: PerformanceFieldDictionaryVersion,

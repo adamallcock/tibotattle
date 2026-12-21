@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "tibotattle-catalog-identities-v1",
+  "registry": [
+    {
+      "version": "app-official-api-prices-v0.12",
+      "observedAt": "2026-12-11T20:07:45Z",
+      "sha256": "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+      "identitySha256": "04a101a28fde58ad8d4cb20d6bf9e106b2fda2a65c0540563bf05993e7163341"
+    }
+  ],
+  "catalog": [
+    {
+      "version": "reviewed-model-catalog-2026-12-11.1",
+      "sha256": "4cc097a44471f0b7df3ff71d7f29eaebdd51ec4abf10165b96dd840cd91ae18b"
+    }
+  ]
+}
