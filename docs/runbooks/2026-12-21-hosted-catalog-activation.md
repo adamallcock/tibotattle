@@ -58,8 +58,9 @@ npm --prefix apps/worker/cloud-run run build
 npm --prefix apps/worker run catalog:e2e:bundled:check
 ```
 
-The rehearsals use disposable schemas, synthetic evidence and a per-run test
-key. Run the desktop loopback check on the desktop branch with
+The rehearsals use disposable schemas, synthetic evidence and two per-run
+signing keys. Version 6 starts using the second key. Both public keys stay
+trusted to verify previously signed history. Run the desktop check with
 `node --test test/catalog-e2e.test.js`. With the bundles and database ready,
 run the joined check on that branch. The desktop branch runs it on the
 `edge-e2e` CI shard. The separate API branch runs the bundled service

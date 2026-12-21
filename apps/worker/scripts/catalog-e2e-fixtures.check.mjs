@@ -19,10 +19,19 @@ function verifySignature({ publicKey, message, signature }) {
 
 test("signed synthetic successors preserve exact event boundaries and immutable history", async () => {
   const { trustedKeys, envelopes } = await catalogE2eSequence();
+  assert.equal(trustedKeys.length, 2);
+  const [first, next] = trustedKeys;
+  assert.notEqual(first.keyId, next.keyId);
+  assert.notEqual(first.publicKey, next.publicKey);
+  for (const [entry, wrongSlot] of [[envelopes[2], next], [envelopes[3], first]]) {
+    await assert.rejects(verifyCatalogEnvelope(entry.envelopeText, { trustedKeys: [wrongSlot], digest, verifySignature }),
+      { code: "CATALOG_KEY_UNTRUSTED" });
+  }
   const verified = [];
   for (const entry of envelopes) {
     const result = await verifyCatalogEnvelope(entry.envelopeText, { trustedKeys, digest, verifySignature });
     assert.equal(result.digest, entry.digest);
+    assert.equal(result.keyId, entry.version < 6 ? first.keyId : next.keyId);
     verified.push(result.manifest);
   }
   assert.equal(envelopes[0].digest, CATALOG_RELEASE_ANCHOR.digest);

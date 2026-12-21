@@ -1,6 +1,6 @@
 /**
- * Local PostgreSQL acceptance for the signed catalog chain. The test key
- * exists only in memory. Each run owns a random schema and removes it after
+ * Local PostgreSQL acceptance for the signed catalog chain. Test private keys
+ * exist only in memory. Each run owns a random schema and removes it after
  * the final assertion. Source and bundled-runtime tests are separate gates.
  */
 import assert from "node:assert/strict";
@@ -90,7 +90,7 @@ export async function runCatalogE2e() {
 /**
  * Runs the built refresh and shadow jobs against reconciled, synthetic
  * v1/v1.1/v1.2 source records. The boundary falls within a seeded day.
- * The jobs use only an ephemeral test public key and a local database.
+ * The jobs use only ephemeral test public keys and a local database.
  * An optional loopback publisher supplies the same signed bytes to this
  * store and a real desktop companion. Observe the public route during each
  * transition. Promote only after a second, idempotent refresh.
