@@ -13,6 +13,7 @@ import {
   analyzeCacheSwitchRows,
   CACHE_CONTINUITY_OUTCOME_DISPLAY_MAXIMUM_GAP_MS,
   CACHE_SWITCH_MAXIMUM_RETAINED_CACHE_RATIO,
+  MAX_CACHE_CONTINUITY_MODELS,
   MAX_CACHE_CONTINUITY_RECENT_DETAILS,
   MAX_CACHE_SWITCH_RECENT_DETAILS,
   readCacheImpacts,
@@ -1293,6 +1294,37 @@ test("model cohorts preserve unpriced totals and never invent unknown configurat
   })], { nowMs: NOW_MS, pricer: fullyPriced }).periods[0];
   assert.equal(unreviewed.comparableReturns, 1);
   assert.equal(unreviewed.byModel, null);
+});
+
+test("pinned remote models have bounded continuity cohorts without truncating totals", () => {
+  const observed = NOW_MS - 40 * 86_400_000;
+  const rows = Array.from({ length: MAX_CACHE_CONTINUITY_MODELS + 1 }, (_, index) =>
+    continuityRow({
+      model_id: `gpt-synthetic-${index}`,
+      previous_model_id: `gpt-synthetic-${index}`,
+      observed_at_ms: observed,
+      previous_observed_at_ms: observed - 60_000,
+      reasoning_effort: reasoningEffortOrdinal("max"),
+    }));
+  const compaction = { ...rows[0], compaction_between: 1, turn_context_between: 0 };
+  const options = { nowMs: NOW_MS, pricer: () => ({ coverageStatus: "unpriced", totalUsd: null }) };
+  const atLimit = analyzeCacheContinuityRows([
+    compaction, ...rows.slice(0, MAX_CACHE_CONTINUITY_MODELS),
+  ], options).periods.find((period) => period.periodId === "all");
+  assert.equal(atLimit.byModel.length, MAX_CACHE_CONTINUITY_MODELS);
+  assert.equal(atLimit.comparableReturns, MAX_CACHE_CONTINUITY_MODELS);
+  const first = atLimit.byModel.find((cohort) => cohort.model === rows[0].model_id);
+  assert.equal(first.comparableReturns, 1);
+  assert.equal(first.postCompactionRequests, 1);
+
+  const overflow = analyzeCacheContinuityRows([compaction, ...rows], options)
+    .periods.find((period) => period.periodId === "all");
+  assert.equal(overflow.byModel, null);
+  assert.equal(overflow.comparableReturns, MAX_CACHE_CONTINUITY_MODELS + 1);
+  assert.equal(overflow.postCompactionRequests, 1);
+  assert.equal(Object.values(overflow.byGapBand).reduce(
+    (sum, band) => sum + band.comparableReturns, 0,
+  ), MAX_CACHE_CONTINUITY_MODELS + 1);
 });
 
 test("unattributable ordering gaps qualify every model total without manufacturing time-bucket evidence", () => {

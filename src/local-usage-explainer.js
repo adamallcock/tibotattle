@@ -14,6 +14,7 @@ import {
   readUnifiedIndexGenerationDescriptor,
 } from "./local-unified-index.js";
 import { readLocalWorkUsageSnapshot } from "./local-work-usage-source.js";
+import { readLocalUsageCatalog } from "./local-usage-catalog-reader.js";
 import {
   defaultLocalCompanionStateRoot,
   localCompanionStatePaths,
@@ -314,6 +315,7 @@ export function createLocalUsageExplainer({
   clock = Date.now,
   readHealth = readLocalUsageExplainerHealth,
   readWorkUsage = readLocalWorkUsageSnapshot,
+  readCatalog = readLocalUsageCatalog,
   readAllowance = readLocalAllowanceMovement,
 } = {}) {
   const defaults = indexFile === null
@@ -333,19 +335,26 @@ export function createLocalUsageExplainer({
   );
   const sourceKind = indexFile === null ? defaults.sourceKind : "explicit_index";
   let codecPromise = null;
+  let catalogPromise = null;
   return createUsageExplainerService({
     clock,
     readHealth: async () => ({
       ...await readHealth({ indexFile: selectedIndex }),
       sourceKind,
     }),
-    readWorkUsage: ({ fromMs, toMs }) => readWorkUsage({
-      indexFile: selectedIndex,
-      secretFile: selectedSecret,
-      codexHome: selectedCodexHome,
-      fromMs,
-      toMs,
-    }),
+    readWorkUsage: async ({ fromMs, toMs }) => {
+      // Pin one verified catalog for both windows in a comparison.
+      catalogPromise ??= Promise.resolve().then(() => readCatalog({ indexFile: selectedIndex }));
+      const catalog = await catalogPromise;
+      return readWorkUsage({
+        indexFile: selectedIndex,
+        secretFile: selectedSecret,
+        codexHome: selectedCodexHome,
+        fromMs,
+        toMs,
+        catalog: catalog.transport,
+      });
+    },
     readAllowance: ({ fromMs, toMs, offset, limit }) => readAllowance({
       indexFile: selectedIndex,
       fromMs,

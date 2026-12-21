@@ -114,6 +114,7 @@ const ACCOUNTLESS_HOSTED_REHEARSAL_ENVIRONMENT_KEYS = Object.freeze([
   "USAGE_MONITOR_ACCOUNTING_SOURCE_MODE",
   "USAGE_MONITOR_ACCOUNTLESS_MODE",
   "USAGE_MONITOR_ACCOUNTLESS_ORIGIN",
+  "USAGE_MONITOR_CATALOG_FEED",
   "USAGE_MONITOR_CENTRAL_ORIGIN",
   "USAGE_MONITOR_CONTRIBUTION_QUEUE_FILE",
   "USAGE_MONITOR_DEVELOPMENT_EXPORT_SECRET_FILE",
@@ -977,6 +978,12 @@ export async function launchDesktopRuntime({
   delete childEnvironment.USAGE_MONITOR_CENTRAL_ORIGIN;
   delete childEnvironment.USAGE_MONITOR_ACCOUNTLESS_ORIGIN;
   delete childEnvironment.USAGE_MONITOR_ACCOUNTLESS_MODE;
+  // Only the validated stable package can enable the fixed public catalog
+  // feed. Ignore inherited values in development and all rehearsal lanes.
+  delete childEnvironment.USAGE_MONITOR_CATALOG_FEED;
+  if (productionDistribution?.channel === PRODUCTION_ELECTRON_CHANNEL) {
+    childEnvironment.USAGE_MONITOR_CATALOG_FEED = "production-v1";
+  }
   if (accountlessLaboratory) childEnvironment.USAGE_MONITOR_ACCOUNTLESS_ORIGIN = accountlessLaboratory.origin;
   if (accountlessProduction) {
     // The accountless companion owns its fixed binding and progress paths.

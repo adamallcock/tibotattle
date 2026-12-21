@@ -864,3 +864,131 @@ test("publication-only quick reload keeps the same retained evidence as ordinary
   assert.deepEqual(publishing.getOverview(), expected);
   assert.equal(expected.timeline.usage[0].events, 12);
 });
+
+// Two recognition-only changes have the same price registry. The digest
+// still distinguishes which model names may appear on each retained row.
+function catalogContext(version, byte) {
+  return {
+    identityKey: version === null ? "compiled:test" : `manifest:${version}:${byte.repeat(64)}`,
+    cacheIdentity: {
+      priceRegistryVersion: "example-registry",
+      priceRegistryObservedAt: "2026-08-26T00:00:00Z",
+      priceCatalogManifest: version === null ? null : { version, digest: byte.repeat(64) },
+    },
+  };
+}
+
+function catalogSnapshot({ cacheIdentity: identity }) {
+  const snapshot = authoritativeSnapshot();
+  snapshot.overview.pricing = {
+    registryVersion: identity.priceRegistryVersion,
+    registryObservedAt: identity.priceRegistryObservedAt,
+    ...(identity.priceCatalogManifest && { catalogManifest: { ...identity.priceCatalogManifest } }),
+  };
+  return snapshot;
+}
+
+test("receipts reject malformed and widened manifest identities before restore", () => {
+  const snapshot = catalogSnapshot(catalogContext(5, "a"));
+  assert.equal(isAuthoritativeDashboardSnapshot(snapshot), true);
+  const valid = snapshot.overview.pricing.catalogManifest;
+  for (const stamp of [
+    null, [], { ...valid, digest: "a".repeat(63) }, { ...valid, digest: "A".repeat(64) },
+    { ...valid, version: 0 }, { ...valid, version: 2 ** 31 }, { ...valid, version: "5" },
+    { ...valid, extra: true },
+  ]) {
+    snapshot.overview.pricing.catalogManifest = stamp;
+    assert.equal(isAuthoritativeDashboardSnapshot(snapshot), false);
+  }
+});
+
+test("restore waits for the held catalog and refuses a different digest, version or registry", async () => {
+  const held = catalogContext(5, "a");
+  const saved = catalogSnapshot(held);
+  for (const [current, restores] of [
+    [held, true],
+    [catalogContext(5, "b"), false],
+    [catalogContext(6, "a"), false],
+    [catalogContext(null), false],
+    [{ cacheIdentity: { ...held.cacheIdentity, priceRegistryVersion: "other" } }, false],
+    [{ cacheIdentity: { ...held.cacheIdentity, priceRegistryObservedAt: "2026-08-27T00:00:00Z" } }, false],
+  ]) {
+    let ready = false;
+    const store = new LocalCompanionDataStore({
+      catalogReader: {
+        async ready() { ready = true; },
+        readContext() { assert.equal(ready, true); return current; },
+      },
+      snapshotFile: "/synthetic/dashboard.json",
+      snapshotReader: async () => ({ savedAt: saved.generatedAt, snapshot: saved }),
+      builder: async () => { throw new Error("offline"); },
+    });
+    if (restores) {
+      const restored = await store.initialize();
+      assert.equal(restored.accounting.projection.status, "retained");
+      assert.equal(store.getPublishedCatalogContext(), held);
+      assert.deepEqual(restored.pricing, saved.overview.pricing);
+    } else {
+      await assert.rejects(store.initialize(), /offline/u);
+      assert.throws(() => store.getOverview(), { code: "snapshot_unavailable" });
+    }
+    assert.equal(ready, true);
+  }
+});
+
+test("a catalog switch bypasses throttling only when the matching overview is published", async () => {
+  const before = catalogContext(5, "a");
+  const after = catalogContext(6, "b");
+  let held = before;
+  let candidate = catalogSnapshot(before);
+  const writes = [];
+  const store = new LocalCompanionDataStore({
+    catalogReader: { ready: async () => {}, readContext: () => held },
+    snapshotFile: "/synthetic/dashboard.json",
+    snapshotNow: () => 1_800_000_000_000,
+    snapshotWriter: async ({ snapshot }) => {
+      writes.push(snapshot.overview.pricing.catalogManifest.version);
+      return true;
+    },
+    builder: async () => candidate,
+  });
+  await store.reload();
+  await store.reload();
+  assert.deepEqual(writes, [5]);
+  const stale = store.reload();
+  held = after;
+  await assert.rejects(stale, { code: "snapshot_invalid" });
+  assert.equal(store.getPublishedCatalogContext(), before);
+  assert.equal(store.getOverview().pricing.catalogManifest.version, 5);
+  candidate = catalogSnapshot(after);
+  const controller = new AbortController();
+  const interrupted = store.reload({ signal: controller.signal });
+  controller.abort();
+  await assert.rejects(interrupted, { code: "local_companion_snapshot_reload_aborted" });
+  assert.equal(store.getPublishedCatalogContext(), before);
+  assert.deepEqual(writes, [5]);
+  const overview = await store.reload();
+  assert.equal(overview.pricing.catalogManifest.version, 6);
+  assert.equal(store.getPublishedCatalogContext(), after);
+  await store.reload();
+  assert.deepEqual(writes, [5, 6]);
+});
+
+test("a deferred rebuild cannot fill a new catalog's empty projection with old prices", async () => {
+  let held = catalogContext(5, "a");
+  const store = new LocalCompanionDataStore({
+    catalogReader: { ready: async () => {}, readContext: () => held },
+    builder: async ({ purpose }) => {
+      const snapshot = purpose === "quick" ? unavailableSnapshot() : authoritativeSnapshot();
+      snapshot.overview.pricing = catalogSnapshot(held).overview.pricing;
+      return snapshot;
+    },
+  });
+  await store.reload();
+  held = catalogContext(6, "b");
+  const { pricing, usage, timeline, accounting } = await store.reload({ purpose: "quick" });
+  assert.equal(pricing.catalogManifest.version, 6);
+  assert.deepEqual(timeline.usage, []);
+  assert.equal(usage[0].events, 0);
+  assert.notEqual(accounting.projection.status, "retained");
+});

@@ -120,6 +120,7 @@ export const WEB_MESSAGES = Object.freeze({
       || key === "community.allowance.planOwnWeekChartDescription"
       || key === "community.allowance.basisTransition"
       || key.startsWith("allowance.")
+      || key.startsWith("catalog.")
       || key.startsWith("trends.")
       || key.startsWith("contribution.")
       || key.startsWith("continuityConsent.")
@@ -308,6 +309,16 @@ export const WEB_MESSAGES = Object.freeze({
     "索引将在下次更新时继续；完成时间未知。",
     "La indexación continúa en la próxima actualización; no se conoce la hora de finalización.",
   ],
+  "refresh.cachedReady": [
+    "Cached results are ready",
+    "已可查看缓存的结果",
+    "Los resultados guardados están disponibles",
+  ],
+  "refresh.checkingLocal": [
+    "TiboTattle is checking for new local usage since the last verified checkpoint. You can keep reading or cancel the check. This check uploads nothing.",
+    "TiboTattle 正在检查上次验证后新增的本地用量。你可以继续阅读或取消检查。此次检查不会上传任何数据。",
+    "TiboTattle está comprobando si hay uso local nuevo desde el último punto verificado. Puedes seguir leyendo o cancelar la comprobación. No se subirá ningún dato durante esta comprobación.",
+  ],
   "refresh.degradedLoading": [
     "Loading verified partial evidence…",
     "正在加载已验证的部分证据…",
@@ -364,6 +375,11 @@ export const WEB_MESSAGES = Object.freeze({
     "Last verified by a compatible build — this older build cannot refresh the newer local history.",
     "由兼容版本完成上次验证——此旧版本无法刷新较新的本地历史记录。",
     "Última verificación realizada por una versión compatible; esta versión anterior no puede actualizar el historial local más reciente.",
+  ],
+  "accounting.staleServe.deferred": [
+    "Showing the last verified totals. A full history check is pending.",
+    "正在显示上次验证的总计，完整历史记录尚待检查。",
+    "Se muestran los últimos totales verificados. Queda pendiente la comprobación del historial completo.",
   ],
   "accounting.staleServe.lastVerified": [
     "Showing the last verified local projection because the current history could not be read.",
@@ -1493,6 +1509,7 @@ export const WEB_MESSAGES = Object.freeze({
   "privacy.network.companion": ["The app starts a loopback-only local companion and the installed Codex binary's local", "应用会启动一个仅限回环的本地伴随进程，以及已安装 Codex 二进制文件的本地", "La aplicación inicia un acompañante local limitado al bucle local y el subproceso local"],
   "privacy.network.companionOffline": ["subprocess. Local analysis works offline.", "子进程。本地分析可离线运行。", "del binario de Codex instalado. El análisis local funciona sin conexión."],
   "privacy.network.capabilities": ["Network access is limited to explicit capabilities such as signed update checks, contribution, device disconnect, credential renewal, and public aggregate reads. The website cannot reach the loopback dashboard.", "网络访问仅限于明确的功能，例如签名更新检查、贡献、断开设备、凭据续期，以及公开汇总数据读取。网站无法访问回环仪表板。", "El acceso a la red se limita a capacidades explícitas, como las comprobaciones de actualizaciones firmadas, la contribución, la desconexión de dispositivos, la renovación de credenciales y las lecturas de datos agregados públicos. El sitio web no puede acceder al panel de bucle local."],
+  "privacy.network.catalog": ["Desktop versions with catalog updates check tibotattle.com for signed model names and API prices after startup and about every six hours, even with sharing off. These requests send no usage, account or device identifiers, cookies or credentials. Hosting providers can see the IP address, request time and requested catalog version. The last verified catalog works offline.", "支持目录更新的桌面版会在启动后以及此后大约每六小时向 tibotattle.com 查询经签名的模型名称和 API 价格，即使已关闭共享也会查询。这些请求不发送用量、账号或设备标识符、Cookie 或凭据。托管服务商可以看到 IP 地址、请求时间以及请求的目录版本。上次验证通过的目录可离线使用。", "Las versiones de escritorio con actualizaciones del catálogo consultan tibotattle.com al iniciarse y después cada seis horas aproximadamente para obtener nombres de modelos y precios de API con firma digital, incluso si se ha desactivado el envío de datos. Estas solicitudes no envían datos de uso, identificadores de cuenta o dispositivo, cookies ni credenciales. El proveedor de alojamiento puede ver la dirección IP, la hora de la solicitud y la versión del catálogo solicitada. El último catálogo verificado funciona sin conexión."],
   "privacy.network.hostingLink": ["See Hosting for the services that answer those requests.", "响应这些请求的服务请参阅“托管”。", "Consulta Alojamiento para ver los servicios que responden a esas solicitudes."],
   "privacy.hosting.heading": ["Hosting", "托管", "Alojamiento"],
   "privacy.hosting.overview": ["TiboTattle's hosted service has two parts: Cloudflare at the front, and Google Cloud behind it.", "TiboTattle 的托管服务由两部分组成：前端是 Cloudflare，其后是 Google Cloud。", "El servicio alojado de TiboTattle tiene dos partes: Cloudflare al frente y Google Cloud detrás."],

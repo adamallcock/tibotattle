@@ -17,7 +17,9 @@ const alias = (value, prefix) => typeof value === "string" && new RegExp(`^${pre
 const group = (value, prefix) => value === "unassigned" || prefix === "p" && value === "non-project" || alias(value, prefix);
 // Keep the latest report per period/scope, but require its covered instant to
 // match whenever the caller requests an exact shared reporting window.
-const keyFor = query => hash([query.period, query.scope ?? null]);
+const keyFor = query => hash(query.catalogIdentity == null
+  ? [query.period, query.scope ?? null]
+  : [query.period, query.scope ?? null, query.catalogIdentity]);
 const matchesEnd = (query, toMs) => query.endAt === undefined
   || typeof query.endAt === "string" && Date.parse(query.endAt) === toMs
     && new Date(toMs).toISOString() === query.endAt;

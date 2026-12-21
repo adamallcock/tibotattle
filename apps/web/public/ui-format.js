@@ -380,11 +380,13 @@ const LOCAL_DATE_TIME_OPTIONS = Object.freeze({
   timeZoneName: "short",
 });
 
-export function formatLocal(value, { dateOnly = false } = {}) {
+const LOCAL_DATE_TIME_WITH_YEAR_OPTIONS = Object.freeze({ ...LOCAL_DATE_TIME_OPTIONS, year: "numeric" });
+
+export function formatLocal(value, { dateOnly = false, includeYear = false } = {}) {
   const date = instant(value);
   if (date === null) return translate("format.unknown", {}, messageLocale);
-  return dateTimeFormatter(dateOnly ? LOCAL_DATE_OPTIONS : LOCAL_DATE_TIME_OPTIONS)
-    .format(date);
+  const options = includeYear ? LOCAL_DATE_TIME_WITH_YEAR_OPTIONS : LOCAL_DATE_TIME_OPTIONS;
+  return dateTimeFormatter(dateOnly ? LOCAL_DATE_OPTIONS : options).format(date);
 }
 
 /**
@@ -653,6 +655,16 @@ const REVIEWED_MODEL_DISPLAY_NAMES = Object.freeze({
   "gpt-6.3-astra-healthcare": "GPT-6.3 Astra Healthcare",
 });
 
+// Installed only by the local companion client after validating its closed
+// catalog response. Public and hosted views retain their bundled vocabulary.
+let localModelLabels = new Map();
+export function setLocalModelLabels(models = []) {
+  localModelLabels = new Map(models.map(({ id, label }) => [id, label]));
+}
+export function localModelDisplayLabel(id) {
+  return localModelLabels.get(id) ?? null;
+}
+
 /**
  * `gpt-5.6-sol` is a wire identifier, not a name a person reads. This turns it
  * into "GPT-5.6 Sol" without ever inventing one: every fragment must be a
@@ -664,6 +676,8 @@ export function formatModelName(value) {
   if (typeof value !== "string") return "";
   const identifier = value.trim();
   if (identifier === "") return "";
+  const localLabel = localModelDisplayLabel(identifier.toLowerCase());
+  if (localLabel !== null) return localLabel;
   const reviewedLabel = REVIEWED_MODEL_DISPLAY_NAMES[identifier.toLowerCase()];
   if (reviewedLabel) return reviewedLabel;
   const fragments = identifier.toLowerCase().split("-");

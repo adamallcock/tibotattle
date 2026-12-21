@@ -7,7 +7,10 @@ import {
   safeSpeed,
   usageProjection,
 } from "./local-companion-usage-model.js";
-import { openLocalUnifiedIndex } from "./local-unified-index.js";
+import {
+  openLocalUnifiedIndex,
+  unifiedModelEvidenceColumns,
+} from "./local-unified-index.js";
 import { createAccountingPricer } from "./replay-safe-accounting-cache.js";
 
 // Windowed per-model / per-speed repricing over the unified local index.
@@ -46,7 +49,9 @@ function speedBucket(codexSpeedMode) {
 function recordFromRow(row) {
   return {
     observedAt: new Date(Number(row.observed_at_ms)).toISOString(),
-    model: row.model_id,
+    // Recognition and pricing read the KC-3 model evidence; a row from an
+    // index without it (or a caller's row shape) evidences its stored id.
+    model: row.model_evidence ?? row.model_id,
     totalInputContextTokens: nullableTokenCount(row.total_input_context),
     components: {
       input_uncached_tokens: nullableTokenCount(row.tokens_in_uncached),
@@ -79,11 +84,12 @@ function nullableTokenCount(value) {
  * its API price in the existing separate-allowance carrier.
  *
  * @param {Iterable} rows  Rows shaped like the unified-index usage SELECT
- *   (`observed_at_ms`, `model_id`, `codex_speed_mode`, `api_service_tier`, and
- *   the six `tokens_*` columns).
+ *   (`observed_at_ms`, `model_id`, the optional `model_evidence`,
+ *   `codex_speed_mode`, `api_service_tier`, and the six `tokens_*` columns).
  * @param {Object} [options]
- * @param {Function|null} [options.pricer]  A memoized accounting pricer; when
- *   null the full pricer is used per event.
+ * @param {Function|null} [options.pricer]  A memoized accounting pricer (it
+ *   carries the catalog the rows are recognised under); when null the full
+ *   compiled pricer is used per event.
  */
 export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
   const byModel = new Map();
@@ -222,9 +228,10 @@ function invalidRange(fromMs, toMs) {
   return false;
 }
 
-const USAGE_WINDOW_SELECT = `
+const usageWindowSelect = (evidence) => `
   SELECT u.observed_at_ms AS observed_at_ms,
          m.model_id AS model_id,
+         ${evidence.select},
          t.codex_speed_mode AS codex_speed_mode,
          t.api_service_tier AS api_service_tier,
          s.thread_source AS thread_source,
@@ -239,6 +246,7 @@ const USAGE_WINDOW_SELECT = `
   JOIN model m ON m.id = u.model_id
   JOIN tier_semantics t ON t.id = u.tier_id
   JOIN surface_class s ON s.id = u.surface_id
+  ${evidence.join}
   WHERE u.observed_at_ms >= ? AND u.observed_at_ms <= ?`;
 
 /**
@@ -274,7 +282,9 @@ export async function readLocalUnifiedWindowBreakdown({
     };
   }
   try {
-    const statement = database.prepare(USAGE_WINDOW_SELECT);
+    const statement = database.prepare(
+      usageWindowSelect(unifiedModelEvidenceColumns(database)),
+    );
     const summary = summarizeWindowBreakdownRows(
       statement.iterate(fromMs, toMs),
       { pricer },

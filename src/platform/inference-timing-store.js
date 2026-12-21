@@ -36,7 +36,7 @@ const safe = (ok, code) => { if (!ok) throw new Error(code); };
 // Parser methods identify the HMAC/keying semantics of each projection.  The
 // SQLite schema method is separate so older writers cannot reopen a migrated
 // file and overwrite additive performance columns or parser provenance.
-const STORE_SCHEMA_METHODS = Object.freeze({ 2: 6, 3: 7 });
+const STORE_SCHEMA_METHODS = Object.freeze({ 2: 6, 3: 7, 4: 8 });
 const PREVIOUS_STORE_SCHEMA_METHODS = Object.freeze({ 2: 4, 3: 5 });
 
 function schemaMethodFor(method) {
@@ -133,11 +133,17 @@ function setAttemptedBytes(error, attemptedBytes) {
 }
 
 export async function openTimingStore(directory, { createParser, digest, METHOD, MAX_STATE_BYTES, correlationKey, parserVersion = 0,
+  catalogIdentity,
   filesystem = createTimingFilesystem(),
   databaseFactory = (file, options) => new DatabaseSync(file, options) }) {
   const schemaMethod = schemaMethodFor(METHOD);
   safe(Number.isSafeInteger(parserVersion) && parserVersion >= 0, 'invalid_parser_version');
   safe(correlationKey === undefined || Buffer.isBuffer(correlationKey) && correlationKey.length === 32, 'invalid_metadata');
+  if (METHOD === 4) {
+    safe(catalogIdentity !== null && typeof catalogIdentity === 'object'
+      && Number.isSafeInteger(catalogIdentity.version) && catalogIdentity.version >= 1
+      && typeof catalogIdentity.digest === 'string' && /^[0-9a-f]{64}$/u.test(catalogIdentity.digest), 'invalid_catalog_identity');
+  } else safe(catalogIdentity === undefined, 'invalid_catalog_identity');
   const lease = await filesystem.prepare(directory);
   const { file, created } = lease;
   let db;
@@ -181,7 +187,7 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
     const version = db.prepare('PRAGMA user_version').get().user_version;
     const application = db.prepare('PRAGMA application_id').get().application_id;
     safe(created || (application === APPLICATION
-      && (version === METHOD || version === schemaMethod
+      && ((METHOD !== 4 && version === METHOD) || version === schemaMethod
         || version === PREVIOUS_STORE_SCHEMA_METHODS[METHOD])), 'incompatible_database');
     db.exec('PRAGMA busy_timeout=100; PRAGMA cache_size=-2048; PRAGMA synchronous=FULL; PRAGMA max_page_count=65536;');
     if (created) {
@@ -199,6 +205,10 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
         CREATE INDEX turn_time ON turn(at);
         PRAGMA application_id=${APPLICATION}; PRAGMA user_version=${schemaMethod};`);
       db.prepare('INSERT INTO metadata VALUES (?)').run(correlationKey ?? randomBytes(32));
+      if (METHOD === 4) {
+        db.exec('CREATE TABLE catalog_identity (version INTEGER NOT NULL, digest TEXT NOT NULL)');
+        db.prepare('INSERT INTO catalog_identity VALUES (?,?)').run(catalogIdentity.version, catalogIdentity.digest);
+      }
       db.exec('COMMIT');
     }
     // Validate the local correlation envelope before changing an existing
@@ -207,6 +217,20 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
     const key = Buffer.from(db.prepare('SELECT key FROM metadata').get().key);
     safe(key.length === 32, 'invalid_metadata');
     safe(correlationKey === undefined || key.equals(correlationKey), 'correlation_mismatch');
+    if (!created && METHOD === 4) {
+      safe(tableColumns(db, 'catalog_identity').size === 2, 'invalid_catalog_identity');
+      const identities = db.prepare('SELECT version,digest FROM catalog_identity').all();
+      safe(identities.length === 1 && Number.isSafeInteger(identities[0].version)
+        && identities[0].version >= 1 && typeof identities[0].digest === 'string'
+        && /^[0-9a-f]{64}$/u.test(identities[0].digest), 'invalid_catalog_identity');
+      const previous = identities[0];
+      safe(catalogIdentity.version > previous.version
+        || catalogIdentity.version === previous.version && catalogIdentity.digest === previous.digest,
+      'incompatible_catalog_identity');
+      if (catalogIdentity.version > previous.version) {
+        db.prepare('UPDATE catalog_identity SET version=?,digest=?').run(catalogIdentity.version, catalogIdentity.digest);
+      }
+    }
     if (!created && tableColumns(db, 'source').has('parser_version')) {
       const newest = db.prepare('SELECT COALESCE(MAX(parser_version),0) AS version FROM source').get().version;
       safe(Number.isSafeInteger(newest) && newest >= 0 && newest <= parserVersion, 'incompatible_parser_version');
@@ -378,7 +402,7 @@ export async function ingestTimingFile(store, path, { maxBytes = CHUNK, signal, 
   }
 }
 
-export function readTimingRows(store, { supplement = null, withRevision = false, day } = {}) {
+export function readTimingRows(store, { supplement = null, withRevision = false, day, includeKey = false } = {}) {
   // Bound daily sharing reads before materializing rows. The all-history
   // dashboard/export limit must not make a small day unavailable merely
   // because retained history outside that day exceeds the export ceiling.
@@ -409,6 +433,9 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     ORDER BY at LIMIT 100001`).all(...(window ?? []));
   safe(rows.length <= 100000, 'export_limit');
   const result = rows.map(({ key, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
+    // Only the local catalog join requests this pseudonymous correlation key.
+    // It is removed before any dashboard or sharing projection.
+    if (includeKey) row.key = Buffer.from(key).toString('hex');
     // Legacy v1 rows predate the performance supplement. Keep their exact
     // reporting shape; newly parsed rows carry at least the explicit unknown
     // mode/service values and therefore expose the additive nullable fields.

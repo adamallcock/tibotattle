@@ -1945,8 +1945,37 @@ export function mountWorkUsageView(options = {}) {
     if (response && !body.hidden) render();
   }
   windowRef.addEventListener("tibotattle:locale-change", relocalize);
+  function invalidateCatalog(isKnownModel) {
+    serial++;
+    controller?.abort();
+    controller = null;
+    loadInFlight = loadInFlightKey = null;
+    foregroundLoadQueued = false;
+    stopLease();
+    stopPeriodPreload();
+    clearPeriodCache();
+    clearNested();
+    liveAnchor = response = responseQueryKey = retainedWindowQueryKey = null;
+    preloadInFlight = null;
+    needsLeaseValidation = false;
+    delete query.snapshotId;
+    delete query.sourceSnapshotId;
+    if (query.model && !isKnownModel(query.model)) delete query.model;
+    resetPage();
+    ancestors = [];
+    selectedTitle = null;
+    delete query.project;
+    delete query.worktree;
+    delete query.thread;
+    query.grouping = "project";
+    body.replaceChildren();
+    body.hidden = true;
+    setStatus("preparing");
+    if (visible()) void load(true, { force: true });
+  }
   return {
     refresh,
+    invalidateCatalog,
     setReportingWindow,
     preload,
     destroy() {

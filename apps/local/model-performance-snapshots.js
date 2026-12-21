@@ -1,4 +1,4 @@
-import { validModelPerformanceTimeZone } from '../../src/application/index.js';
+import { validModelPerformanceTimeZone, modelPerformanceLabels } from '../../src/application/index.js';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createValidatedSnapshotStore } from '../../src/platform/index.js';
@@ -9,18 +9,6 @@ export const MODEL_PERFORMANCE_SPEED_MODES = Object.freeze(['standard', 'fast', 
 export const MODEL_PERFORMANCE_MAX_WINDOWS = MODEL_PERFORMANCE_PERIODS.length * MODEL_PERFORMANCE_SPEED_MODES.length;
 export const modelPerformanceSnapshotKey = (period, speedMode, timeZone = 'UTC') => `${period}:${speedMode}:${timeZone}`;
 const DAY = 86_400_000;
-const MODEL_NAMES = Object.freeze({
-  'gpt-6.3-astra': 'GPT-6.3 Astra', 'gpt-6.3-astra-healthcare': 'GPT-6.3 Astra Healthcare',
-  'gpt-6.2-astra': 'GPT-6.2 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol',
-  'gpt-6.2-astra-law': 'GPT-6.2 Astra for Law',
-  'gpt-6.1-sol': 'GPT-6.1 Sol',
-  'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-sol': 'GPT-6 Sol',
-  'gpt-6.1-terra': 'GPT-6.1 Terra',
-  'gpt-5.6-luna': 'Luna', 'gpt-5.6-terra': 'Terra', 'gpt-5.6-sol': 'Sol',
-  'gpt-6-astra': 'Astra', 'gpt-5.5': 'GPT-5.5', 'gpt-5.4': 'GPT-5.4',
-  'gpt-5.4-mini': 'GPT-5.4 mini', 'gpt-5.3-codex-spark': 'Spark',
-  'gpt-5.3-codex': 'GPT-5.3 Codex', 'gpt-5.2-codex': 'GPT-5.2 Codex', 'gpt-5.2': 'GPT-5.2',
-});
 const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -28,7 +16,9 @@ const exact = (value, keys) => value !== null && typeof value === 'object' && !A
 
 // Closed content-free display data only. Validate worker messages as well as
 // disk receipts so future or malformed projections cannot become saved state.
-export function isModelPerformanceSnapshot(value) {
+export function isModelPerformanceSnapshot(value, catalogModels = null) {
+  let labels;
+  try { labels = modelPerformanceLabels(catalogModels); } catch { return false; }
   if (!exact(value, ['schemaVersion', 'method', 'status', 'collecting', 'stale', 'updatedAt',
     'period', 'speedMode', 'timeZone', 'excludedUnknownTurns', 'interval', 'start', 'end', 'historyProgress', 'models'])
       || value.schemaVersion !== 6 || value.method !== 5 || value.status !== 'ready'
@@ -43,7 +33,7 @@ export function isModelPerformanceSnapshot(value) {
       || !(value.historyProgress === null || exact(value.historyProgress, ['checked', 'total'])
         && count(value.historyProgress.checked) && count(value.historyProgress.total)
         && value.historyProgress.checked <= value.historyProgress.total)
-      || !Array.isArray(value.models) || value.models.length > Object.keys(MODEL_NAMES).length) return false;
+      || !Array.isArray(value.models) || value.models.length > labels.size) return false;
   const step = value.interval === 'week' ? 8 * DAY : 26 * 3_600_000;
   const validPoints = (points, maximum) => {
     if (!Array.isArray(points) || points.length > 2048) return false;
@@ -66,7 +56,7 @@ export function isModelPerformanceSnapshot(value) {
   for (const model of value.models) {
     if (!exact(model, ['id', 'label', 'turns', 'speedTurns', 'ttftTurns', 'timedResponses', 'speed', 'ttft',
       'toolFreeTurns', 'toolFree'])
-        || !Object.hasOwn(MODEL_NAMES, model.id) || model.label !== MODEL_NAMES[model.id] || seen.has(model.id)
+        || !labels.has(model.id) || model.label !== labels.get(model.id) || seen.has(model.id)
         || ![model.turns, model.speedTurns, model.ttftTurns, model.timedResponses, model.toolFreeTurns].every(count)
         || model.speedTurns > model.turns || model.ttftTurns > model.turns || model.toolFreeTurns > model.speedTurns
         || model.timedResponses < model.speedTurns - model.toolFreeTurns
@@ -85,16 +75,16 @@ export function isModelPerformanceSnapshot(value) {
   return true;
 }
 
-export const isCompleteModelPerformanceSnapshot = value => isModelPerformanceSnapshot(value)
+export const isCompleteModelPerformanceSnapshot = (value, catalogModels = null) => isModelPerformanceSnapshot(value, catalogModels)
   && !value.collecting && !value.stale && (value.historyProgress === null
     || value.historyProgress.checked === value.historyProgress.total);
 
 // Pinned results carry the exact requested end in their key. Their collection
 // timestamp may be later, but a stored rolling window must keep its bounds.
-export function readModelPerformanceSnapshotEntry(value) {
+export function readModelPerformanceSnapshotEntry(value, catalogModels = null) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   const { requestKey, ...snapshot } = value;
-  if (!isModelPerformanceSnapshot(snapshot)) return null;
+  if (!isModelPerformanceSnapshot(snapshot, catalogModels)) return null;
   if (Object.hasOwn(value, 'requestKey')) {
     if (requestKey !== `${modelPerformanceSnapshotKey(snapshot.period, snapshot.speedMode, snapshot.timeZone)}:${snapshot.end}`
         || (snapshot.period !== 'all' && snapshot.start !== Math.max(0, snapshot.end - Number(snapshot.period) * DAY))) return null;
@@ -108,12 +98,15 @@ export function modelPerformanceSourceScope(codexHome) {
     ? createHash('sha256').update(`model-performance-v1\0${resolve(codexHome)}`).digest('hex') : null;
 }
 
-export function createModelPerformanceSnapshotStore({ directory, codexHome, now = () => Date.now() }) {
+export function createModelPerformanceSnapshotStore({ directory, codexHome, now = () => Date.now(),
+  catalogModels = null, catalogIdentity = null }) {
   // Relative paths are used by in-memory clients/tests and must never create a
   // cache in the working directory. The production composition supplies both.
   if (typeof directory !== 'string' || !isAbsolute(directory)
       || typeof codexHome !== 'string' || !isAbsolute(codexHome)) return null;
-  const source = modelPerformanceSourceScope(codexHome);
+  const sourceScope = modelPerformanceSourceScope(codexHome);
+  const source = catalogIdentity === null ? sourceScope : createHash('sha256')
+    .update(JSON.stringify(['model-performance-catalog-v1', sourceScope, catalogIdentity, catalogModels])).digest('hex');
   const store = createValidatedSnapshotStore({
     snapshotFile: join(directory, 'model-performance-snapshot.json'),
     // Earlier receipts do not identify their UTC calendar. Rebuild from retained
@@ -125,8 +118,8 @@ export function createModelPerformanceSnapshotStore({ directory, codexHome, now 
       if (!exact(value, ['source', 'values']) || value.source !== source
           || !Array.isArray(value.values) || value.values.length < 1
           || value.values.length > MODEL_PERFORMANCE_PERIODS.length * MODEL_PERFORMANCE_SPEED_MODES.length + MODEL_PERFORMANCE_MAX_WINDOWS) return false;
-      const entries = value.values.map(readModelPerformanceSnapshotEntry);
-      return entries.every(entry => entry && isCompleteModelPerformanceSnapshot(entry.snapshot))
+      const entries = value.values.map(entry => readModelPerformanceSnapshotEntry(entry, catalogModels));
+      return entries.every(entry => entry && isCompleteModelPerformanceSnapshot(entry.snapshot, catalogModels))
         && new Set(entries.map(entry => entry.key)).size === entries.length
         && entries.filter(entry => entry.snapshot.timeZone !== 'UTC' || entry.key !== modelPerformanceSnapshotKey(entry.snapshot.period, entry.snapshot.speedMode, entry.snapshot.timeZone)).length <= MODEL_PERFORMANCE_MAX_WINDOWS;
     },

@@ -75,20 +75,30 @@ async function fixture() {
   };
 }
 
-test("the accounting cache database is owner-only before SQLite runs its first statement", {
-  skip: process.platform === "win32",
-}, async (t) => {
+function assertPrivateCollectorFile(metadata) {
+  assert.equal(metadata.isFile(), true);
+  assert.equal(metadata.nlink, 1);
+  if (process.platform !== "win32") {
+    assert.equal(metadata.mode & 0o777, 0o600);
+  }
+}
+
+test("the accounting cache database is private from the first SQLite statement through commit", async (t) => {
   const value = await fixture();
   const exec = DatabaseSync.prototype.exec;
-  let firstMode;
+  let opened;
   t.mock.method(DatabaseSync.prototype, "exec", function (...args) {
-    firstMode ??= statSync(value.stateFile).mode & 0o777;
+    opened ??= statSync(value.stateFile);
     return exec.apply(this, args);
   });
   try {
     const cache = { priceRegistryVersion: "test" };
     await writeLocalCollectorAccountingCache({ stateFile: value.stateFile, cache });
-    assert.equal(firstMode, 0o600);
+    assertPrivateCollectorFile(opened);
+    const committed = await stat(value.stateFile);
+    assertPrivateCollectorFile(committed);
+    assert.equal(committed.dev, opened.dev);
+    assert.equal(committed.ino, opened.ino);
     assert.deepEqual((await readLocalCollectorState({ stateFile: value.stateFile })).accountingCache, cache);
   } finally {
     await rm(value.root, { recursive: true, force: true });
@@ -157,9 +167,7 @@ test("SQLite commits collector records and checkpoints atomically", async () => 
     const durable = await readLocalCollectorState({ stateFile: value.stateFile });
     assert.deepEqual(durable.checkpoint, first);
     assert.deepEqual(durable.records, [record("first")]);
-    if (process.platform !== "win32") {
-      assert.equal((await stat(value.stateFile)).mode & 0o777, 0o600);
-    }
+    assertPrivateCollectorFile(await stat(value.stateFile));
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }

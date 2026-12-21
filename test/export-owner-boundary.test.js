@@ -21,6 +21,9 @@ const REGISTRY_EXPORTS = Object.freeze([
   "ANTHROPIC_CLAUDE_MODEL_IDS",
   // Reviewed event-time policy; model identity alone never grants exemption.
   "CODEX_AUTO_REVIEW_SEPARATE_ALLOWANCE_START_AT",
+  // Codex recognition as an explicit value: the compiled catalog's, or one
+  // built from a verified catalog manifest's rows for local read paths.
+  "COMPILED_CODEX_MODEL_RECOGNITION",
   "EXPORT_DIAGNOSTIC_CODES",
   "OPENAI_CODEX_LIMIT_IDS",
   "OPENAI_CODEX_MODEL_IDS",
@@ -38,6 +41,7 @@ const REGISTRY_EXPORTS = Object.freeze([
   "codexModelApiPriceEquivalentApplicable",
   "codexModelPricingStatus",
   "codexUsageAllowanceTrack",
+  "createCodexModelRecognition",
   "exportLimitProvider",
   "exportModelProvider",
   "exportRegistrySnapshot",
@@ -267,6 +271,48 @@ test("legacy resource policy preserves its reviewed API and pure identities", ()
     exportApi.createExportResourceGuard,
     resourcePolicy.createExportResourceGuard,
   );
+});
+
+test("compiled catalog recognition preserves the existing Codex functions", () => {
+  const recognition = exportApi.COMPILED_CODEX_MODEL_RECOGNITION;
+  const inputs = [...exportApi.OPENAI_CODEX_MODEL_IDS, "GPT-5.4", "unknown", "claude-opus-4-8", null];
+  for (const model of inputs) {
+    for (const name of [
+      "recognizedCodexModelId", "codexModelPricingStatus", "codexModelAllowanceTrack",
+      "codexModelApiPriceEquivalentApplicable", "codexUsageAllowanceTrack",
+    ]) {
+      assert.equal(recognition[name](model), exportApi[name](model), `${name} ${model}`);
+    }
+    for (const observedAt of ["2026-10-05T23:59:59.999Z", "2026-10-06T00:00:00.000Z"]) {
+      const options = { observedAt, threadSource: "auto_review" };
+      assert.equal(recognition.codexUsageAllowanceTrack(model, options),
+        exportApi.codexUsageAllowanceTrack(model, options));
+    }
+  }
+});
+
+test("manifest recognition requires exact new IDs and rejects Unicode lookalikes", () => {
+  const compiled = exportApi.OPENAI_CODEX_MODEL_IDS.map((id) => ({
+    id,
+    provider: "openai_codex",
+    allowanceTrack: id === exportApi.OPENAI_CODEX_SPARK_MODEL_ID ? "spark" : "primary",
+    pricingStatus: exportApi.codexModelPricingStatus(id) === "known_unpriced" ? "unpriced" : "published",
+  }));
+  const extension = "gpt-test-catalog-nova";
+  const recognition = exportApi.createCodexModelRecognition([
+    ...compiled,
+    { id: extension, provider: "openai_codex", allowanceTrack: "primary", pricingStatus: "published" },
+  ]);
+  assert.equal(recognition.recognizedCodexModelId("GPT-5.4"), "gpt-5.4");
+  assert.equal(recognition.recognizedCodexModelId(extension), extension);
+  assert.equal(recognition.codexModelPricingStatus(extension), "priced");
+  for (const token of ["GPT-TEST-CATALOG-NOVA", "gpt-Test-catalog-nova", "gpt-5.3-codex-sparK", "gpt-5.4\u200b"]) {
+    assert.equal(recognition.recognizedCodexModelId(token), null);
+    assert.equal(recognition.safeCodexModel(token), "unknown");
+    assert.equal(recognition.codexModelPricingStatus(token), "unrecognized");
+    assert.equal(recognition.codexModelAllowanceTrack(token), "primary");
+    assert.equal(exportApi.recognizedCodexModelId(token), null);
+  }
 });
 
 test("the export public facade preserves the reviewed metadata APIs by identity", () => {

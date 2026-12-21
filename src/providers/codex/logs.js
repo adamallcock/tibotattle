@@ -146,6 +146,7 @@ export {
 export {
   createParser,
   createToolFreeParser,
+  createCatalogLocalTimingParser,
   createParser as createCodexPerformanceTimingParser,
   digest,
   METHOD,

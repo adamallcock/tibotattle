@@ -138,6 +138,8 @@ export const LINUX_STATE_CONSUMER_INVENTORY = deepFreeze([
       "private/authoritative-dashboard-snapshot-v1.json",
       "private/fast-mode-preference-v0.1.json",
       "private/codex-speed-baseline-v0.1.json",
+      "private/catalog-manifests-v1.json",
+      "private/catalog-feed-state-v1.json",
     ],
   },
   {

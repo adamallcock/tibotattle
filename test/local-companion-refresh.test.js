@@ -34,7 +34,21 @@ import {
 } from "../src/providers/codex/account.js";
 import {
   REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
+  readReplaySafeAccountingCache as readReplaySafeAccountingCacheImpl,
+  refreshReplaySafeAccountingCache as refreshReplaySafeAccountingCacheImpl,
 } from "../src/replay-safe-accounting-cache.js";
+import { COMPILED_LOCAL_CATALOG_CONTEXT } from "../src/local-catalog-context.js";
+import {
+  openLocalUnifiedIndex,
+  readUnifiedIndexGenerationDescriptor,
+} from "../src/local-unified-index.js";
+import {
+  FIXTURE_NOW as CATALOG_FIXTURE_NOW,
+  TEST_FEED_ORIGIN,
+  createTestCatalogFeed,
+  writeCatalogTokenIndex,
+} from "./helpers/catalog-local-index-fixture.js";
+import * as catalogFixtures from "./helpers/catalog-manifest-fixtures.js";
 
 const COMPLETE_INDEX = Object.freeze({
   mode: "recent_7d",
@@ -4814,4 +4828,458 @@ test("index publication observer is fenced on failed or cancelled reload and can
       if (outcome.endsWith("observer")) assert.equal(controller.getStatus().status, "succeeded");
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// KC-4b: catalog runs (staged commit of a catalog manifest candidate)
+// ---------------------------------------------------------------------------
+//
+// Synthetic and content-free: a unified index with invented model tokens,
+// catalog manifests derived from this binary's projection of manifest 2, a
+// per-run test key, in-memory feed state and a manual clock. Catalog
+// extensions are injected on.
+
+const CATALOG_KEY = catalogFixtures.catalogTestKey("catalog-test-refresh");
+const CATALOG_M2 = catalogFixtures.manifestTwo();
+const CATALOG_X3 = await catalogFixtures.extensionSuccessor(CATALOG_M2);
+const CATALOG_X4 = catalogFixtures.relabelledSuccessor(CATALOG_X3);
+const CATALOG_X3_KEY = `manifest:3:${catalogFixtures.payloadDigest(CATALOG_X3)}`;
+const CATALOG_COMPLETE_GENERATION = Object.freeze({
+  id: 21,
+  fingerprint: "c".repeat(64),
+  status: "complete",
+  discoveryComplete: true,
+  diagnosticsComplete: true,
+  usageProvenanceComplete: true,
+  sourceOrderComplete: true,
+  quotaProvenanceComplete: true,
+  toolProvenanceComplete: true,
+});
+const UNIFIED_REUSABLE_CACHE = Object.freeze({
+  ...REUSABLE_ACCOUNTING_CACHE,
+  sourceDescriptor: Object.freeze({ mode: "unified", fallbackCount: 0 }),
+});
+
+/** A catalog run whose contexts are sentinels; it records what the runner did. */
+function recordingCatalogRun() {
+  const context = Object.freeze({ sentinel: "candidate" });
+  const readContext = Object.freeze({ sentinel: "read" });
+  const record = { begun: 0, observed: [], ended: [] };
+  return {
+    context,
+    readContext,
+    record,
+    begin: async () => {
+      record.begun += 1;
+      return Object.freeze({
+        context,
+        readContext,
+        observeCacheIdentity: (stamp) => {
+          record.observed.push(stamp);
+          return true;
+        },
+        end: async ({ outcome }) => {
+          record.ended.push(outcome);
+        },
+      });
+    },
+  };
+}
+
+function unifiedCatalogRunner({
+  beginAccountingCatalogRun,
+  readAccountingCache,
+  refreshAccounting,
+  runCollector = async () => ({
+    rolloutRecordsWritten: 3,
+    filesDiscovered: 1,
+    refresh: { attempted: false, recordWritten: false, errorCode: null },
+  }),
+  clock = () => Date.parse("2026-07-23T12:00:00.000Z"),
+  stateFile = "/private/state.sqlite",
+  unifiedIndexFile = "/private/local-unified-index-v1.sqlite",
+  generation = CATALOG_COMPLETE_GENERATION,
+}) {
+  return createLocalCollectorRefreshRunner({
+    accountingSourceMode: "unified",
+    stateFile,
+    unifiedIndexFile,
+    clock,
+    selectAccountObservationSecret: () => ({ loadAccountObservationSecret: null }),
+    runCollector,
+    refreshUnifiedIndex: async () => ({ status: "ingested", generation }),
+    ...(readAccountingCache === undefined ? {} : { readAccountingCache }),
+    refreshAccounting,
+    beginAccountingCatalogRun,
+  });
+}
+
+async function catalogIndexHarness(t) {
+  const directory = await mkdtemp(join(tmpdir(), "catalog-refresh-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const fixture = await writeCatalogTokenIndex(join(directory, "local-unified-index-v1.sqlite"));
+  const database = openLocalUnifiedIndex(fixture.indexFile, { readOnly: true });
+  let generation;
+  try {
+    generation = readUnifiedIndexGenerationDescriptor(database);
+  } finally {
+    database.close();
+  }
+  const stateFile = join(directory, "local-collector-state-v1.sqlite");
+  // Today's compiled cache is on disk before any catalog is adopted.
+  await refreshReplaySafeAccountingCacheImpl({
+    stateFile,
+    sourceMode: "unified",
+    expectedGeneration: fixture.expectedGeneration,
+    unifiedIndexFile: fixture.indexFile,
+    now: () => CATALOG_FIXTURE_NOW,
+  });
+  return { directory, fixture, generation, stateFile };
+}
+
+function catalogRunnerOver(harness, options) {
+  return unifiedCatalogRunner({
+    stateFile: harness.stateFile,
+    unifiedIndexFile: harness.fixture.indexFile,
+    generation: harness.generation,
+    clock: () => CATALOG_FIXTURE_NOW,
+    ...options,
+  });
+}
+
+test("without a catalog run hook the runner passes no catalog option anywhere", async () => {
+  const seen = [];
+  const runner = unifiedCatalogRunner({
+    beginAccountingCatalogRun: null,
+    readAccountingCache: async (options) => {
+      seen.push(Object.keys(options));
+      return { status: "unavailable", errorCode: "cache_missing", cache: null };
+    },
+    refreshAccounting: async (options) => {
+      seen.push(Object.keys(options));
+      return UNIFIED_REUSABLE_CACHE;
+    },
+    runCollector: async () => ({
+      rolloutRecordsWritten: 0,
+      filesDiscovered: 1,
+      refresh: { attempted: false, recordWritten: false, errorCode: null },
+    }),
+  });
+  const result = await runner();
+  assert.equal(result.accounting.refreshStatus, "rebuilt");
+  assert.equal(seen.length, 2);
+  for (const keys of seen) {
+    for (const key of ["catalogContext", "retainedCatalogContext", "onCacheWritten"]) {
+      assert.equal(keys.includes(key), false, key);
+    }
+  }
+  assert.throws(() => createLocalCollectorRefreshRunner({ beginAccountingCatalogRun: "run" }), TypeError);
+});
+
+test("a catalog run builds under the candidate, retains under the read catalog and commits from the written stamp", async () => {
+  const run = recordingCatalogRun();
+  const rebuildOptions = [];
+  const writtenStamp = Object.freeze({
+    priceRegistryVersion: "v-test",
+    priceRegistryObservedAt: "2026-10-01T00:00:00Z",
+    priceCatalogManifest: Object.freeze({ version: 3, digest: "d".repeat(64) }),
+  });
+  const runner = unifiedCatalogRunner({
+    beginAccountingCatalogRun: run.begin,
+    readAccountingCache: async () => ({ status: "unavailable", errorCode: "cache_price_registry_outdated", cache: null }),
+    refreshAccounting: async (options) => {
+      rebuildOptions.push(options);
+      options.onCacheWritten(writtenStamp);
+      return { ...UNIFIED_REUSABLE_CACHE, ...writtenStamp };
+    },
+  });
+  const result = await runner();
+  assert.equal(result.accounting.refreshStatus, "rebuilt");
+  assert.equal(rebuildOptions.length, 1);
+  assert.equal(rebuildOptions[0].catalogContext, run.context);
+  assert.equal(rebuildOptions[0].retainedCatalogContext, run.readContext);
+  assert.equal(typeof rebuildOptions[0].onCacheWritten, "function");
+  // The write hook reported the stamp, then the returned cache is observed
+  // again (idempotent), and the run ends committed.
+  assert.deepEqual(run.record.observed, [writtenStamp, writtenStamp]);
+  assert.deepEqual(run.record.ended, ["committed"]);
+  assert.equal(run.record.begun, 1);
+});
+
+test("staged candidate + rebuild backoff + collector bounded pause: retained cache served under readContext, no throw, no unavailable code", async () => {
+  const run = recordingCatalogRun();
+  let nowMs = Date.parse("2026-07-23T12:00:00.000Z");
+  const reads = [];
+  let rebuilds = 0;
+  const runner = unifiedCatalogRunner({
+    clock: () => nowMs,
+    beginAccountingCatalogRun: run.begin,
+    runCollector: async () => ({
+      rolloutRecordsWritten: 3,
+      filesDiscovered: 1,
+      resourceLimit: {
+        code: "collector_resource_source_bytes_limit_exceeded",
+        dimension: "source_bytes",
+        limit: 128 * 1024 * 1024,
+        observed: 128 * 1024 * 1024 + 1,
+      },
+      refresh: { attempted: false, recordWritten: false, errorCode: null },
+      indexing: PAUSED_INDEX,
+    }),
+    // The retained cache matches only the read catalog: under the candidate
+    // it reads as outdated, exactly like a compiled cache under a manifest.
+    readAccountingCache: async (options) => {
+      reads.push(options.catalogContext);
+      return options.catalogContext === run.readContext
+        ? { status: "available", errorCode: null, cache: UNIFIED_REUSABLE_CACHE }
+        : { status: "unavailable", errorCode: "cache_price_registry_outdated", cache: null };
+    },
+    refreshAccounting: async () => {
+      rebuilds += 1;
+      return {
+        status: "accounting_rebuild_deferred",
+        reason: "accounting_transition_rss_limit_exceeded",
+        retained: true,
+        generatedAt: UNIFIED_REUSABLE_CACHE.generatedAt,
+        coveredAt: UNIFIED_REUSABLE_CACHE.coveredAt,
+      };
+    },
+  });
+  const first = await runner();
+  assert.equal(rebuilds, 1);
+  assert.equal(first.accounting.status, "replay_safe");
+  assert.equal(first.accounting.refreshStatus, "deferred");
+  assert.equal(Object.hasOwn(first.accounting, "errorCode"), false);
+  assert.deepEqual(reads, [run.readContext], "the deferral re-read uses the read catalog");
+
+  // Within the backoff the probe reads under the read catalog, never the
+  // candidate, and serves the retained cache; the collector pause stays
+  // softened because accounting is available.
+  nowMs += 60_000;
+  const second = await runner();
+  assert.equal(rebuilds, 1);
+  assert.equal(second.accounting.status, "replay_safe");
+  assert.equal(second.accounting.refreshStatus, "deferred");
+  assert.deepEqual(reads, [run.readContext, run.readContext]);
+  assert.deepEqual(run.record.observed, [], "a backoff or deferral never commits");
+  assert.deepEqual(run.record.ended, ["deferred", "deferred"]);
+});
+
+test("catalog run outcomes: typed failures strike; aborts and resource stops do not", async () => {
+  const cases = [
+    ["swallowed typed failure", Object.assign(new Error("x"), { code: "accounting_unified_read_failed" }), "failed", false],
+    ["resource stop", Object.assign(new Error("x"), { code: "accounting_transition_input_limit_exceeded" }), "deferred", true],
+    ["measurement invalid", Object.assign(new Error("x"), { code: "accounting_transition_rss_measurement_invalid" }), "failed", true],
+    ["abort", Object.assign(new Error("x"), { name: "AbortError", code: "accounting_refresh_aborted" }), "aborted", true],
+  ];
+  for (const [name, error, outcome, rethrown] of cases) {
+    const run = recordingCatalogRun();
+    const runner = unifiedCatalogRunner({
+      beginAccountingCatalogRun: run.begin,
+      readAccountingCache: async () => ({ status: "unavailable", errorCode: "cache_missing", cache: null }),
+      refreshAccounting: async () => {
+        throw error;
+      },
+    });
+    if (rethrown) {
+      await assert.rejects(runner(), (thrown) => thrown === error || thrown?.code === error.code, name);
+    } else {
+      const result = await runner();
+      assert.equal(result.accounting.status, "unavailable", name);
+    }
+    assert.deepEqual(run.record.ended, [outcome], name);
+  }
+  // A reused cache under the candidate's identity confirms it; the run ends
+  // without a rebuild.
+  const run = recordingCatalogRun();
+  const runner = unifiedCatalogRunner({
+    beginAccountingCatalogRun: run.begin,
+    runCollector: async () => ({
+      rolloutRecordsWritten: 0,
+      filesDiscovered: 1,
+      refresh: { attempted: false, recordWritten: false, errorCode: null },
+    }),
+    readAccountingCache: async (options) => {
+      assert.equal(options.catalogContext, run.context, "the reuse probe reads under the candidate");
+      return { status: "available", errorCode: null, cache: UNIFIED_REUSABLE_CACHE };
+    },
+    refreshAccounting: async () => {
+      throw new Error("a reusable cache must not rebuild");
+    },
+  });
+  const reused = await runner();
+  assert.equal(reused.accounting.refreshStatus, "reused");
+  assert.equal(run.record.observed.length, 1);
+  assert.deepEqual(run.record.ended, ["not_attempted"]);
+});
+
+test("staged candidate + deferred rebuild: retained cache served as deferred; candidate stays staged; not a strike", async (t) => {
+  const harness = await catalogIndexHarness(t);
+  const { feed, storage } = createTestCatalogFeed({
+    key: CATALOG_KEY, bundled: [CATALOG_X3], collectorStateFile: harness.stateFile,
+  });
+  await feed.ready();
+  const result = await catalogRunnerOver(harness, {
+    beginAccountingCatalogRun: () => feed.beginRun(),
+    refreshAccounting: async () => ({
+      status: "accounting_rebuild_deferred",
+      reason: "accounting_transition_rss_limit_exceeded",
+      retained: true,
+      generatedAt: null,
+      coveredAt: null,
+    }),
+  })();
+  assert.equal(result.accounting.status, "replay_safe");
+  assert.equal(result.accounting.refreshStatus, "deferred");
+  assert.equal(feed.readContext(), COMPILED_LOCAL_CATALOG_CONTEXT);
+  assert.deepEqual(feed.diagnostics().candidate, {
+    manifestVersion: 3, manifestDigest: catalogFixtures.payloadDigest(CATALOG_X3),
+  });
+  assert.deepEqual(storage.candidateRun(), {
+    digest: catalogFixtures.payloadDigest(CATALOG_X3), strikes: 0, open: false,
+  });
+  await feed.close();
+});
+
+test("adoption attempted during an open run waits; the run commits its own candidate", async (t) => {
+  const harness = await catalogIndexHarness(t);
+  const latestUrl = `${TEST_FEED_ORIGIN}/catalog/v1/latest.json`;
+  const fetchCalls = [];
+  const fetch = async (url) => {
+    fetchCalls.push(url);
+    return url === latestUrl
+      ? new Response(catalogFixtures.signedEnvelope(CATALOG_X4, CATALOG_KEY), { status: 200 })
+      : new Response(null, { status: 404 });
+  };
+  const { feed, time } = createTestCatalogFeed({
+    key: CATALOG_KEY, bundled: [CATALOG_X3], collectorStateFile: harness.stateFile, fetch,
+  });
+  feed.start();
+  await feed.ready();
+  let deferredDuringRun = null;
+  const result = await catalogRunnerOver(harness, {
+    beginAccountingCatalogRun: () => feed.beginRun(),
+    refreshAccounting: async (options) => {
+      // The startup attempt falls due while this run is open.
+      await time.advance(3 * 60_000);
+      deferredDuringRun = feed.diagnostics().counters.deferredDuringRun;
+      assert.deepEqual(fetchCalls, [], "no fetch while a run is open");
+      return refreshReplaySafeAccountingCacheImpl(options);
+    },
+  })();
+  assert.equal(result.accounting.refreshStatus, "rebuilt");
+  assert.ok(deferredDuringRun >= 1);
+  assert.equal(feed.readContext().identityKey, CATALOG_X3_KEY, "the run committed its own candidate");
+  // After the run the deferred attempt runs and stages the newer manifest.
+  await time.advance(2 * 60 * 60_000);
+  assert.deepEqual(fetchCalls, [latestUrl]);
+  assert.deepEqual(feed.diagnostics().candidate, {
+    manifestVersion: 4, manifestDigest: catalogFixtures.payloadDigest(CATALOG_X4),
+  });
+  assert.equal(feed.readContext().identityKey, CATALOG_X3_KEY, "reads stay on the committed catalog");
+  await feed.close();
+});
+
+test("a zero-fallback rejection after the write still confirms; no cache_price_registry_outdated read occurs", async (t) => {
+  const harness = await catalogIndexHarness(t);
+  const { feed, storage } = createTestCatalogFeed({
+    key: CATALOG_KEY, bundled: [CATALOG_X3], collectorStateFile: harness.stateFile,
+  });
+  await feed.ready();
+  const result = await catalogRunnerOver(harness, {
+    beginAccountingCatalogRun: () => feed.beginRun(),
+    refreshAccounting: async (options) => {
+      const cache = await refreshReplaySafeAccountingCacheImpl(options);
+      return { ...cache, sourceDescriptor: { ...cache.sourceDescriptor, fallbackCount: 1 } };
+    },
+  })();
+  assert.equal(result.accounting.status, "unavailable");
+  assert.equal(result.accounting.errorCode, "accounting_unified_source_unavailable");
+  assert.equal(feed.readContext().identityKey, CATALOG_X3_KEY);
+  assert.equal(storage.candidateRun(), null);
+  const read = await readReplaySafeAccountingCacheImpl({
+    stateFile: harness.stateFile, catalogContext: feed.readContext(),
+  });
+  assert.equal(read.status, "available");
+  await feed.close();
+});
+
+test("a typed accounting failure under a candidate is a strike; three quarantine and the next run uses confirmed", async (t) => {
+  const harness = await catalogIndexHarness(t);
+  const { feed, storage } = createTestCatalogFeed({
+    key: CATALOG_KEY, bundled: [CATALOG_X3], collectorStateFile: harness.stateFile,
+  });
+  await feed.ready();
+  const contexts = [];
+  const runner = catalogRunnerOver(harness, {
+    beginAccountingCatalogRun: async () => {
+      const run = await feed.beginRun();
+      contexts.push(run.context.identityKey);
+      return run;
+    },
+    refreshAccounting: async (options) => {
+      if (options.catalogContext !== COMPILED_LOCAL_CATALOG_CONTEXT) {
+        throw Object.assign(new Error("accounting_unified_read_failed"), { code: "accounting_unified_read_failed" });
+      }
+      return refreshReplaySafeAccountingCacheImpl(options);
+    },
+  });
+  for (let strike = 1; strike <= 3; strike += 1) {
+    const result = await runner();
+    assert.equal(result.accounting.errorCode, "accounting_unified_read_failed");
+    if (strike < 3) assert.equal(storage.candidateRun().strikes, strike);
+  }
+  assert.equal(feed.diagnostics().counters.quarantined, 1);
+  const next = await runner();
+  assert.equal(next.accounting.refreshStatus, "rebuilt");
+  assert.deepEqual(contexts, [CATALOG_X3_KEY, CATALOG_X3_KEY, CATALOG_X3_KEY,
+    COMPILED_LOCAL_CATALOG_CONTEXT.identityKey]);
+  assert.equal(feed.readContext(), COMPILED_LOCAL_CATALOG_CONTEXT);
+  await feed.close();
+});
+
+test("no snapshot read between adoption and commit returns cache_price_registry_outdated", async (t) => {
+  const harness = await catalogIndexHarness(t);
+  const { feed } = createTestCatalogFeed({
+    key: CATALOG_KEY, bundled: [CATALOG_X3], collectorStateFile: harness.stateFile,
+  });
+  const statuses = [];
+  const readNow = async (label) => {
+    const read = await readReplaySafeAccountingCacheImpl({
+      stateFile: harness.stateFile, catalogContext: feed.readContext(),
+    });
+    statuses.push([label, read.status, read.errorCode]);
+  };
+  await readNow("before adoption");
+  await feed.ready();
+  await readNow("adopted");
+  await catalogRunnerOver(harness, {
+    beginAccountingCatalogRun: () => feed.beginRun(),
+    refreshAccounting: async (options) => {
+      await readNow("run open");
+      const cache = await refreshReplaySafeAccountingCacheImpl({
+        ...options,
+        rebuildIsolation: "in_process",
+        onCacheWritten: (stamp) => {
+          // The only moment disk and reads disagree is synchronous: the
+          // durable write has landed and the confirm has not yet run, so no
+          // read can interleave.
+          assert.equal(feed.readContext(), COMPILED_LOCAL_CATALOG_CONTEXT);
+          assert.equal(options.onCacheWritten(stamp), true);
+          assert.equal(feed.readContext().identityKey, CATALOG_X3_KEY);
+        },
+      });
+      await readNow("written");
+      return cache;
+    },
+  })();
+  await readNow("after the run");
+  assert.deepEqual(statuses.map(([label, status]) => [label, status]), [
+    ["before adoption", "available"],
+    ["adopted", "available"],
+    ["run open", "available"],
+    ["written", "available"],
+    ["after the run", "available"],
+  ]);
+  await feed.close();
 });

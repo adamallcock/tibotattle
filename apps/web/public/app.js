@@ -12,6 +12,7 @@ import { modelUsagePresentation, modelThemeIcon } from "./model-visuals.js";
 import { buildAllowanceTrends } from "./allowance-trends.js";
 import { mountWorkUsageView } from "./work-usage-view.js";
 import { mountModelPerformance } from "./model-performance.js";
+import { isLocalModel, localCatalogFeedMessage, localCatalogIdentity } from "./local-model-catalog.js";
 import { createDashboardReportPreloader } from "./dashboard-report-preload.js";
 import {
   isPrimaryCodexQuotaWindow,
@@ -1555,7 +1556,47 @@ async function refreshElectronCadenceHealth() {
   element.hidden = false;
 }
 
+let lastLocalCatalogIdentity;
+function renderLocalCatalogStatus(catalog, demo = false) {
+  const details = $("#local-catalog-details");
+  if (!details) return;
+  details.hidden = demo;
+  const source = $("#local-catalog-source"), registry = $("#local-catalog-registry");
+  const feed = $("#local-catalog-feed"), pending = $("#local-catalog-pending");
+  const candidate = $("#local-catalog-candidate");
+  registry.hidden = feed.hidden = !catalog;
+  candidate.hidden = !catalog?.candidate;
+  pending.hidden = !catalog?.pending;
+  if (!catalog) {
+    setLocalizedText(source, "catalog.unavailable");
+    return;
+  }
+  const { active, feed: diagnostics } = catalog;
+  setLocalizedText(source, `catalog.source.${active.source}`, { version: active.manifestVersion });
+  setLocalizedText(registry, "catalog.registry", {
+    version: active.registryVersion, date: formatLocal(active.registryObservedAt, { includeYear: true })
+  });
+  const feedKey = localCatalogFeedMessage(diagnostics);
+  const checkedAt = feedKey === "failedAt" ? diagnostics.lastAttemptAt : diagnostics.lastSuccessAt;
+  setLocalizedText(feed, `catalog.feed.${feedKey}`, {
+    date: checkedAt ? formatLocal(checkedAt, { includeYear: true }) : ""
+  });
+  if (catalog.candidate) setLocalizedText(candidate, "catalog.candidate", {
+    version: catalog.candidate.manifestVersion
+  });
+  if (catalog.pending) setLocalizedText(pending, "catalog.pending", {
+    version: catalog.pending.manifestVersion, date: formatLocal(catalog.pending.activateAt, { includeYear: true })
+  });
+}
+
 function renderDashboard(data) {
+  const catalogIdentity = localCatalogIdentity(data.localModelCatalog);
+  if (lastLocalCatalogIdentity !== undefined && lastLocalCatalogIdentity !== catalogIdentity) {
+    workUsageView.invalidateCatalog(isLocalModel);
+    modelPerformance.invalidateCatalog();
+  }
+  lastLocalCatalogIdentity = catalogIdentity;
+  renderLocalCatalogStatus(data.localModelCatalog, data.mode === "demo");
   renderReportingPeriod(data);
   dashboardUnavailableState = null;
   dashboard = data;
@@ -1838,7 +1879,7 @@ function renderPricing(data) {
       retainedEvidence
         ? "accounting.projection.lastVerifiedPeriod"
         : "accounting.projection.periodUnavailable",
-      retainedEvidence ? { period: retainedPeriod.periodLabel } : {},
+      retainedEvidence ? { period: localAccountingPeriodLabel(retainedPeriod.periodLabel) } : {},
     );
     setLocalizedText(
       $("#cost-metric-kicker"),
@@ -2172,6 +2213,7 @@ function renderComparison(data) {
   renderStaleServeNote(
     $("#comparison-stale-note"),
     data?.timeline?.allowanceCapacity?.stale?.stale === true,
+    data?.timeline?.allowanceCapacity?.stale?.reason,
   );
   const matchedPairs = matchedRollingPairs(data);
   const pair = matchedPairs.at(-1) ?? null;
@@ -2644,6 +2686,11 @@ function shareCardWindow(windows) {
 
 function shareCardPeriodLabel(candidate) {
   return t(SHARE_CARD_PERIOD_KEYS.get(candidate) ?? "share.period.recorded");
+}
+
+function localAccountingPeriodLabel(label) {
+  const key = SHARE_CARD_PERIOD_KEYS.get(label);
+  return key ? t(key) : label;
 }
 
 function shareCardWindowLabel(window) {
@@ -8619,6 +8666,7 @@ function renderWeekly(data) {
   renderStaleServeNote(
     $("#weekly-stale-note"),
     data?.weekly?.stale?.stale === true,
+    data?.weekly?.stale?.reason,
   );
   const summary = data.weekly.summary ?? {};
   const estimate = finite(summary.median_weekly_value_usd ?? summary.medianWeeklyValueUsd);
@@ -10369,11 +10417,13 @@ function renderStaleServeNote(element, active, reason = null) {
     element,
     reason === "local_unified_index_schema_newer"
       ? "accounting.staleServe.newerBuild"
-      : reason === "current_projection_unavailable"
-        ? "accounting.staleServe.lastVerified"
-        : accountingRebuildRetrying()
+      : reason === "cache_accounting_semantics_outdated"
+        ? accountingRebuildRetrying()
           ? "accounting.staleServe.retrying"
-          : "accounting.staleServe.recalculating",
+          : "accounting.staleServe.recalculating"
+        : reason === "local_unified_index_deferred"
+          ? "accounting.staleServe.deferred"
+          : "accounting.staleServe.lastVerified",
   );
 }
 
@@ -10442,7 +10492,7 @@ function renderAccounting(data) {
   renderStaleServeNote(
     $("#accounting-stale-serve"),
     retainedEvidence,
-    projection.reason,
+    data?.accounting?.staleServe?.reason ?? projection.reason,
   );
   renderAccountingRebuildDeferral(data, {
     staleServeShown: retainedEvidence,
@@ -10500,13 +10550,14 @@ function renderAccounting(data) {
   const headlineRows = projection.status === "retained"
     ? [
       [
-        t("accounting.staleServe.metricLabel"),
+        t(data?.accounting?.staleServe?.reason === "cache_accounting_semantics_outdated"
+          ? "accounting.staleServe.metricLabel" : "accounting.projection.lastVerifiedMetric"),
         "A public API-price measuring stick for the usage observed locally. It is not a bill or a subscription limit.",
         finite((staleRow ?? accounting).apiPriceEquivalentUsd, 0) > 0
           ? formatApiMoney((staleRow ?? accounting).apiPriceEquivalentUsd)
           : "—",
         t("accounting.projection.lastVerifiedPeriod", {
-          period: (staleRow ?? accounting).periodLabel,
+          period: localAccountingPeriodLabel((staleRow ?? accounting).periodLabel),
         }),
       ],
       [
@@ -10516,7 +10567,7 @@ function renderAccounting(data) {
           ? compact((staleRow ?? accounting).totalTokens)
           : "—",
         t("accounting.projection.lastVerifiedPeriod", {
-          period: (staleRow ?? accounting).periodLabel,
+          period: localAccountingPeriodLabel((staleRow ?? accounting).periodLabel),
         }),
       ],
     ]
@@ -11875,8 +11926,8 @@ function scheduleReturningUserRefresh() {
     }
     returnRefreshDeferrals = 0;
     showConnectionNotice({
-      title: "Cached results are ready",
-      copy: "TiboTattle is checking for new local evidence from the last verified checkpoint. You can keep reading or cancel the update; no upload occurs.",
+      titleKey: "refresh.cachedReady",
+      copyKey: "refresh.checkingLocal",
       kind: "info",
     });
     void requestRefresh();
@@ -12277,6 +12328,7 @@ const modelPerformance = mountModelPerformance({
 });
 window.addEventListener("tibotattle:locale-change", () => {
   modelPerformance.render();
+  if (dashboard) renderLocalCatalogStatus(dashboard.localModelCatalog, dashboard.mode === "demo");
   renderReportingPeriod();
 });
 mountReportingPeriodDismissal(document);
@@ -12302,5 +12354,34 @@ async function bootstrapDashboard() {
   startElectronStartupRefresh();
   scheduleReturningUserRefresh();
 }
+
+// The companion checks the signed feed independently. Re-read its local
+// projection while the dashboard is visible so an accepted catalog can take
+// effect without restarting the window. A changed catalog reloads the
+// dashboard before the new vocabulary is installed.
+let catalogPollPending = false;
+async function checkLocalCatalogChange() {
+  if (catalogPollPending || document.hidden || !dashboard || dashboard.mode === "demo"
+      || localActionBusy || localRefreshInProgress || activeLocalDashboardLoad?.pending) return;
+  catalogPollPending = true;
+  try {
+    const catalog = await localClient.catalog({
+      signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined
+    });
+    if (document.hidden || !dashboard || localActionBusy || localRefreshInProgress
+        || activeLocalDashboardLoad?.pending) return;
+    if (JSON.stringify(catalog) !== JSON.stringify(dashboard.localModelCatalog ?? null)) {
+      await loadQuickResultDashboard();
+    }
+  } catch {
+    // The next visible check or manual refresh can retry.
+  } finally {
+    catalogPollPending = false;
+  }
+}
+window.setInterval(checkLocalCatalogChange, 60_000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void checkLocalCatalogChange();
+});
 
 bootstrapDashboard();

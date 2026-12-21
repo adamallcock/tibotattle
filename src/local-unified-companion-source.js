@@ -20,7 +20,9 @@ import {
   createUnifiedIndexToolFactFingerprintAccumulator,
   openLocalUnifiedIndex,
   readUnifiedIndexGenerationDescriptor,
+  unifiedModelEvidenceColumns,
 } from "./local-unified-index.js";
+import { restoreTransportedLocalCatalogContext } from "./local-catalog-context.js";
 import {
   createAccountingPricer,
 } from "./replay-safe-accounting-cache.js";
@@ -236,7 +238,9 @@ async function* usageBatches(database, includeWorkUsage = false) {
   // Rowid keyset pagination: bounded memory (one batch of typed rows) with no
   // per-batch sort. The aggregation downstream is order-independent — periods
   // and timeline buckets key on the row's own timestamp — so arrival order is
-  // free to be storage order.
+  // free to be storage order. Recognition and pricing read `model_evidence`;
+  // `model_id` stays the stored dimension.
+  const evidence = unifiedModelEvidenceColumns(database);
   const statement = database.prepare(`
     SELECT u.rowid AS row_id,
            ${includeWorkUsage ? `u.source_local, u.source_ordinal, u.source_offset,
@@ -244,6 +248,7 @@ async function* usageBatches(database, includeWorkUsage = false) {
            i.session_uuid, p.parser_version,` : ""}
            u.observed_at_ms AS observed_at_ms,
            m.model_id AS model_id,
+           ${evidence.select},
            t.codex_speed_mode AS codex_speed_mode,
            t.api_service_tier AS api_service_tier,
            s.surface AS surface,
@@ -265,6 +270,7 @@ async function* usageBatches(database, includeWorkUsage = false) {
     JOIN account_scope a ON a.id = u.account_scope_id
     ${includeWorkUsage ? `LEFT JOIN parser_version p ON p.id=u.parser_version_id
     LEFT JOIN session_identity i ON i.session_local=u.session_local` : ""}
+    ${evidence.join}
     WHERE u.rowid > ?
     ORDER BY u.rowid
     LIMIT ${USAGE_READ_BATCH_ROWS}`);
@@ -290,7 +296,7 @@ function nullableTokenCount(value) {
 function recordShape(row) {
   return {
     observedAt: new Date(Number(row.observed_at_ms)).toISOString(),
-    model: row.model_id,
+    model: row.model_evidence,
     // Missing source context remains unavailable; an explicit zero remains an
     // observed value. Only the pricing owner may infer a complete input sum.
     totalInputContextTokens: nullableTokenCount(row.total_input_context),
@@ -432,6 +438,10 @@ export async function readLocalUnifiedCompanionProjection({
   secretFile = null,
   signal = null,
   workUsageMetadataCache = null,
+  // The read catalog's transport (`{ payloadText, digest }`), or null for a
+  // compiled-identity catalog. Restored once per read; every event is
+  // recognised and priced under it.
+  catalog = null,
 } = {}) {
   const complete = (companion, workUsage = null) => includeWorkUsage
     ? { companion, workUsage: workUsage ?? { status: companion.status === "available" ? "unavailable" : companion.status, asOfMs: nowMs } }
@@ -447,6 +457,7 @@ export async function readLocalUnifiedCompanionProjection({
   if (!UNIFIED_PROJECTION_MODES.has(mode)) {
     throw new TypeError("mode must be full or deferred");
   }
+  const catalogContext = await restoreTransportedLocalCatalogContext(catalog);
   // Startup and the refresh controller's provisional headline do not need to
   // replay the whole unified index before they can publish a useful dashboard.
   // Their caller falls back to the already replay-safe accounting cache and
@@ -502,6 +513,7 @@ export async function readLocalUnifiedCompanionProjection({
       try {
         workCollector = await prepareWorkUsageCollector({
           database, generation, indexFile, codexHome, secretFile, nowMs, signal, workUsageMetadataCache,
+          catalog: catalogContext,
         });
       } catch (error) {
         signal?.throwIfAborted();
@@ -522,8 +534,9 @@ export async function readLocalUnifiedCompanionProjection({
     // The same memoized pricer the replay-safe cache accounts with: exact by
     // construction (it falls back to the full pricer when a unit-price plan
     // cannot be proven), and the difference between 33us and sub-microsecond
-    // per event over 460k+ events.
-    const pricer = createAccountingPricer();
+    // per event over 460k+ events. It carries the read catalog, so the
+    // projection recognises under the same catalog it prices with.
+    const pricer = createAccountingPricer({ catalog: catalogContext });
     let usageEvents = 0;
     let firstObservedMs = null;
     let lastObservedMs = null;

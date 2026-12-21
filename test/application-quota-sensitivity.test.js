@@ -44,6 +44,7 @@ const APPLICATION_PUBLIC_EXPORTS = [
   "createLocalMetadataExportContext",
   "createLocalMetadataBundleVerificationContext",
   "createModelPerformanceContext",
+  "modelPerformanceLabels",
   "createTelemetryPerformanceClient",
   "createTelemetryPerformanceDayRunner",
   "createTelemetryPerformanceScheduler",

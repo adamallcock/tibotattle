@@ -11,6 +11,7 @@
  * staging directory or a different architecture.
  * Optional --screenshot captures only this script's disposable synthetic
  * renderer, before clean quit, for visual inspection of the exact package.
+ * Optional --catalog-screenshot captures its expanded offline pricing details.
  * Optional --tray-screenshot also opens the owned tray popup, captures its
  * synthetic renderer, and checks that its Open action reaches the main process.
  */
@@ -1467,6 +1468,7 @@ function usageParitySnapshotValid(snapshot) {
     && snapshot?.meaningfulTokenRows >= 1
     && snapshot?.meaningfulCostRows >= 1
     && snapshot?.meaningfulModelRows >= 1
+    && snapshot?.offlineCatalog === true
     && snapshot?.priceCoverage === true
     && snapshot?.advancedModuleShellCount === 3
     && snapshot?.advancedModulesReady === true;
@@ -1588,7 +1590,7 @@ export function macPriceCoverageStateValid(panel, warningExpected) {
     : panel.hidden === true && panel.visible === false && panel.explicitContent === false;
 }
 
-async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}) {
+async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}, catalogScreenshotPath = null) {
 
   const usage = await waitFor(async () => {
     const snapshot = await cdp.evaluate(`(async () => {
@@ -1597,8 +1599,26 @@ async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}) {
       const period = document.querySelector('#reporting-period-controls [aria-pressed="true"]')?.dataset.period;
       const response = await fetch('/api/local/overview', { cache: 'no-store', redirect: 'error' });
       if (!response.ok) return null;
-      const expected = (${macUsageOptionalPanelExpectations.toString()})(await response.json(), period);
+      const overview = await response.json();
+      const expected = (${macUsageOptionalPanelExpectations.toString()})(overview, period);
       if (expected === null || period !== document.querySelector('#reporting-period-controls [aria-pressed="true"]')?.dataset.period) return null;
+      const catalogResponse = await fetch('/api/local/catalog', { cache: 'no-store', redirect: 'error' });
+      if (!catalogResponse.ok) return null;
+      const catalog = await catalogResponse.json();
+      const details = document.querySelector('#local-catalog-details');
+      if (!details?.open) details?.querySelector('summary')?.click();
+      const offlineCatalog = catalog.schemaVersion === 'local-model-catalog-v1'
+        && catalog.active?.source === 'compiled' && catalog.active.manifestVersion === null
+        && catalog.active.registryVersion === overview.pricing?.registryVersion
+        && catalog.active.registryObservedAt === overview.pricing?.registryObservedAt
+        && catalog.feed?.state === 'disabled' && catalog.feed.counters?.attempts === 0
+        && catalog.candidate === null && catalog.pending === null
+        && details?.open === true && visible(details)
+        && details.querySelector('#local-catalog-registry')?.textContent.includes(catalog.active.registryVersion)
+        && ['#local-catalog-source', '#local-catalog-feed'].every(selector => {
+          const field = details.querySelector(selector);
+          return visible(field) && field.textContent.trim().length > 0;
+        });
       const positiveNumber = (value) => {
         const matches = String(value ?? "").match(/(?:^|[^0-9])([1-9][0-9]*(?:[.,][0-9]+)?|0\\.[0-9]+)/u);
         return matches !== null
@@ -1654,6 +1674,7 @@ async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}) {
       return {
         route: location.hash,
         pageVisible: visible(page) && page?.inert !== true,
+        offlineCatalog,
         periodCount: document.querySelectorAll('#reporting-period-controls [data-period]').length,
         summaryCardCount: document.querySelectorAll('#accounting-summary .metric-card').length,
         tokenCountRows: tokenRows.length,
@@ -1696,6 +1717,15 @@ async function assertDashboardParitySurfaces(cdp, health, startupRefresh = {}) {
   }, MAX_OPERATION_MS, "Usage parity surfaces").catch(() => null);
   if (usage === null) {
     fail("ELECTRON_MACOS_SMOKE_USAGE_PARITY_INVALID", "parity");
+  }
+  if (catalogScreenshotPath !== null) {
+    await cdp.evaluate(`(async () => {
+      document.querySelector('#local-catalog-details').scrollIntoView({ block: 'center', behavior: 'instant' });
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+      return true;
+    })()`);
+    const capture = await cdp.request("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+    await writeFile(catalogScreenshotPath, Buffer.from(capture.data, "base64"), { flag: "wx", mode: 0o600 });
   }
 
   const community = await waitFor(async () => {
@@ -3225,6 +3255,7 @@ async function runSmoke(appPath, progress = {}, {
   sourceRevision,
   artifactSha256,
   screenshotPath = null,
+  catalogScreenshotPath = null,
   trayScreenshotPath = null,
 } = {}) {
   await assertPackagedMacApp(appPath);
@@ -3402,6 +3433,7 @@ async function runSmoke(appPath, progress = {}, {
       cdp,
       postRefreshHealth,
       startupReceipt,
+      catalogScreenshotPath,
     );
     recordSmokeProgress(progressRecord, "parity", parityReceipt);
     stage = "share";
@@ -3513,6 +3545,10 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     ? resolve(process.argv[screenshotIndex + 1] ?? "")
     : null;
   const trayScreenshotIndex = process.argv.indexOf("--tray-screenshot");
+  const catalogScreenshotIndex = process.argv.indexOf("--catalog-screenshot");
+  const catalogScreenshotPath = catalogScreenshotIndex >= 0
+    ? resolve(process.argv[catalogScreenshotIndex + 1] ?? "")
+    : null;
   const trayScreenshotPath = trayScreenshotIndex >= 0
     ? resolve(process.argv[trayScreenshotIndex + 1] ?? "")
     : null;
@@ -3535,6 +3571,7 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
       sourceRevision,
       artifactSha256: verifiedArtifactSha256,
       screenshotPath,
+      catalogScreenshotPath,
       trayScreenshotPath,
     });
     process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);

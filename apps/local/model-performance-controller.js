@@ -8,15 +8,18 @@ import { createModelPerformanceSnapshotStore, isCompleteModelPerformanceSnapshot
   MODEL_PERFORMANCE_SPEED_MODES as SPEED_MODES,
   MODEL_PERFORMANCE_MAX_WINDOWS as MAX_WINDOWS, MODEL_PERFORMANCE_PERIODS as PERIODS } from './model-performance-snapshots.js';
 
-export function createModelPerformanceController({ directory, codexHome,
+export function createModelPerformanceController({ directory, codexHome, catalogContext = null,
   idleMs = 60_000, snapshotNow = () => Date.now(), snapshotWriteIntervalMs = 60 * 60 * 1_000,
   workerFactory = options => new Worker(new URL('./model-performance-worker.js', import.meta.url), options),
   snapshotStoreFactory = options => createModelPerformanceSnapshotStore(options) }) {
   if (typeof snapshotNow !== 'function') throw new TypeError('snapshotNow must be a function');
   if (!Number.isSafeInteger(snapshotWriteIntervalMs) || snapshotWriteIntervalMs < 1)
     throw new TypeError('snapshotWriteIntervalMs must be a positive integer');
+  const catalogModels = catalogContext?.source && catalogContext.source !== 'compiled' ? catalogContext.models : null;
+  const readEntry = value => readModelPerformanceSnapshotEntry(value, catalogModels);
   const cache = new Map(), complete = new Map(), windows = new Map();
-  const store = snapshotStoreFactory({ directory, codexHome, now: snapshotNow });
+  const store = snapshotStoreFactory({ directory, codexHome, now: snapshotNow, catalogModels,
+    catalogIdentity: catalogModels === null ? null : catalogContext.identityKey });
   const sourceScope = modelPerformanceSourceScope(codexHome);
   const timingRoot = sourceScope && typeof directory === 'string' ? directory : undefined;
   // Keep each configured source's durable rows separate. The legacy unscoped
@@ -46,7 +49,7 @@ export function createModelPerformanceController({ directory, codexHome,
         lastPersistedAt = Date.parse(receipt.savedAt);
         savedRevision = revision;
         for (const entry of receipt.values) {
-          const { key, snapshot: value } = readModelPerformanceSnapshotEntry(entry);
+          const { key, snapshot: value } = readEntry(entry);
           if (value.timeZone !== 'UTC' || key !== modelPerformanceSnapshotKey(value.period, value.speedMode, value.timeZone)) windows.set(key, { period: value.period, speedMode: value.speedMode, timeZone: value.timeZone, end: key === modelPerformanceSnapshotKey(value.period, value.speedMode, value.timeZone) ? null : value.end, requestKey: key });
           complete.set(key, value);
           cache.set(key, { ...value, collecting: true, historyProgress: null });
@@ -126,7 +129,7 @@ export function createModelPerformanceController({ directory, codexHome,
     if (closed || worker || stopping || Date.now() - failedAt < 60_000) return;
     try {
       const current = workerFactory({ workerData: { modelPerformance: true,
-        directory: workerDirectory, timingRoot, codexHome },
+        directory: workerDirectory, timingRoot, codexHome, catalogTransport: catalogContext?.transport ?? null },
         resourceLimits: { maxOldGenerationSizeMb: 128 } });
       worker = current;
       for (const [period, value] of complete) cache.set(period, { ...value, collecting: true, historyProgress: null });
@@ -157,7 +160,7 @@ export function createModelPerformanceController({ directory, codexHome,
               && sourceRevision !== message.revision) invalidateCachedProjection(message.revision);
           if (typeof message.revision === 'string') sourceRevision = message.revision;
           if (message.values.length > MAX_WINDOWS + PERIODS.length * SPEED_MODES.length) { fail(); return; }
-          const entries = message.values.map(readModelPerformanceSnapshotEntry);
+          const entries = message.values.map(readEntry);
           if (entries.some(value => value === null)
               || new Set(entries.map(value => value.key)).size !== entries.length) { fail(); return; }
           let changed = false;
@@ -166,7 +169,7 @@ export function createModelPerformanceController({ directory, codexHome,
             // replace the requested period's independently keyed snapshot.
             if ((value.timeZone !== 'UTC' || key !== modelPerformanceSnapshotKey(value.period, value.speedMode, value.timeZone)) && !windows.has(key)) continue;
             const previous = complete.get(key);
-            if (isCompleteModelPerformanceSnapshot(value)) {
+            if (isCompleteModelPerformanceSnapshot(value, catalogModels)) {
               complete.set(key, value);
               cache.set(key, value);
               changed = true;

@@ -90,6 +90,26 @@ damaged histories produce explicit partial coverage. See the
 [compressed-history contract](./unified-index-schema.md#compressed-codex-histories)
 for runtime and resource limits.
 
+## Model and price checks
+
+The stable desktop companion checks the public `/catalog/v1/latest.json`
+after startup and about every six hours with jitter. To verify missing
+predecessors it also reads `/catalog/v1/manifest-<version>.json` on the
+same HTTPS origin. These GETs send no login credentials, cookies, usage,
+device identifiers, conditional cache validators or user-specific headers.
+As with any HTTPS request, the serving infrastructure can see network
+metadata including the source IP, request time and requested version.
+Checks are independent of optional usage and performance sharing. Failures
+leave the last verified catalog or the built-in data available offline.
+
+Before activation the companion verifies the release signature, continuity,
+data bounds and supported pricing rules. It uses retained eligible names to
+resolve reviewed models and applies dated rates to local history. Missing
+evidence stays unavailable. The catalog cannot change consent, plans,
+allowances or the fields or bytes of a contribution. The loopback
+`GET /api/local/catalog` exposes the active reviewed model list, coverage
+and check status. See [catalog publication](../runbooks/2026-12-20-catalog-publication.md).
+
 ## Optional local integrations
 
 | Integration | Activation | Data boundary | Persistence |
@@ -128,7 +148,7 @@ calendar and sharing authorization remain unchanged.
 
 Page reads and daily-report requests renew a 60-second lease. Discovery is capped at 50,000 entries;
 scan passes target at most 32 MiB or 750 ms, checking between chunks of at most
-two 2-MiB reads per source (original timing and supplemental throughput). It
+4 MiB of reads per source divided among the active timing stores. It
 pauses 250 ms during history collection and five seconds after catching up.
 The worker checkpoints each store independently, finishes an explicitly
 requested history pass, and then stops after the idle lease expires.
@@ -156,6 +176,8 @@ owner-only permissions. Important entries include:
 | State | Purpose | Retention behavior |
 | --- | --- | --- |
 | `local-unified-index-v1.sqlite` plus device salt and `local-unified-index-model-token-epoch-v1` | Canonical replay-safe Codex usage/quota/tool projection and source provenance. The owner-only epoch file beside the salt holds only this installation's model-name pass-through day, the first day whose contributed usage may carry unreviewed model names as plain text. | Accumulates locally; the 30-day UI horizon is not retention. The epoch file is created once from the published index value and never rewritten; keep it with the salt. |
+| `private/catalog-manifests-v1.json`, `private/catalog-feed-state-v1.json` | Signed active, candidate and scheduled catalogs, one optional signed checkpoint for a long update, retry and quarantine state, timestamps and counters. | Owner-only bounded files. Every restart rechecks held signatures. Unknown state versions remain untouched. |
+| `inference-timing-v2/source-<Codex-home digest>/catalog-local-v1/` | Separate local timing rows for newly reviewed identities, with version and digest. Never used to prepare shared performance reports. | Bounded replay from retained logs, keeping the existing performance stores and reporting formats intact. |
 | `inference-timing-v2/model-performance-snapshot.json` | At most twelve default UTC period/mode and twelve requested calendar/window completed timing projections, fixed model IDs, a validated IANA time zone, and numeric bins; 4 MiB owner-only, schema/digest-checked v6 envelope bound to the configured Codex source. Cache keys include period, speed mode, calendar and any exact end instant. | Uses the same atomic snapshot transport as Overview. Earlier receipts, including UTC-only v5 projections, are preserved and refused until reconstruction from retained timing rows produces a v6 replacement; they are never relabeled as local-calendar data. Unknown and mixed-mode turns are excluded from all selectable modes. Restored measurements keep their observation date while background scanning runs or fails; incomplete scans cannot replace them. First result saves immediately, then hourly, with latest completed results flushed on clean shutdown. |
 | `inference-timing-v2/source-<Codex-home digest>/timing-experiment.sqlite` (development source) | Separate owner-only timing sidecar: one row per completed turn, counts/durations/coverage, local HMAC keys, source cursors and bounded pending state. No raw content or IDs. | Maximum 256 MiB per selected source; parser method 2 and SQLite user version 4. The forward migration retains existing TPS/TTFT, adds nullable completion/mode fields and source revision counters, and fences older writers. The legacy unscoped sidecar is preserved without reading or migrating its unknown source provenance; first use rebuilds measurements from retained source logs. Incompatible stores, including version 1, are preserved and refused. Display periods do not delete evidence or migrate the accounting index. |
 | `inference-timing-v2/source-<Codex-home digest>/tool-free-v1/timing-experiment.sqlite` (development source) | Independent supplement for reconciled single-response turns without tools, plus its own source cursors and bounded scalar pending state. Shares the original private timing correlation key for local joins only. | Maximum 256 MiB; parser method 3 and SQLite user version 5. Its forward migration preserves previous supplement measurements and fences older writers; the original primary store remains separate. An incompatible or unavailable supplement does not hide original measurements. |

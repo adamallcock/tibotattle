@@ -1,6 +1,7 @@
 import {
   REVIEWED_CODEX_MODEL_IDS,
   REVIEWED_CLAUDE_MODEL_IDS,
+  REVIEWED_MODEL_CATALOG,
 } from "@app-usagemonitor/telemetry-contract";
 
 export const TELEMETRY_V01_REGISTRY_VERSION = "telemetry-v0.1-registry-2026-12-18.1";
@@ -89,7 +90,9 @@ export function recognizedExportModelId(value) {
 // `recognizedExportModelId`: the local Codex surfaces must not start naming a
 // Claude identifier just because the shared export registry knows it.
 export function recognizedCodexModelId(value) {
-  if (typeof value !== "string") return null;
+  // Compiled identities retain ASCII case-insensitive matching. Unicode case
+  // folding can turn an unrelated character into an ASCII catalog token.
+  if (typeof value !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/u.test(value)) return null;
   const normalized = value.toLowerCase();
   return codexModelIds.has(normalized) ? normalized : null;
 }
@@ -161,6 +164,134 @@ export function codexUsageAllowanceTrack(model, { observedAt, threadSource } = {
     ? "separate"
     : "primary";
 }
+
+// ---------------------------------------------------------------------------
+// Codex model recognition as a value
+// ---------------------------------------------------------------------------
+//
+// The free functions above recognise against the compiled catalog. A local
+// read path that must recognise against a verified catalog manifest instead
+// takes one of these frozen recognition objects, so the catalog in force is an
+// explicit argument rather than a hidden module constant. The compiled object
+// answers exactly as the free functions do for every input. Manifest-only
+// identities require exact wire spelling, so an unreviewed case variant never
+// becomes a displayed identity or price merely because a catalog was updated.
+
+const CODEX_RECOGNITION_PROVIDER = "openai_codex";
+// Recognition never lowercases or matches an oversized value; every reviewed
+// and every manifest id is far shorter.
+const CODEX_RECOGNITION_MAX_VALUE_LENGTH = 80;
+const CODEX_RECOGNITION_MAX_MODELS = 4096;
+// The v1.x wire token grammar, lowercase only: catalog ids are lowercase so
+// that a lowercased lookup can find them.
+const CODEX_RECOGNITION_ID_PATTERN = /^[a-z0-9._:-]{1,64}$/u;
+const CODEX_RECOGNITION_ALLOWANCE_TRACKS = new Set(["primary", "spark"]);
+const CODEX_RECOGNITION_PRICING_STATUSES = new Set([
+  "published",
+  "assumed_alias",
+  "unpriced",
+]);
+
+function codexRecognitionRows(models) {
+  if (!Array.isArray(models) || models.length > CODEX_RECOGNITION_MAX_MODELS) {
+    throw new TypeError(
+      `models must be an array of at most ${CODEX_RECOGNITION_MAX_MODELS} catalog rows`,
+    );
+  }
+  const unpriced = new Set();
+  const ids = new Set();
+  models.forEach((row, index) => {
+    if (row === null || typeof row !== "object" || typeof row.provider !== "string") {
+      throw new TypeError(`models[${index}] must be a catalog row with a provider`);
+    }
+    // Only Codex identities are recognised here; a Claude or other row in the
+    // same catalog is not a Codex model and is skipped, as the free functions
+    // never name one.
+    if (row.provider !== CODEX_RECOGNITION_PROVIDER) return;
+    if (typeof row.id !== "string" || !CODEX_RECOGNITION_ID_PATTERN.test(row.id)) {
+      throw new TypeError(`models[${index}].id must be a lowercase catalog token`);
+    }
+    if (ids.has(row.id)) throw new TypeError(`models[${index}].id is repeated`);
+    if (!CODEX_RECOGNITION_ALLOWANCE_TRACKS.has(row.allowanceTrack)) {
+      throw new TypeError(`models[${index}].allowanceTrack is not a reviewed track`);
+    }
+    // Spark membership stays compiled: a separate allowance is a reviewed
+    // product fact, so no data row may move another model onto it (or pool a
+    // spark-track row with the primary allowance by recognising it here).
+    if ((row.allowanceTrack === "spark") !== (row.id === OPENAI_CODEX_SPARK_MODEL_ID)) {
+      throw new TypeError(`models[${index}].allowanceTrack must match the compiled spark identity`);
+    }
+    if (!CODEX_RECOGNITION_PRICING_STATUSES.has(row.pricingStatus)) {
+      throw new TypeError(`models[${index}].pricingStatus is not a reviewed status`);
+    }
+    ids.add(row.id);
+    if (row.pricingStatus === "unpriced") unpriced.add(row.id);
+  });
+  return { ids, unpriced };
+}
+
+function buildCodexModelRecognition(models, kind) {
+  const { ids, unpriced } = codexRecognitionRows(models);
+
+  function recognized(value) {
+    if (typeof value !== "string" || value.length > CODEX_RECOGNITION_MAX_VALUE_LENGTH
+        || !/^[A-Za-z0-9._:-]{1,64}$/u.test(value)) {
+      return null;
+    }
+    const normalized = value.toLowerCase();
+    return ids.has(normalized) && (value === normalized || codexModelIds.has(normalized))
+      ? normalized : null;
+  }
+
+  function allowanceTrack(value) {
+    return recognized(value) === OPENAI_CODEX_SPARK_MODEL_ID ? "spark" : "primary";
+  }
+
+  return Object.freeze({
+    kind,
+    recognizedCodexModelId: recognized,
+    safeCodexModel(value) {
+      return recognized(value) ?? "unknown";
+    },
+    codexModelPricingStatus(value) {
+      const modelId = recognized(value);
+      if (modelId === null) return "unrecognized";
+      return unpriced.has(modelId) ? "known_unpriced" : "priced";
+    },
+    codexModelAllowanceTrack: allowanceTrack,
+    codexModelApiPriceEquivalentApplicable(value) {
+      return allowanceTrack(value) !== "spark";
+    },
+    codexUsageAllowanceTrack(model, { observedAt, threadSource } = {}) {
+      if (allowanceTrack(model) === "spark") return "spark";
+      if (threadSource !== "auto_review") return "primary";
+      const at = autoReviewUsageInstantMs(observedAt);
+      return Number.isFinite(at) && at >= AUTO_REVIEW_SEPARATE_ALLOWANCE_START_MS
+        ? "separate"
+        : "primary";
+    },
+  });
+}
+
+/**
+ * A Codex recognition object over catalog rows `{ id, provider,
+ * allowanceTrack, pricingStatus }` (extra row fields are ignored). Only
+ * `openai_codex` rows are recognised; ids must be unique lowercase catalog
+ * tokens; `unpriced` reads as `known_unpriced` and every other status as
+ * `priced`; the spark track is accepted only for the compiled spark identity.
+ * Compiled IDs accept ASCII case variants. Other IDs require exact lowercase
+ * spelling. Non-ASCII, non-string and oversized values are unrecognised.
+ * Misuse throws a TypeError naming a structural path only.
+ */
+export function createCodexModelRecognition(models) {
+  return buildCodexModelRecognition(models, "catalog_manifest");
+}
+
+/** Recognition over the compiled catalog; equal to the free functions for every input. */
+export const COMPILED_CODEX_MODEL_RECOGNITION = buildCodexModelRecognition(
+  REVIEWED_MODEL_CATALOG,
+  "compiled",
+);
 
 /**
  * The reviewed model-identity -> provider mapping, and the limit-identity one

@@ -19,6 +19,7 @@ const REPOSITORY_ROOT = resolve(
 // runtime builtins and relative reaches into another owner stay forbidden.
 const REPORTING_IMPLEMENTATIONS = Object.freeze({
   "src/reporting/monitoring-quality.js": Object.freeze([]),
+  "src/reporting/model-performance.js": Object.freeze([]),
   // The seven-day window length is the quota owner's constant. Reporting
   // reads it from that package's public entrypoint instead of restating
   // 10_080 and letting the two definitions drift apart.
@@ -51,6 +52,7 @@ const REPORTING_PUBLIC_EXPORTS = Object.freeze([
   "createCollectorQualityAccumulator",
   "createUsageExplainerSelectorCodec",
   "createWorkUsageAccumulator",
+  "modelPerformanceLabels",
   "modelPerformanceProjection",
   "parseUsageExplainerCursor",
   "projectBoundedWeeklyCalibrationSummary",
@@ -87,7 +89,7 @@ async function source(relativePath) {
   return readFile(join(REPOSITORY_ROOT, relativePath), "utf8");
 }
 
-test("reporting publishes only the reviewed monitoring, calibration, work usage and explanation API", () => {
+test("reporting publishes only the reviewed monitoring, calibration, performance, work usage and explanation API", () => {
   assert.deepEqual(Object.keys(reporting).sort(), REPORTING_PUBLIC_EXPORTS);
 });
 

@@ -6,6 +6,8 @@ import { addUsdStrings } from "@app-usagemonitor/accounting";
 
 const SCHEMA_VERSION = "weekly-calibration-v0.2";
 const WEEKLY_WINDOW_MINS = SEVEN_DAY_WINDOW_MINUTES;
+// The signed catalog permits ASCII card IDs up to 160 characters.
+const MAX_PRICE_CARD_ID_LENGTH = 160;
 
 const FROZEN_BASELINE = {
   id: "weekly-calibration-2026-07-24-v0.1",
@@ -115,12 +117,12 @@ function priceCardProvenance(rows) {
   const byCard = new Map();
   for (const row of rows) {
     for (const id of Array.isArray(row.priceCardIds) ? row.priceCardIds : []) {
-      if (typeof id === "string" && id.length > 0 && id.length <= 128) ids.add(id);
+      if (typeof id === "string" && id.length > 0 && id.length <= MAX_PRICE_CARD_ID_LENGTH) ids.add(id);
     }
     for (const item of Array.isArray(row.priceCardBreakdown) ? row.priceCardBreakdown : []) {
       if (typeof item?.priceCardId !== "string"
           || item.priceCardId.length === 0
-          || item.priceCardId.length > 128
+          || item.priceCardId.length > MAX_PRICE_CARD_ID_LENGTH
           || !Number.isSafeInteger(item.events)
           || item.events < 0
           || typeof item.costUsd !== "string"

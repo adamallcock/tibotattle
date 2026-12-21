@@ -1090,6 +1090,7 @@ test("macOS parity evidence rejects empty Usage rows and hidden legacy Community
     meaningfulTokenRows: 1,
     meaningfulCostRows: 1,
     meaningfulModelRows: 1,
+    offlineCatalog: true,
     priceCoverage: true,
     advancedModuleShellCount: 3,
     advancedModuleAvailableCount: 1,
@@ -1115,6 +1116,10 @@ test("macOS parity evidence rejects empty Usage rows and hidden legacy Community
   assert.deepEqual(
     classifyMacDashboardParityEvidence({ health, usage, community }),
     { status: "passed", reason: null },
+  );
+  assert.deepEqual(
+    classifyMacDashboardParityEvidence({ health, usage: { ...usage, offlineCatalog: false }, community }),
+    { status: "failed", reason: "usage" },
   );
   const accountlessHealth = { capabilities: {
     centralServiceProxy: false,

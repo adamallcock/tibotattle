@@ -1218,6 +1218,50 @@ export const UNIFIED_MODEL_EVIDENCE_JOIN =
 export const UNIFIED_MODEL_EVIDENCE_SQL =
   "CASE WHEN m.recognition = 'recognized' THEN m.model_id "
     + "WHEN mt.disposition = 'wire_token' THEN mt.token ELSE m.model_id END";
+// The local read paths' model evidence (KC-4, catalog design D-T): a
+// separate `model_evidence` column beside the unchanged `m.model_id`, so a
+// signed catalog manifest can recognise and price an in-grammar name this
+// binary does not compile. A recorded out-of-grammar declaration overrides
+// the stored dimension, which may have been recognised by an older folding
+// rule or inherited from a parent. Other wire tokens supply evidence only
+// for the shared `unknown` dimension. Rows without tokens retain their stored
+// identity. The alias `mtk` keeps clear of the chunk reader's `mt`.
+// An index without the token table or column reads `m.model_id` unchanged.
+// Consumers recognise and price `model_evidence`; any key or output they build
+// from it goes through the catalog's stored-model-key rule, so a raw token
+// never becomes a key. Upload projection never reads this column.
+const UNIFIED_MODEL_EVIDENCE_COLUMNS = Object.freeze({
+  select: "CASE WHEN mtk.disposition = 'out_of_grammar' THEN 'unknown' "
+    + "WHEN m.model_id = 'unknown' AND mtk.disposition = 'wire_token' "
+    + "THEN mtk.token ELSE m.model_id END AS model_evidence",
+  join: "LEFT JOIN model_token mtk ON mtk.id = u.model_token_id",
+});
+const UNIFIED_MODEL_EVIDENCE_FALLBACK_COLUMNS = Object.freeze({
+  select: "m.model_id AS model_evidence",
+  join: "",
+});
+const unifiedModelEvidenceByHandle = new WeakMap();
+
+/**
+ * The `{ select, join }` SQL fragments that add `model_evidence` to a usage
+ * read whose aliases are `u` = usage_event and `m` = model. Memoised per
+ * database handle; reads the schema only.
+ */
+export function unifiedModelEvidenceColumns(database) {
+  if (database === null || typeof database !== "object") {
+    throw new TypeError("database must be an open unified index handle");
+  }
+  let columns = unifiedModelEvidenceByHandle.get(database);
+  if (columns === undefined) {
+    columns = tableExists(database, "model_token")
+        && tableColumns(database, "usage_event").has("model_token_id")
+      ? UNIFIED_MODEL_EVIDENCE_COLUMNS
+      : UNIFIED_MODEL_EVIDENCE_FALLBACK_COLUMNS;
+    unifiedModelEvidenceByHandle.set(database, columns);
+  }
+  return columns;
+}
+
 const MODEL_TOKEN_EPOCH_FILE_NAME = "local-unified-index-model-token-epoch-v1";
 const MODEL_TOKEN_EPOCH_TEMP_PATTERN =
   /^\.local-unified-index-model-token-epoch-v1\.[0-9a-f]{16}\.tmp$/u;
@@ -4649,14 +4693,16 @@ export function iterateUnifiedWorkUsageFacts(database, { fromMs, toMs, accountSc
       || toMs < fromMs || !Number.isSafeInteger(accountScopeId) || accountScopeId < 0) {
     throw fixedError("local_unified_index_work_query_invalid");
   }
+  const evidence = unifiedModelEvidenceColumns(database);
   return database.prepare(`SELECT u.event_key, u.observed_at_ms, u.source_local,
     u.source_ordinal, u.source_offset, u.session_local, u.account_scope_id,
     u.tokens_in_uncached, u.tokens_in_cache_read, u.tokens_in_cache_write,
     u.tokens_out_text, u.tokens_out_reasoning, u.tokens_out_combined, u.total_input_context, u.quota_observation_id,
-    m.model_id, t.codex_speed_mode, t.api_service_tier, i.session_uuid, p.parser_version
+    m.model_id, ${evidence.select}, t.codex_speed_mode, t.api_service_tier, i.session_uuid, p.parser_version
     FROM usage_event u JOIN model m ON m.id=u.model_id JOIN tier_semantics t ON t.id=u.tier_id
     JOIN parser_version p ON p.id=u.parser_version_id
     LEFT JOIN session_identity i ON i.session_local=u.session_local
+    ${evidence.join}
     WHERE u.observed_at_ms >= ? AND u.observed_at_ms < ? AND u.account_scope_id=?
     ORDER BY u.observed_at_ms, u.event_key`).iterate(fromMs, toMs, accountScopeId);
 }

@@ -106,6 +106,10 @@ export const LOCAL_COMPANION_STATIC_FILES = Object.freeze({
     file: "localization.js",
     type: "text/javascript; charset=utf-8",
   }),
+  "/local-model-catalog.js": Object.freeze({
+    file: "local-model-catalog.js",
+    type: "text/javascript; charset=utf-8",
+  }),
   "/model-visuals.js": Object.freeze({
     file: "model-visuals.js",
     type: "text/javascript; charset=utf-8",

@@ -19,6 +19,7 @@ import {
 import { runCollectorOnce } from "./passive-collector.js";
 import {
   REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
+  cacheStampIdentity,
   readReplaySafeAccountingCache,
 } from "./replay-safe-accounting-cache.js";
 
@@ -924,6 +925,13 @@ export function createLocalCollectorRefreshRunner({
   // moment it is read. Reading it here stamps it with that moment; it is never
   // used to backfill anything earlier. Returns the covering windows.
   recordCodexSpeedBaseline = null,
+  // The signed model-catalog feed's run hook (`catalogFeed.beginRun`). Each
+  // accounting step opens one catalog run: a staged candidate catalog is
+  // rebuilt under, the reads' catalog serves every retained cache, and the
+  // candidate becomes the read catalog only when a cache built under it is
+  // durably written. Null keeps the compiled catalog throughout, exactly as
+  // before catalogs.
+  beginAccountingCatalogRun = null,
   clock = () => Date.now(),
   recentIndexWindowMs = RECENT_INDEX_WINDOW_MS,
 } = {}) {
@@ -960,6 +968,10 @@ export function createLocalCollectorRefreshRunner({
   if (recordCodexSpeedBaseline !== null
       && typeof recordCodexSpeedBaseline !== "function") {
     throw new TypeError("recordCodexSpeedBaseline must be a function or null");
+  }
+  if (beginAccountingCatalogRun !== null
+      && typeof beginAccountingCatalogRun !== "function") {
+    throw new TypeError("beginAccountingCatalogRun must be a function or null");
   }
   for (const [name, value] of Object.entries({
     stateFile,
@@ -1268,184 +1280,253 @@ export function createLocalCollectorRefreshRunner({
     if (refreshAccounting !== null
         && accountingMayRun
         && unifiedAccountingReady) {
-      // A provider quota observation does not alter replay-safe token
-      // accounting. Reuse a current cache when no rollout usage record was
-      // added, while the collector state continues to supply the fresh quota
-      // card independently.
-      const collectorWroteNoRolloutUsage =
-        result?.rolloutRecordsWritten === 0;
-      // A recent rebuild that missed its memory budget backs the FULL rebuild
-      // off: within this window we serve the retained cache rather than re-run
-      // the doomed pass on every scheduler tick and blank the surface again.
-      const withinRebuildBackoff = clock() < accountingRebuildDeferUntilMs;
-      if ((collectorWroteNoRolloutUsage || withinRebuildBackoff)
-          && signal?.aborted !== true) {
-        try {
-          const existing = await readAccountingCache({
-            ...(stateFile === null ? {} : { stateFile }),
-            now: clock,
-            sourceMode: accountingSourceMode,
-            ...(accountingSourceMode === "unified"
-              ? {
-                contextBehavior: "source_native",
-                expectedGeneration: unifiedIndex.generation,
+      // One catalog run per accounting step. Without a catalog feed nothing
+      // below changes: no catalog option reaches the cache reader or the
+      // rebuild, and both stay on the compiled catalog.
+      const catalogRun = beginAccountingCatalogRun === null
+        ? null
+        : await beginAccountingCatalogRun();
+      const catalogReadOptions = (context) => (
+        catalogRun === null ? {} : { catalogContext: context }
+      );
+      let catalogRunCommitted = false;
+      let catalogRunDeferred = false;
+      let catalogRunFailed = false;
+      let catalogRunOutcome = "not_attempted";
+      try {
+        // A provider quota observation does not alter replay-safe token
+        // accounting. Reuse a current cache when no rollout usage record was
+        // added, while the collector state continues to supply the fresh quota
+        // card independently.
+        const collectorWroteNoRolloutUsage =
+          result?.rolloutRecordsWritten === 0;
+        // A recent rebuild that missed its memory budget backs the FULL rebuild
+        // off: within this window we serve the retained cache rather than re-run
+        // the doomed pass on every scheduler tick and blank the surface again.
+        const withinRebuildBackoff = clock() < accountingRebuildDeferUntilMs;
+        // A backoff pass rebuilds nothing, so it never exercises a candidate.
+        if (withinRebuildBackoff) catalogRunDeferred = true;
+        if ((collectorWroteNoRolloutUsage || withinRebuildBackoff)
+            && signal?.aborted !== true) {
+          try {
+            const existing = await readAccountingCache({
+              ...(stateFile === null ? {} : { stateFile }),
+              now: clock,
+              sourceMode: accountingSourceMode,
+              ...(accountingSourceMode === "unified"
+                ? {
+                  contextBehavior: "source_native",
+                  expectedGeneration: unifiedIndex.generation,
+                }
+                : {}),
+              // During backoff a labelled estimate beats a blank surface, so the
+              // ordinary reuse-age gate is lifted (a valid cache then reads
+              // "available" regardless of age). Outside backoff the gate stays,
+              // so a cache older than the reuse age is not silently reused.
+              ...(withinRebuildBackoff
+                ? {}
+                : { maximumAgeMs: MAX_REUSABLE_ACCOUNTING_CACHE_AGE_MS }),
+              // The retained cache is served under the reads' catalog during
+              // backoff (it is not reused as a candidate's cache); otherwise a
+              // reusable cache is one built under the catalog this run builds
+              // under, which is the staged candidate when there is one.
+              ...catalogReadOptions(withinRebuildBackoff
+                ? catalogRun?.readContext
+                : catalogRun?.context),
+            });
+            if (signal?.aborted !== true
+                && existing?.status === "available"
+                && existing.cache?.schemaVersion
+                  === REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
+                && (accountingSourceMode !== "unified"
+                  || unifiedAccountingCacheHasZeroFallback(existing.cache))) {
+              accounting = existing.cache;
+              // No new usage -> the reused cache still covers every event, so it
+              // is exact ("reused"). Otherwise it is served only because the
+              // rebuild is backed off, so it is a deferred (possibly stale)
+              // estimate the surface labels as pending.
+              accountingRefreshStatus = collectorWroteNoRolloutUsage
+                ? "reused"
+                : "deferred";
+              // A cache already on disk under the candidate's identity (a
+              // commit whose feed write was lost) confirms the candidate.
+              if (catalogRun !== null && !withinRebuildBackoff) {
+                catalogRun.observeCacheIdentity(cacheStampIdentity(existing.cache));
               }
-              : {}),
-            // During backoff a labelled estimate beats a blank surface, so the
-            // ordinary reuse-age gate is lifted (a valid cache then reads
-            // "available" regardless of age). Outside backoff the gate stays,
-            // so a cache older than the reuse age is not silently reused.
-            ...(withinRebuildBackoff
-              ? {}
-              : { maximumAgeMs: MAX_REUSABLE_ACCOUNTING_CACHE_AGE_MS }),
-          });
-          if (signal?.aborted !== true
-              && existing?.status === "available"
-              && existing.cache?.schemaVersion
-                === REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
-              && (accountingSourceMode !== "unified"
-                || unifiedAccountingCacheHasZeroFallback(existing.cache))) {
-            accounting = existing.cache;
-            // No new usage -> the reused cache still covers every event, so it
-            // is exact ("reused"). Otherwise it is served only because the
-            // rebuild is backed off, so it is a deferred (possibly stale)
-            // estimate the surface labels as pending.
-            accountingRefreshStatus = collectorWroteNoRolloutUsage
-              ? "reused"
-              : "deferred";
+            }
+          } catch {
+            // A failed cache read is never authoritative. Rebuild below.
           }
-        } catch {
-          // A failed cache read is never authoritative. Rebuild below.
         }
-      }
-      if (accounting === null && !withinRebuildBackoff) {
-        if (accountingSourceMode === "unified" && signal?.aborted !== true) {
-          // This exact count-free marker is emitted only after the current
-          // cache has failed the authoritative reuse check and immediately
-          // before a full replay-safe rebuild. The controller can therefore
-          // grant the bounded cold-work deadline without guessing from stale
-          // presentation state or extending an ordinary cache-hit refresh.
-          // Keep it through the controller's full snapshot reload; neither
-          // boundary is itself a completion claim.
-          await onProgress?.({
-            kind: ACCOUNTING_PROGRESS_KIND,
-            status: "calculating",
-          });
-        }
-        let rebuilt = null;
-        try {
-          rebuilt = await refreshAccounting({
-            codexHome,
-            ...(stateFile === null ? {} : { stateFile }),
-            now: clock,
-            sourceMode: accountingSourceMode,
-            // The scan window bounds only the periods/timeline scan and obeys
-            // the standing rule above: extreme, never convenience-sized. The
-            // calibration corpus does not follow this window at all when the
-            // unified index is present.
-            windowDays: ACCOUNTING_SCAN_WINDOW_DAYS,
-            ...(unifiedIndexFile === null ? {} : { unifiedIndexFile }),
-            ...(accountingSourceMode === "legacy"
-                && legacyAnalysisIndexFile !== null
-              ? { indexFile: legacyAnalysisIndexFile }
-              : {}),
-            ...(accountingSourceMode === "legacy"
-                && legacyAnalysisIndexSecretFile !== null
-              ? { indexSecretFile: legacyAnalysisIndexSecretFile }
-              : {}),
-            ...(accountingSourceMode === "unified"
-              ? { expectedGeneration: unifiedIndex.generation }
-              : {}),
-            ...(accountingSourceMode === "unified"
-              ? { contextBehavior: "source_native" }
-              : {}),
-            declaredSpeedBaselines,
-            signal,
-          });
-        } catch (error) {
-          if (accountingSourceMode !== "unified"
-              || error?.name === "AbortError") {
-            throw error;
+        if (accounting === null && !withinRebuildBackoff) {
+          if (accountingSourceMode === "unified" && signal?.aborted !== true) {
+            // This exact count-free marker is emitted only after the current
+            // cache has failed the authoritative reuse check and immediately
+            // before a full replay-safe rebuild. The controller can therefore
+            // grant the bounded cold-work deadline without guessing from stale
+            // presentation state or extending an ordinary cache-hit refresh.
+            // Keep it through the controller's full snapshot reload; neither
+            // boundary is itself a completion claim.
+            await onProgress?.({
+              kind: ACCOUNTING_PROGRESS_KIND,
+              status: "calculating",
+            });
           }
-          // Resource limits are terminal refresh safety stops, not ordinary
-          // unavailable evidence. Let the controller classify the fixed code
-          // as refresh_resource_limited; swallowing it here would report a
-          // misleading successful refresh with an unavailable cache.
-          if (ACCOUNTING_RESOURCE_LIMIT_CODES.has(error?.code)
-              || ACCOUNTING_TERMINAL_FAILURE_CODES.has(error?.code)) {
-            throw error;
+          let rebuilt = null;
+          try {
+            rebuilt = await refreshAccounting({
+              codexHome,
+              ...(stateFile === null ? {} : { stateFile }),
+              now: clock,
+              sourceMode: accountingSourceMode,
+              // The scan window bounds only the periods/timeline scan and obeys
+              // the standing rule above: extreme, never convenience-sized. The
+              // calibration corpus does not follow this window at all when the
+              // unified index is present.
+              windowDays: ACCOUNTING_SCAN_WINDOW_DAYS,
+              ...(unifiedIndexFile === null ? {} : { unifiedIndexFile }),
+              ...(accountingSourceMode === "legacy"
+                  && legacyAnalysisIndexFile !== null
+                ? { indexFile: legacyAnalysisIndexFile }
+                : {}),
+              ...(accountingSourceMode === "legacy"
+                  && legacyAnalysisIndexSecretFile !== null
+                ? { indexSecretFile: legacyAnalysisIndexSecretFile }
+                : {}),
+              ...(accountingSourceMode === "unified"
+                ? { expectedGeneration: unifiedIndex.generation }
+                : {}),
+              ...(accountingSourceMode === "unified"
+                ? { contextBehavior: "source_native" }
+                : {}),
+              declaredSpeedBaselines,
+              signal,
+              // The rebuild builds and stamps under the run's catalog, retains
+              // the prior cache under the reads' catalog if it defers, and
+              // confirms the candidate synchronously right after its durable
+              // write, before this function returns.
+              ...(catalogRun === null
+                ? {}
+                : {
+                  catalogContext: catalogRun.context,
+                  retainedCatalogContext: catalogRun.readContext,
+                  onCacheWritten: catalogRun.observeCacheIdentity,
+                }),
+            });
+          } catch (error) {
+            if (accountingSourceMode !== "unified"
+                || error?.name === "AbortError") {
+              throw error;
+            }
+            // Resource limits are terminal refresh safety stops, not ordinary
+            // unavailable evidence. Let the controller classify the fixed code
+            // as refresh_resource_limited; swallowing it here would report a
+            // misleading successful refresh with an unavailable cache.
+            if (ACCOUNTING_RESOURCE_LIMIT_CODES.has(error?.code)
+                || ACCOUNTING_TERMINAL_FAILURE_CODES.has(error?.code)) {
+              throw error;
+            }
+            // Unified mode never falls back to raw logs or the old index. Keep
+            // the last cache on disk untouched and return a bounded unavailable
+            // receipt; a later complete generation can validate and reuse it.
+            accountingUnavailableCode = safeAccountingUnavailableCode(
+              error?.code,
+            );
+            // A typed rebuild failure under a staged candidate is a strike.
+            catalogRunFailed = true;
           }
-          // Unified mode never falls back to raw logs or the old index. Keep
-          // the last cache on disk untouched and return a bounded unavailable
-          // receipt; a later complete generation can validate and reuse it.
-          accountingUnavailableCode = safeAccountingUnavailableCode(
-            error?.code,
-          );
-        }
-        if (rebuilt?.status === "accounting_rebuild_deferred") {
-          // Memory-budget miss soft-failed inside the rebuild: the prior
-          // on-disk cache was retained untouched. Do NOT fail the refresh —
-          // back off the full rebuild and serve whatever valid cache is on
-          // disk so the dashboard keeps its last honest estimate instead of
-          // blanking.
-          accountingRebuildDeferUntilMs = clock()
-            + ACCOUNTING_REBUILD_BUDGET_BACKOFF_MS;
-          accountingRebuildDeferredStreak += 1;
-          accountingRebuildDeferred = {
-            reason: REFRESH_FAILURE_CODE_PATTERN.test(rebuilt.reason ?? "")
-              ? rebuilt.reason
-              : "accounting_rebuild_deferred",
-            retained: rebuilt.retained === true,
-            consecutive: accountingRebuildDeferredStreak,
-          };
-          if (rebuilt.retained === true && signal?.aborted !== true) {
-            try {
-              const existing = await readAccountingCache({
-                ...(stateFile === null ? {} : { stateFile }),
-                now: clock,
-                sourceMode: accountingSourceMode,
-                ...(accountingSourceMode === "unified"
-                  ? {
-                    contextBehavior: "source_native",
-                    expectedGeneration: unifiedIndex.generation,
-                  }
-                  : {}),
-              });
-              if (existing?.status === "available"
-                  && existing.cache?.schemaVersion
-                    === REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
-                  && (accountingSourceMode !== "unified"
-                    || unifiedAccountingCacheHasZeroFallback(existing.cache))) {
-                accounting = existing.cache;
-                accountingRefreshStatus = "deferred";
-              } else if (accountingSourceMode === "unified") {
-                accountingUnavailableCode =
-                  "accounting_unified_source_unavailable";
+          if (rebuilt?.status === "accounting_rebuild_deferred") {
+            catalogRunDeferred = true;
+            // Memory-budget miss soft-failed inside the rebuild: the prior
+            // on-disk cache was retained untouched. Do NOT fail the refresh —
+            // back off the full rebuild and serve whatever valid cache is on
+            // disk so the dashboard keeps its last honest estimate instead of
+            // blanking.
+            accountingRebuildDeferUntilMs = clock()
+              + ACCOUNTING_REBUILD_BUDGET_BACKOFF_MS;
+            accountingRebuildDeferredStreak += 1;
+            accountingRebuildDeferred = {
+              reason: REFRESH_FAILURE_CODE_PATTERN.test(rebuilt.reason ?? "")
+                ? rebuilt.reason
+                : "accounting_rebuild_deferred",
+              retained: rebuilt.retained === true,
+              consecutive: accountingRebuildDeferredStreak,
+            };
+            if (rebuilt.retained === true && signal?.aborted !== true) {
+              try {
+                const existing = await readAccountingCache({
+                  ...(stateFile === null ? {} : { stateFile }),
+                  now: clock,
+                  sourceMode: accountingSourceMode,
+                  ...(accountingSourceMode === "unified"
+                    ? {
+                      contextBehavior: "source_native",
+                      expectedGeneration: unifiedIndex.generation,
+                    }
+                    : {}),
+                  // The retained cache is the reads' cache; it never commits.
+                  ...catalogReadOptions(catalogRun?.readContext),
+                });
+                if (existing?.status === "available"
+                    && existing.cache?.schemaVersion
+                      === REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
+                    && (accountingSourceMode !== "unified"
+                      || unifiedAccountingCacheHasZeroFallback(existing.cache))) {
+                  accounting = existing.cache;
+                  accountingRefreshStatus = "deferred";
+                } else if (accountingSourceMode === "unified") {
+                  accountingUnavailableCode =
+                    "accounting_unified_source_unavailable";
+                }
+              } catch {
+                // Retained-cache read failed; the surface shows honest
+                // insufficient-evidence rather than a fabricated total.
               }
-            } catch {
-              // Retained-cache read failed; the surface shows honest
-              // insufficient-evidence rather than a fabricated total.
+            }
+          } else if (rebuilt !== null) {
+            // The rebuilt cache is on disk (even when the zero-fallback check
+            // below withholds it from this result), so the run committed: the
+            // write hook has already confirmed a candidate whose identity it
+            // carries. Observing it again is idempotent.
+            catalogRunCommitted = true;
+            if (catalogRun !== null) {
+              catalogRun.observeCacheIdentity(cacheStampIdentity(rebuilt));
+            }
+            if (accountingSourceMode === "unified"
+                && !unifiedAccountingCacheHasZeroFallback(rebuilt)) {
+              // A unified cache is authoritative only when its source receipt
+              // proves that no legacy/raw fallback was used. Do not publish a
+              // plausible-looking result when the attestation is absent or
+              // non-zero.
+              accountingUnavailableCode = "accounting_unified_source_unavailable";
+            } else {
+              accounting = rebuilt;
+            }
+            if (accounting !== null) {
+              accountingRefreshStatus = "rebuilt";
+              // A successful rebuild clears any prior budget-miss backoff and
+              // ends the deferral streak.
+              accountingRebuildDeferUntilMs = 0;
+              accountingRebuildDeferredStreak = 0;
             }
           }
-        } else if (rebuilt !== null) {
-          if (accountingSourceMode === "unified"
-              && !unifiedAccountingCacheHasZeroFallback(rebuilt)) {
-            // A unified cache is authoritative only when its source receipt
-            // proves that no legacy/raw fallback was used. Do not publish a
-            // plausible-looking result when the attestation is absent or
-            // non-zero.
-            accountingUnavailableCode = "accounting_unified_source_unavailable";
-          } else {
-            accounting = rebuilt;
-          }
-          if (accounting !== null) {
-            accountingRefreshStatus = "rebuilt";
-            // A successful rebuild clears any prior budget-miss backoff and
-            // ends the deferral streak.
-            accountingRebuildDeferUntilMs = 0;
-            accountingRebuildDeferredStreak = 0;
-          }
         }
+        catalogRunOutcome = catalogRunFailed
+          ? "failed"
+          : catalogRunCommitted
+            ? "committed"
+            : catalogRunDeferred ? "deferred" : "not_attempted";
+      } catch (error) {
+        // Aborts and resource-limit stops are not strikes against a staged
+        // candidate; any other thrown accounting failure is.
+        catalogRunOutcome = signal?.aborted === true || error?.name === "AbortError"
+          ? "aborted"
+          : ACCOUNTING_RESOURCE_LIMIT_CODES.has(error?.code)
+            ? "deferred"
+            : "failed";
+        throw error;
+      } finally {
+        if (catalogRun !== null) await catalogRun.end({ outcome: catalogRunOutcome });
       }
     }
     const notificationEvidence = publicNotificationEvidence(

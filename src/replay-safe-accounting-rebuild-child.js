@@ -8,6 +8,8 @@ import {
 } from "./replay-safe-accounting-cache.js";
 import { createIndexedCodexLogScan } from "./local-analysis-index.js";
 import { serializeLocalCollectorAccountingCache } from "./local-collector-state.js";
+import { CATALOG_MAX_PAYLOAD_BYTES } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
+import { restoreTransportedLocalCatalogContext } from "./local-catalog-context.js";
 
 // The accounting-rebuild child. refreshReplaySafeAccountingCache runs the full
 // cache build in this short-lived subprocess so the RSS budget is charged to a
@@ -58,6 +60,24 @@ const CHILD_MEASUREMENT_KEYS = Object.freeze([
   "observedRssMib",
   "ceilingRssMib",
 ]);
+// A catalog transport is a signed catalog manifest's canonical payload text
+// (at most the catalog contract's payload cap) and its SHA-256. The parent
+// verified the signature; this process re-validates the payload and rebuilds
+// the same catalog context before the build reads a single row.
+const CATALOG_TRANSPORT_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
+
+function requestCatalogTransport(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).sort().join("\0") !== "digest\0payloadText"
+      || typeof value.payloadText !== "string"
+      || Buffer.byteLength(value.payloadText, "utf8") > CATALOG_MAX_PAYLOAD_BYTES
+      || typeof value.digest !== "string"
+      || !CATALOG_TRANSPORT_DIGEST_PATTERN.test(value.digest)) {
+    throw new TypeError("rebuild request catalog is invalid");
+  }
+  return { payloadText: value.payloadText, digest: value.digest };
+}
 
 function boundedChildMeasurements(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -123,11 +143,18 @@ function parseRebuildRequest(text) {
         || Array.isArray(value.transitionResourceLimits))) {
     throw new TypeError("rebuild request transition limits are invalid");
   }
+  requestCatalogTransport(value.catalog);
   return value;
 }
 
-function buildOptionsForRequest(request, signal) {
+async function buildOptionsForRequest(request, signal) {
+  // The catalog is rebuilt before anything else is read: a transport that
+  // fails re-validation refuses the whole request with its closed code.
+  const catalogContext = await restoreTransportedLocalCatalogContext(
+    requestCatalogTransport(request.catalog),
+  );
   return {
+    catalogContext,
     codexHome: request.codexHome,
     // The parent sampled its clock ONCE and the anchor crosses as a number, so
     // the artifact's endMs/generatedAt/coveredAt stamps are exactly what the
@@ -189,7 +216,7 @@ export async function runReplaySafeAccountingRebuildChild({
       await readFile(requestPath(requestFile), "utf8"),
     );
     const cache = await buildReplaySafeAccountingCache(
-      buildOptionsForRequest(request, signal),
+      await buildOptionsForRequest(request, signal),
     );
     const payload = serializeLocalCollectorAccountingCache(cache);
     // 'wx' keeps the write honest: the parent created a fresh private work

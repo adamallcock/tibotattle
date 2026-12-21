@@ -2780,7 +2780,7 @@ test("demo data is labeled demo at the contract root and has multiple useful sec
   assert.ok(result.quality.opportunities.length > 2);
 });
 
-test("local client requests only implemented split endpoints", async () => {
+test("local client requests the split endpoints and tolerates an older catalog response", async () => {
   const calls = [];
   const client = new LocalCompanionClient({
     fetchImpl: async (url) => {
@@ -2791,15 +2791,20 @@ test("local client requests only implemented split endpoints", async () => {
           headers: { "Content-Type": "application/json" }
         });
       }
+      if (url.endsWith("/catalog")) return new Response("{}", { status: 404 });
       return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
     }
   });
-  assert.equal((await client.load()).schemaVersion, "split");
+  const result = await client.load();
+  assert.equal(result.schemaVersion, "split");
+  assert.equal(result.localModelCatalog, null);
   assert.deepEqual(calls, [
+    "/api/local/catalog",
     "/api/local/overview",
     "/api/local/gradient",
     "/api/local/weekly",
-    "/api/local/quality"
+    "/api/local/quality",
+    "/api/local/catalog"
   ]);
 });
 

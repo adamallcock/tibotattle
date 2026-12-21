@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import {
-  APP_PRICE_REGISTRY_MANIFEST,
   CODEX_SPEED_MODE_DECLARATION,
   CODEX_SPEED_MODE_OBSERVABILITY,
   DEFAULT_UNRESOLVED_SPEED_SCENARIO,
@@ -37,6 +36,11 @@ import {
 import {
   defaultLocalUnifiedIndexPath,
 } from "./local-unified-index.js";
+import {
+  COMPILED_LOCAL_CATALOG_CONTEXT,
+  LOCAL_CATALOG_MAX_PRICE_CARDS,
+  LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH,
+} from "./local-catalog-context.js";
 import {
   isAuthoritativeDashboardSnapshot,
   readAuthoritativeDashboardSnapshot,
@@ -500,8 +504,8 @@ function validWeeklyReset(row) {
       )
       || (row.priceCardIds !== undefined
         && (!Array.isArray(row.priceCardIds)
-          || row.priceCardIds.length > 32
-          || !row.priceCardIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 128)))
+          || row.priceCardIds.length > LOCAL_CATALOG_MAX_PRICE_CARDS
+          || !row.priceCardIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH)))
       || !validPriceCardProvenance(row.priceCardBreakdown)) {
     return false;
   }
@@ -511,13 +515,13 @@ function validWeeklyReset(row) {
 function validPriceCardProvenance(value) {
   return value === undefined || (
     Array.isArray(value)
-    && value.length <= 32
+    && value.length <= LOCAL_CATALOG_MAX_PRICE_CARDS
     && value.every((item) => item
       && typeof item === "object"
       && !Array.isArray(item)
       && typeof item.priceCardId === "string"
       && item.priceCardId.length > 0
-      && item.priceCardId.length <= 128
+      && item.priceCardId.length <= LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH
       && Number.isSafeInteger(item.events)
       && item.events >= 0
       && typeof item.costUsd === "string"
@@ -2346,9 +2350,25 @@ export async function buildLocalCompanionSnapshot({
   collectorProjectionReader = readLocalCollectorProjectionOffMain,
   signal = null,
   now = () => Date.now(),
+  // The read catalog (the companion's confirmed catalog context). Every cache
+  // read, projection and price in this snapshot uses this one catalog; a
+  // compiled-identity catalog leaves every input and output as before.
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
 } = {}) {
   const nowMs = now();
   if (!Number.isFinite(nowMs)) throw new TypeError("now must return a finite epoch timestamp");
+  if (catalogContext === null || typeof catalogContext !== "object"
+      || catalogContext.priceRegistry?.manifest === null
+      || typeof catalogContext.priceRegistry?.manifest !== "object"
+      || !Object.hasOwn(catalogContext, "transport")
+      || typeof catalogContext.identityKey !== "string") {
+    throw new TypeError("catalogContext must be a local catalog context");
+  }
+  // Workers receive the catalog as its transport; a compiled-identity catalog
+  // has none and adds nothing to their options.
+  const catalogReadOptions = catalogContext.transport === null
+    ? {}
+    : { catalog: catalogContext.transport };
   if (!["unified", "legacy"].includes(accountingSourceMode)) {
     throw new TypeError("accountingSourceMode must be unified or legacy");
   }
@@ -2439,6 +2459,7 @@ export async function buildLocalCompanionSnapshot({
         ...(accountingSourceMode === "unified"
           ? { contextBehavior: "source_native" }
           : {}),
+        catalogContext,
       }),
       accountingSourceMode === "legacy"
         ? inspectLocalArchiveAccountingIndex({ indexFile: archiveIndexFile })
@@ -2456,6 +2477,12 @@ export async function buildLocalCompanionSnapshot({
           nowMs,
           declaredSpeedBaselines,
           mode: unifiedProjectionMode,
+          ...(catalogContext.transport === null
+            ? {}
+            : {
+              catalog: catalogContext.transport,
+              catalogIdentityKey: catalogContext.identityKey,
+            }),
         },
         { signal, reuse: unifiedProjectionReuse },
       ),
@@ -2504,6 +2531,7 @@ export async function buildLocalCompanionSnapshot({
         sourceMode: "unified",
         contextBehavior: "source_native",
         expectedGeneration: unified.generation,
+        catalogContext,
       });
     }
   }
@@ -2567,6 +2595,7 @@ export async function buildLocalCompanionSnapshot({
         && replaySafeCache === null
         && !unifiedAvailable,
       declaredSpeedBaselines,
+      ...catalogReadOptions,
     }, { signal }),
   ]);
   // Serve-stale-labeled (2026-08-19): when the prior cache was refused ONLY
@@ -3353,8 +3382,10 @@ export async function buildLocalCompanionSnapshot({
         })),
         apiServiceTier: "standard",
         subscriptionSpeedIsSeparate: true,
-        registryVersion: APP_PRICE_REGISTRY_MANIFEST.version,
-        registryObservedAt: APP_PRICE_REGISTRY_MANIFEST.observedAt,
+        registryVersion: catalogContext.priceRegistry.manifest.version,
+        registryObservedAt: catalogContext.priceRegistry.manifest.observedAt,
+        ...(catalogContext.cacheIdentity.priceCatalogManifest === null
+          ? {} : { catalogManifest: catalogContext.cacheIdentity.priceCatalogManifest }),
         evidenceStartDate: OPENAI_PRICE_EVIDENCE_START_DATE,
         priceCardIds,
         priceCardBreakdown,
@@ -3786,8 +3817,30 @@ function desktopShellDisplayEvidence(snapshot) {
   });
 }
 
+function snapshotCatalogDigest(snapshot) {
+  return snapshot?.overview?.pricing?.catalogManifest?.digest ?? null;
+}
+
+function matchesSnapshotCatalog(snapshot, context) {
+  const stamp = context.cacheIdentity.priceCatalogManifest;
+  const pricing = snapshot?.overview?.pricing;
+  // A receipt that predates pricing fields can only belong to compiled
+  // accounting. When a pair is present it must match even on a compiled run.
+  if (pricing?.registryVersion !== undefined || pricing?.registryObservedAt !== undefined || stamp !== null) {
+    if (pricing?.registryVersion !== context.cacheIdentity.priceRegistryVersion
+        || pricing.registryObservedAt !== context.cacheIdentity.priceRegistryObservedAt) return false;
+  }
+  if (stamp === null) return pricing?.catalogManifest === undefined;
+  return pricing.catalogManifest?.digest === stamp.digest
+    && pricing.catalogManifest.version === stamp.version
+    && Object.keys(pricing.catalogManifest).length === 2;
+}
+
 export class LocalCompanionDataStore {
   #builder;
+  #catalogReader;
+  #publishedCatalog = null;
+  #lastPersistedCatalogDigest = null;
   #snapshotFile;
   #snapshotReader;
   #snapshotWriter;
@@ -3799,6 +3852,7 @@ export class LocalCompanionDataStore {
 
   constructor({
     builder = buildLocalCompanionSnapshot,
+    catalogReader = null,
     snapshotFile = null,
     snapshotReader = readAuthoritativeDashboardSnapshot,
     snapshotWriter = writeAuthoritativeDashboardSnapshot,
@@ -3806,6 +3860,10 @@ export class LocalCompanionDataStore {
     snapshotWriteIntervalMs = 60 * 60 * 1_000,
   } = {}) {
     if (typeof builder !== "function") throw new TypeError("builder must be a function");
+    if (catalogReader !== null && (typeof catalogReader?.ready !== "function"
+        || typeof catalogReader.readContext !== "function")) {
+      throw new TypeError("catalogReader must expose ready and readContext");
+    }
     if (snapshotFile !== null && typeof snapshotFile !== "string") {
       throw new TypeError("snapshotFile must be a string or null");
     }
@@ -3823,6 +3881,7 @@ export class LocalCompanionDataStore {
       throw new TypeError("snapshotWriteIntervalMs must be a positive integer");
     }
     this.#builder = builder;
+    this.#catalogReader = catalogReader;
     this.#snapshotFile = snapshotFile;
     this.#snapshotReader = snapshotReader;
     this.#snapshotWriter = snapshotWriter;
@@ -3858,7 +3917,29 @@ export class LocalCompanionDataStore {
     if (signal?.aborted === true) {
       throw fixedError("local_companion_snapshot_reload_aborted");
     }
-    const candidate = await this.#builder(builderOptions);
+    // Pin every surface of one build. A cache commit during projection
+    // invalidates it. Retry once, then keep the last complete publication
+    // if a second commit races the retry.
+    let catalog = null;
+    let candidate;
+    if (this.#catalogReader === null) {
+      candidate = await this.#builder(builderOptions);
+    } else {
+      await this.#catalogReader.ready();
+      catalog = this.#catalogReader.readContext();
+      for (let attempt = 0; ; attempt += 1) {
+        if (signal?.aborted) throw fixedError("local_companion_snapshot_reload_aborted");
+        candidate = await this.#builder({ ...builderOptions, catalogContext: catalog });
+        if (signal?.aborted) throw fixedError("local_companion_snapshot_reload_aborted");
+        const settled = this.#catalogReader.readContext();
+        if (settled.identityKey === catalog.identityKey) {
+          catalog = settled;
+          break;
+        }
+        if (attempt !== 0) throw fixedError("snapshot_invalid");
+        catalog = settled;
+      }
+    }
     // Cancellation may arrive while an off-main projection is finishing. Do
     // not publish the candidate after the controller has cancelled its run.
     if (signal?.aborted === true) {
@@ -3867,10 +3948,12 @@ export class LocalCompanionDataStore {
     if (!candidate || candidate.schemaVersion !== LOCAL_COMPANION_SCHEMA_VERSION) {
       throw fixedError("snapshot_invalid");
     }
+    if (catalog && !matchesSnapshotCatalog(candidate, catalog)) throw fixedError("snapshot_invalid");
     this.#snapshot = this.#withRetainedProjection(
       structuredClone(candidate),
       builderOptions,
     );
+    this.#publishedCatalog = catalog;
     this.#desktopShellDisplayEvidence = desktopShellDisplayEvidence(this.#snapshot);
     await this.#persistAuthoritativeSnapshot(candidate);
     // Refresh orchestration needs publication, not another deep copy of the
@@ -3894,7 +3977,12 @@ export class LocalCompanionDataStore {
         || !isAuthoritativeDashboardSnapshot(retained.snapshot)) {
       return false;
     }
+    await this.#catalogReader?.ready();
+    const catalog = this.#catalogReader?.readContext() ?? COMPILED_LOCAL_CATALOG_CONTEXT;
+    if (!matchesSnapshotCatalog(retained.snapshot, catalog)) return false;
     this.#snapshot = structuredClone(retained.snapshot);
+    this.#publishedCatalog = catalog;
+    this.#lastPersistedCatalogDigest = snapshotCatalogDigest(retained.snapshot);
     this.#desktopShellDisplayEvidence = desktopShellDisplayEvidence(this.#snapshot);
     this.#lastSnapshotPersistedAt = persistedAt;
     return true;
@@ -3910,7 +3998,10 @@ export class LocalCompanionDataStore {
       return;
     }
     if (!Number.isFinite(nowMs)) return;
-    if (this.#lastSnapshotPersistedAt !== null
+    // Catalog commits must survive an immediate restart, even when ordinary
+    // same-catalog refreshes are still inside the snapshot write interval.
+    const digest = snapshotCatalogDigest(candidate);
+    if (digest === this.#lastPersistedCatalogDigest && this.#lastSnapshotPersistedAt !== null
         && nowMs >= this.#lastSnapshotPersistedAt
         && nowMs - this.#lastSnapshotPersistedAt
           < this.#snapshotWriteIntervalMs) return;
@@ -3920,7 +4011,10 @@ export class LocalCompanionDataStore {
         snapshot: candidate,
         now: () => nowMs,
       });
-      if (written === true) this.#lastSnapshotPersistedAt = nowMs;
+      if (written === true) {
+        this.#lastSnapshotPersistedAt = nowMs;
+        this.#lastPersistedCatalogDigest = digest;
+      }
     } catch {
       // Dashboard publication is authoritative without the optional retained
       // receipt. A full disk, interrupted write, or tightened permissions may
@@ -4029,7 +4123,7 @@ export class LocalCompanionDataStore {
       return next;
     }
     const retained = this.#snapshot;
-    if (retained === null) return next;
+    if (retained === null || snapshotCatalogDigest(retained) !== snapshotCatalogDigest(next)) return next;
     let usageEvidenceRetained = false;
     for (const { path, rows, preserveIncomingKeys = [], retainSiblingKeys = [], canRetain = null }
       of PROJECTION_SURFACES) {
@@ -4131,6 +4225,15 @@ export class LocalCompanionDataStore {
   #required() {
     if (this.#snapshot === null) throw fixedError("snapshot_unavailable");
     return this.#snapshot;
+  }
+
+  // A cache commit can precede the dashboard reload. Keep secondary reads
+  // on the same prices as the visible overview until publication completes.
+  // A label-only update can be used immediately with the same accounting.
+  getPublishedCatalogContext() {
+    const current = this.#catalogReader?.readContext() ?? null;
+    return current && this.#snapshot !== null && !matchesSnapshotCatalog(this.#snapshot, current)
+      ? this.#publishedCatalog : current;
   }
 
   getOverview() {

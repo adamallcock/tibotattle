@@ -176,6 +176,33 @@ test("a price-registry-outdated cache stays fully withheld: no stale channel", a
   }
 });
 
+test("v0.19 remains available only as a validated, labeled stale cache until rebuilt", async () => {
+  const root = await fixtureRoot();
+  const stateFile = join(root, ".usage-monitor", "local-collector-state-v1.sqlite");
+  try {
+    const current = await refreshReplaySafeAccountingCache({
+      stateFile, now: () => NOW - 60 * 60_000, scan: estimatorWorthyScan(),
+    });
+    const prior = { ...structuredClone(current), schemaVersion: "local-replay-safe-accounting-v0.19" };
+    await writeLocalCollectorAccountingCache({ stateFile, cache: prior });
+    const read = await readReplaySafeAccountingCache({ stateFile });
+    assert.equal(read.errorCode, "cache_accounting_semantics_outdated");
+    assert.equal(read.cache, null);
+    assert.equal(read.staleCache.schemaVersion, prior.schemaVersion);
+    assert.deepEqual(read.staleCache.cache, prior);
+    const snapshot = await buildLocalCompanionSnapshot(snapshotOptions(root, stateFile));
+    assert.equal(snapshot.overview.accounting.staleServe?.schemaVersion, prior.schemaVersion);
+
+    prior.periods[0].events = -1;
+    await writeLocalCollectorAccountingCache({ stateFile, cache: prior });
+    const malformed = await readReplaySafeAccountingCache({ stateFile });
+    assert.equal(malformed.errorCode, "cache_invalid");
+    assert.equal(Object.hasOwn(malformed, "staleCache"), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the snapshot serves stale-labeled cost, allowance, and capacity projections instead of empty panels", async () => {
   const root = await fixtureRoot();
   const stateFile = join(root, ".usage-monitor", "local-collector-state-v1.sqlite");

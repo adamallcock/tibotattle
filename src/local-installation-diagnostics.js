@@ -245,6 +245,20 @@ export function localCompanionStatePaths(stateRoot) {
       "private",
       "codex-speed-baseline-v0.1.json",
     ),
+    // Signed model-catalog state: the held signed envelopes (confirmed,
+    // candidate, pending) and the content-free feed state. Both are owner-only
+    // and forward-only; an older app that meets newer state reads it
+    // read-only and never rewrites it.
+    catalogManifestsFile: join(
+      selected,
+      "private",
+      "catalog-manifests-v1.json",
+    ),
+    catalogFeedStateFile: join(
+      selected,
+      "private",
+      "catalog-feed-state-v1.json",
+    ),
     preparedSpoolDirectory: join(
       selected,
       "local-contribution-prepared-v0.1",

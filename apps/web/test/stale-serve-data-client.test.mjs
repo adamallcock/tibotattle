@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 
 import {
   normalizeDashboardPayload,
@@ -197,6 +198,9 @@ test("the recalculating label ships in all three dashboard languages", () => {
     "accounting.staleServe.recalculating",
     "accounting.staleServe.retrying",
     "accounting.staleServe.metricLabel",
+    "accounting.staleServe.deferred",
+    "refresh.cachedReady",
+    "refresh.checkingLocal",
   ]) {
     const localized = SUPPORTED_LOCALES.map(
       (locale) => translate(key, {}, locale),
@@ -209,4 +213,37 @@ test("the recalculating label ships in all three dashboard languages", () => {
     }
     assert.equal(new Set(localized).size, SUPPORTED_LOCALES.length, key);
   }
+});
+
+test("retained evidence claims a previous version only with explicit provenance", async () => {
+  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const start = source.indexOf("function renderStaleServeNote(");
+  const end = source.indexOf("\nfunction renderAccountingRebuildDeferral(", start);
+  assert.ok(start >= 0 && end > start);
+  let retrying = false;
+  const render = Function("setLocalizedText", "setRawText", "accountingRebuildRetrying",
+    `${source.slice(start, end)}\nreturn renderStaleServeNote;`)(
+    (element, key) => { element.key = key; },
+    (element, value) => { element.key = value; },
+    () => retrying,
+  );
+  const element = {};
+  for (const reason of [null, "current_projection_unavailable"]) {
+    render(element, true, reason);
+    assert.equal(element.key, "accounting.staleServe.lastVerified");
+  }
+  render(element, true, "local_unified_index_deferred");
+  assert.equal(element.key, "accounting.staleServe.deferred");
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.notEqual(translate(element.key, {}, locale), element.key);
+  }
+  render(element, true, "cache_accounting_semantics_outdated");
+  assert.equal(element.key, "accounting.staleServe.recalculating");
+  retrying = true;
+  render(element, true, "cache_accounting_semantics_outdated");
+  assert.equal(element.key, "accounting.staleServe.retrying");
+  render(element, true, "local_unified_index_schema_newer");
+  assert.equal(element.key, "accounting.staleServe.newerBuild");
+  render(element, false);
+  assert.equal(element.hidden, true);
 });

@@ -17,10 +17,11 @@
  */
 
 import { validPerformanceTimeZone } from "./performance-calendar.js";
+import { installLocalModelCatalog, installedLocalModelCatalog, isLocalModel, localCatalogIdentity, localModelCount, matchesLocalCatalogAccountingStamp, normalizeLocalModelCatalog } from "./local-model-catalog.js";
+import { setLocalModelLabels } from "./ui-format.js";
 
 import {
   codexCacheReasoningConfiguration,
-  REVIEWED_CODEX_MODEL_IDS,
   TELEMETRY_PLAN_TYPES,
   TELEMETRY_V11_CONTRIBUTION_SCHEMA_VERSION,
   TELEMETRY_V12_CONTRIBUTION_SCHEMA_VERSION,
@@ -2304,7 +2305,7 @@ const LOCAL_COMPONENT_KEYS = Object.freeze([
   "output_reasoning_tokens",
   "output_combined_tokens"
 ]);
-const LOCAL_MODELS = new Set([...REVIEWED_CODEX_MODEL_IDS, "unknown"]);
+const LOCAL_MODELS = Object.freeze({ has: isLocalModel });
 const LOCAL_MODEL_PRICING_STATUSES = new Set([
   "priced",
   "known_unpriced",
@@ -2313,7 +2314,6 @@ const LOCAL_MODEL_PRICING_STATUSES = new Set([
 const LOCAL_MODEL_ALLOWANCE_TRACKS = new Set(["primary", "spark", "separate"]);
 // A model can have primary history and later separate-allowance usage. Bound
 // the list by its closed identity/track vocabulary, not by a single-pool count.
-const LOCAL_MODEL_USAGE_ROW_LIMIT = LOCAL_MODELS.size * LOCAL_MODEL_ALLOWANCE_TRACKS.size;
 const LOCAL_REASONING_EFFORTS = new Set([
   "none",
   "minimal",
@@ -4593,7 +4593,7 @@ function normalizeLocalQuotaTimeline(value, maximumRows = 10_000) {
  * is a different and untrue claim.
  */
 function normalizeLocalModelUsage(rows) {
-  return array(rows).slice(0, LOCAL_MODEL_USAGE_ROW_LIMIT).flatMap((row) => {
+  return array(rows).slice(0, localModelCount() * LOCAL_MODEL_ALLOWANCE_TRACKS.size).flatMap((row) => {
     if (!LOCAL_MODELS.has(row?.model)) return [];
     const allowanceTrack = LOCAL_MODEL_ALLOWANCE_TRACKS.has(row.allowanceTrack)
       ? row.allowanceTrack
@@ -5519,6 +5519,28 @@ function normalizeStaleAccountingServe(value) {
   return { ...provenance, periods };
 }
 
+// Local catalog provenance permits up to 4,096 distinct cards with IDs of
+// 160 characters. Reject an invalid collection as a whole so a partial list
+// cannot appear to describe the complete accounting period.
+const MAX_LOCAL_PRICE_CARDS = 4096;
+const MAX_LOCAL_PRICE_CARD_ID_LENGTH = 160;
+const validLocalPriceCardId = (id) => typeof id === "string"
+  && id.length > 0 && id.length <= MAX_LOCAL_PRICE_CARD_ID_LENGTH;
+
+function normalizeLocalPriceCardIds(value) {
+  return Array.isArray(value) && value.length <= MAX_LOCAL_PRICE_CARDS
+    && value.every(validLocalPriceCardId) ? [...value] : [];
+}
+
+function normalizeLocalPriceCardBreakdown(value) {
+  if (!Array.isArray(value) || value.length > MAX_LOCAL_PRICE_CARDS
+      || !value.every((item) => item && typeof item === "object" && !Array.isArray(item)
+        && validLocalPriceCardId(item.priceCardId)
+        && Number.isSafeInteger(item.events) && item.events >= 0
+        && typeof item.costUsd === "string" && /^\d+(?:\.\d+)?$/u.test(item.costUsd))) return [];
+  return value.map(({ priceCardId, events, costUsd }) => ({ priceCardId, events, costUsd }));
+}
+
 function normalizeLocalAccounting(value = {}, {
   allowImplicitDemoProjection = false
 } = {}) {
@@ -5542,20 +5564,8 @@ function normalizeLocalAccounting(value = {}, {
     events: count(value.events, 0),
     totalTokens: count(value.totalTokens, 0),
     apiPriceEquivalentUsd: nonNegative(value.apiPriceEquivalentUsd, 0),
-    priceCardIds: array(value.priceCardIds)
-      .filter((id) => typeof id === "string" && id.length > 0)
-      .slice(0, 32),
-    priceCardBreakdown: array(value.priceCardBreakdown)
-      .flatMap((item) => (
-        typeof item?.priceCardId === "string"
-          && Number.isSafeInteger(item.events)
-          && item.events >= 0
-          && typeof item.costUsd === "string"
-          && /^\d+(?:\.\d+)?$/u.test(item.costUsd)
-          ? [{ priceCardId: item.priceCardId, events: item.events, costUsd: item.costUsd }]
-          : []
-      ))
-      .slice(0, 32),
+    priceCardIds: normalizeLocalPriceCardIds(value.priceCardIds),
+    priceCardBreakdown: normalizeLocalPriceCardBreakdown(value.priceCardBreakdown),
     quotaWeightedApiPriceEquivalentUsd: nonNegative(
       value.quotaWeightedApiPriceEquivalentUsd,
       null
@@ -5927,20 +5937,8 @@ function normalizePricing(pricing = {}) {
       && /^\d+(?:\.\d+)?$/u.test(pricing.currentPriceSensitivityTotalUsdExact)
       ? pricing.currentPriceSensitivityTotalUsdExact
       : null,
-    priceCardIds: array(pricing?.priceCardIds)
-      .filter((id) => typeof id === "string" && id.length > 0)
-      .slice(0, 32),
-    priceCardBreakdown: array(pricing?.priceCardBreakdown)
-      .flatMap((item) => (
-        typeof item?.priceCardId === "string"
-          && Number.isSafeInteger(item.events)
-          && item.events >= 0
-          && typeof item.costUsd === "string"
-          && /^\d+(?:\.\d+)?$/u.test(item.costUsd)
-          ? [{ priceCardId: item.priceCardId, events: item.events, costUsd: item.costUsd }]
-          : []
-      ))
-      .slice(0, 32),
+    priceCardIds: normalizeLocalPriceCardIds(pricing?.priceCardIds),
+    priceCardBreakdown: normalizeLocalPriceCardBreakdown(pricing?.priceCardBreakdown),
     mixedPriceCardWindows: pricing?.mixedPriceCardWindows === true,
     components: componentRows.slice(0, 12).map((row) => ({
       name: text(row?.name ?? row?.component, "Unknown"),
@@ -6244,22 +6242,10 @@ function normalizeWeeklyPopulation(envelope = {}) {
         aggregationEligibility: ["primary_conditional", "primary_scoped", "diagnostic_only"]
           .includes(row?.aggregationEligibility ?? row?.aggregation_eligibility)
           ? row.aggregationEligibility ?? row.aggregation_eligibility : null,
-        priceCardIds: array(row?.priceCardIds ?? row?.price_card_ids)
-          .filter((id) => typeof id === "string" && id.length > 0)
-          .slice(0, 32),
-        priceCardBreakdown: array(row?.priceCardBreakdown ?? row?.price_card_breakdown)
-          .flatMap((item) => {
-            if (typeof item?.priceCardId !== "string"
-                || !/^\d+(?:\.\d+)?$/u.test(item?.costUsd ?? "")
-                || !Number.isSafeInteger(item?.events)
-                || item.events < 0) return [];
-            return [{
-              priceCardId: item.priceCardId,
-              events: item.events,
-              costUsd: item.costUsd,
-            }];
-          })
-          .slice(0, 32),
+        priceCardIds: normalizeLocalPriceCardIds(row?.priceCardIds ?? row?.price_card_ids),
+        priceCardBreakdown: normalizeLocalPriceCardBreakdown(
+          row?.priceCardBreakdown ?? row?.price_card_breakdown
+        ),
       };
     });
   return {
@@ -6673,17 +6659,64 @@ export class LocalCompanionClient {
     // page. Hold a detached wrapper so every method may call
     // this.fetchImpl(...) directly.
     this.fetchImpl = (...args) => fetchImpl(...args);
+    this.loadGeneration = 0;
   }
 
   async load() {
+    const generation = ++this.loadGeneration;
     const paths = ["overview", "gradient", "weekly", "quality"];
-    const settled = await Promise.allSettled(paths.map((path) => fetchJson(this.fetchImpl, `${LOCAL_ROOT}/${path}`)));
+    // Bracket the overview with catalog reads. A cached overview can still
+    // predate both reads, so its accounting stamp is checked separately.
+    const before = await this.readCatalog();
+    const settled = await Promise.allSettled(
+      paths.map((path) => fetchJson(this.fetchImpl, `${LOCAL_ROOT}/${path}`))
+    );
     const fragments = Object.fromEntries(settled.map((result, index) => [
       paths[index],
       result.status === "fulfilled" ? result.value : null
     ]));
     if (!fragments.overview) throw new Error("The local companion did not return an overview.");
-    return normalizeDashboardPayload({}, fragments);
+    const after = await this.readCatalog();
+    if (generation !== this.loadGeneration) throw new Error("A newer dashboard load superseded this one.");
+    const legacy = before.status === "legacy" && after.status === "legacy";
+    const pricing = (fragments.overview?.overview ?? fragments.overview)?.pricing
+      ?? (fragments.overview?.overview ?? fragments.overview)?.live?.pricing;
+    const catalog = before.status === "available" && after.status === "available"
+      && localCatalogIdentity(before.catalog) === localCatalogIdentity(after.catalog)
+      && matchesLocalCatalogAccountingStamp(after.catalog, fragments.overview)
+      ? after.catalog : null;
+    if (!catalog && !(legacy && pricing?.catalogManifest == null)) {
+      throw new Error("The local catalog and accounting evidence could not be verified together.");
+    }
+    const previous = installedLocalModelCatalog();
+    installLocalModelCatalog(catalog);
+    setLocalModelLabels(catalog?.models ?? []);
+    try {
+      return { ...normalizeDashboardPayload({}, fragments), localModelCatalog: catalog };
+    } catch (error) {
+      installLocalModelCatalog(previous);
+      setLocalModelLabels(previous?.models ?? []);
+      throw error;
+    }
+  }
+
+  async readCatalog({ signal } = {}) {
+    try {
+      const boundedSignal = signal ?? (typeof globalThis.AbortSignal?.timeout === "function"
+        ? globalThis.AbortSignal.timeout(5000) : undefined);
+      const catalog = normalizeLocalModelCatalog(await fetchJson(this.fetchImpl, `${LOCAL_ROOT}/catalog`, {
+        cache: "no-store", signal: boundedSignal, headers: { "X-Usage-Monitor-Local": "1" }
+      }));
+      return catalog ? { status: "available", catalog } : { status: "unavailable", catalog: null };
+    } catch (error) {
+      // Only an absent route establishes an older companion. Network errors
+      // and malformed responses must not authorize a compiled fallback.
+      return { status: [404, 405].includes(error?.status) ? "legacy" : "unavailable", catalog: null };
+    }
+  }
+
+  async catalog(options) {
+    return (await this.readCatalog(options)).catalog;
   }
 
   modelPerformance(period = "all", { signal, endAt, speedMode = "standard", timeZone } = {}) {
