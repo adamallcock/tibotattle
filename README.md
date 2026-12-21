@@ -291,6 +291,15 @@ Choose **Update local usage** to recover names from retained Codex logs.
 Read the [release notes](release-notes/0.1.33.md) for the one-way index
 upgrade and how optional sharing handles custom model names.
 
+This checkout adds signed catalog updates for compatible desktop builds.
+The app can recognize a new Codex model, show that its price is unavailable,
+then apply a published rate or correction at the time of each event.
+The built-in catalog works offline. Stable builds check periodically even
+with sharing off. See [what the request sends](docs/reference/local-data-and-privacy.md#model-and-price-checks),
+[how to publish a catalog](docs/runbooks/2026-12-20-catalog-publication.md)
+and [how to review hosted changes](docs/runbooks/2026-12-21-hosted-catalog-activation.md).
+Existing 0.1.33 installations need a compatible app update first.
+
 TiboTattle is not a provider-authoritative billing dashboard: quota estimates
 carry explicit uncertainty, and unknown models or tiers remain explicit rather
 than silently defaulted. The maintained [current status matrix](docs/current-status.md)

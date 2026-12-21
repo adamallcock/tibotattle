@@ -1,0 +1,95 @@
+---
+title: Signed model catalog implementation and acceptance
+date: 2026-12-20
+type: plan
+status: implemented
+---
+
+# Signed model catalog implementation and acceptance
+
+Implemented from main `cec142203` on `codex/remote-model-catalog`. The
+[December review](../reviews/2026-12-20-remote-model-catalog.md) records
+the original branch map, baseline observations and known counterexamples.
+This change is local. Production signing, release evidence regeneration,
+deployments and writes to existing databases remain separate operations.
+
+## Work and acceptance
+
+1. Recover reviewed data authoring, canonical projection, history and signed
+   distribution. Reproduce all 58 models and 226 price cards of 0.1.33
+   exactly, including source order, UTC instants and registry identity.
+   Keep trust channel, executable code and plan authority out of remote data.
+2. Support reviewed Codex models, unknown to known-unpriced to priced,
+   and explicit effective-dated replacements for existing models. Test gaps,
+   overlapping cards, zero usage, cache components, fast tiers and provenance.
+   Preserve today's event-time calculation and frozen upload contracts.
+3. Transfer a verified catalog to a running desktop companion. Check offline
+   startup, periodic fetch, bounds, signatures, predecessor continuity, durable
+   adoption, interrupted refresh, cache identity, restore and rollback by
+   forward correction. Inspect the dashboard's verified names, coverage,
+   exports and freshness. Keep unreviewed names private.
+4. Pin reviewed data across hosted recognition, pricing, historical replay
+   and public display. Reconcile retained events before recognition. Compare
+   impacts privately before commit, preserve published history and guard
+   concurrent updates. Rehearse on disposable PostgreSQL, keeping source
+   results distinct from the deployed API and edge branches.
+
+## Decisions and evidence
+
+- Keep the desktop and current main changes on the requested fresh branch.
+  The serving API and edge have different source histories. Exercise the same
+  contracts separately on `codex/remote-model-catalog-api` from `2272e70e7`
+  and `codex/remote-model-catalog-edge` from `3358cc6fb`. Recheck the deployed
+  revisions before any rollout. Do not replace either service with main.
+- Prepared version 3 preserves the compiled 58 models and 226 price cards.
+  Its canonical payload occupies 564,390 of 778,240 bytes. Verification starts
+  at its pinned digest following the historical version 2. All rehearsal
+  signatures use ephemeral local keys. See the
+  [publication runbook](../runbooks/2026-12-20-catalog-publication.md).
+- The fixed-code loopback test uses the real publisher, HTTP polling, private
+  state, SQLite, an accounting child and the companion routes. Versions 3–10
+  exercise unknown, known without prices, first price, a split and a correction
+  for both new and existing models. Three one-million-token inputs cost
+  $6, $10 and $8 across the first series, and $0.60, $1 and $0.80 across the
+  second. A final display-only change preserves amounts. Boundary assertions
+  caught a per-day memoization error. Overview,
+  timeline, work reports, saved totals and the usage reader now agree.
+  Bad signatures and regressions leave the held version intact. Offline
+  restart restores the last good version. Frozen uploads stay byte-identical.
+- Hosted activation uses a private review followed by an explicit pin. Local
+  PostgreSQL 17 checks exercise both migration histories, input changes under
+  identical published totals, and stale review rejection. Compiled collection
+  and consent rules still govern what may be uploaded. A reviewed name alone
+  cannot make a previously discarded event available for historic replay.
+
+## Local acceptance on 2026-12-21
+
+The [joined rehearsal](../../test/catalog-e2e.test.js) passed with main on
+all surfaces and with the desktop using the separate API and edge checkouts.
+The [hosted runbook](../runbooks/2026-12-21-hosted-catalog-activation.md#rehearse-locally)
+lists both invocations. The same synthetic signatures and bytes went through
+immutable staging, the PostgreSQL operator, the refresh job, the public API
+and browser cache, promotion and the running companion. Twenty API reads per
+replay covered pending and settled days, rollback to the built-in table and
+re-activation. The web reader retains the service's registry identity even
+after the last signed day has been replaced.
+
+Browser checks on the synthetic nine-million-token fixture showed $8.60 with
+the new name unpriced, $14.60 with the first price and $16.80 after both
+corrections. Unpriced events decreased from five to two. Usage quantities
+stayed constant, including offline. The public site showed correction dates,
+mixed pricing and rollback state in English, Spanish and Simplified Chinese.
+Concurrent startup exposed a pre-existing race in the collector database.
+The new database is now private before the first SQL statement. The affected
+account-switch test passed 25 consecutive runs after the fix.
+
+## Remaining release work
+
+Version 3 is an unsigned candidate. Check the deployed versions, actual
+catalog store and owner-held signing history before first publication.
+The R7 source fingerprint has changed. The [protected evidence procedure](../runbooks/2026-08-19-r7-release-evidence-receipt-maintenance.md)
+requires a separate owner-authorized run using private local history.
+Signed and installed app qualification, service and website deployment,
+database changes and live readback remain outside this local rehearsal.
+Existing 0.1.33 installations need an enabling app update before they can
+use the feed. The API and edge commits are for their respective services.
