@@ -329,8 +329,8 @@ test("the checked-in inventory classifies every retained tool entry point and np
   // preparer, the credentials smoke, and the loopback/intake helpers.
   // The private GCP test journey and its focused refusal check were retired
   // on 2026-10-02 (C-SIMP, owner decision), taking two records with them.
-  assert.equal(result.records, 170);
-  assert.equal(result.candidates.length, 171);
+  assert.equal(result.records, 174);
+  assert.equal(result.candidates.length, 175);
   assert.ok(result.aliases >= 25);
 });
 
