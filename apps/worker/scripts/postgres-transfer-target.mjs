@@ -250,6 +250,7 @@ const CONTRACT_KEYS = Object.freeze([
   ["gcsBucketGeneration", "gcs_bucket_generation"],
 ]);
 const HISTORY_TABLE = "_tibotattle_migration_history";
+const CATALOG_HISTORY_TABLE = "_tibotattle_catalog_migration_history";
 const DEFAULT_STATEMENT_TIMEOUT_MILLISECONDS = 120_000;
 const DEFAULT_LOCK_TIMEOUT_MILLISECONDS = 10_000;
 const TRIGGER_POLICY_SAVEPOINT = "tibotattle_transfer_trigger_policy";
@@ -569,24 +570,27 @@ async function assertApplicationSchema(client, schema, owner) {
 }
 
 async function assertMigrationReceipts(client, schema, rootDirectory) {
-  let expected;
-  try {
-    expected = await readPostgresMigrations({ role: "primary", rootDirectory });
-  } catch {
-    fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
-  }
-  const [present] = rows(await q(client, "SELECT to_regclass($1) IS NOT NULL AS present",
-    [`${quote(schema)}.${quote(HISTORY_TABLE)}`]));
-  if (present?.present !== true) fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
-  const history = rows(await q(client, `SELECT version, name, checksum_sha256
-    FROM ${quote(schema)}.${quote(HISTORY_TABLE)} ORDER BY version`));
-  if (history.length !== expected.length) fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
-  for (let index = 0; index < expected.length; index += 1) {
-    const row = history[index];
-    const migration = expected[index];
-    if (Number(row.version) !== migration.version || row.name !== migration.name
-        || row.checksum_sha256 !== migration.sha256) {
+  for (const [series, table] of [["primary", HISTORY_TABLE], ["catalog", CATALOG_HISTORY_TABLE]]) {
+    let expected;
+    try {
+      expected = await readPostgresMigrations({ role: "primary", series, rootDirectory });
+    } catch {
       fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
+    }
+    if (expected.length === 0) fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
+    const [present] = rows(await q(client, "SELECT to_regclass($1) IS NOT NULL AS present",
+      [`${quote(schema)}.${quote(table)}`]));
+    if (present?.present !== true) fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
+    const history = rows(await q(client, `SELECT version, name, checksum_sha256
+      FROM ${quote(schema)}.${quote(table)} ORDER BY version`));
+    if (history.length !== expected.length) fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
+    for (let index = 0; index < expected.length; index += 1) {
+      const row = history[index];
+      const migration = expected[index];
+      if (Number(row.version) !== migration.version || row.name !== migration.name
+          || row.checksum_sha256 !== migration.sha256) {
+        fail("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH");
+      }
     }
   }
 }
@@ -595,8 +599,8 @@ async function assertApplicationTablesEmpty(client, schema) {
   const seededLimits = new Map(SEEDED_SINGLETONS.map(entry => [entry.table, entry.seedRows]));
   const tables = rows(await q(client, `SELECT c.relname::text AS relname
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND c.relname <> $2
-     ORDER BY c.relname`, [schema, HISTORY_TABLE]));
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND c.relname <> ALL($2::text[])
+     ORDER BY c.relname`, [schema, [HISTORY_TABLE, CATALOG_HISTORY_TABLE]]));
   for (const { relname } of tables) {
     const limit = seededLimits.get(relname) ?? 0;
     const [sample] = rows(await q(client, `SELECT count(*)::text AS n FROM (
@@ -902,6 +906,7 @@ export async function beginRun(handle, { sealedAt } = {}) {
   const runId = randomUUID();
   await withTransferTransaction(handle, "primary", async (client) => {
     if (await readOpenRun(client, "transfer_runs") !== undefined) fail("CUTOVER_RUN_EXISTS");
+    await assertMigrationReceipts(client, handle.primarySchema, state.rootDirectory);
     await assertApplicationTablesEmpty(client, handle.primarySchema);
     await q(client, `INSERT INTO ${control("transfer_runs")}
         (run_id, contract_id, seal_manifest_sha256, sealed_at, state)

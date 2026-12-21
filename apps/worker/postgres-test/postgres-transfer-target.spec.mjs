@@ -105,6 +105,7 @@ async function applyChain(pool, role, schema) {
   const result = await applyPostgresMigrations({ role, schema, pool });
   assert.equal(result.migrations.filter(migration => migration.name === CONTROL_MIGRATIONS[role]).length, 1,
     `the ${role} chain carries ${CONTROL_MIGRATIONS[role]}`);
+  await applyPostgresMigrations({ role, series: "catalog", schema, pool });
 }
 
 function stubPool(pool, rewrite) {
@@ -313,7 +314,8 @@ test("PG17 production transfer target: contract, open, roles, trigger policy, co
       assert.equal(contractColumns.rows.some(row => row.attname.startsWith("ledger_")), false);
       for (const [role, ownerPool, schema] of [["primary", ownerPrimary, PRIMARY_SCHEMA]]) {
         const tables = await ownerPool.query(`SELECT relname FROM pg_class
-          WHERE relnamespace = $1::regnamespace AND relkind IN ('r', 'p') AND relname <> '_tibotattle_migration_history'
+          WHERE relnamespace = $1::regnamespace AND relkind IN ('r', 'p')
+            AND relname NOT IN ('_tibotattle_migration_history', '_tibotattle_catalog_migration_history')
           ORDER BY 1`, [schema]);
         const seeded = new Map();
         for (const { relname } of tables.rows) {
@@ -413,6 +415,11 @@ test("PG17 production transfer target: contract, open, roles, trigger policy, co
       const root = async (name, primarySelection, extra = null, drift = false) => {
         const directory = join(temporaryDirectory, name);
         await mkdir(join(directory, "primary"), { recursive: true });
+        await mkdir(join(temporaryDirectory, "catalog-migrations", "primary"), { recursive: true });
+        for (const migration of await readPostgresMigrations({ role: "primary", series: "catalog" })) {
+          await copyFile(join(WORKER_ROOT, "postgres/catalog-migrations/primary", migration.name),
+            join(temporaryDirectory, "catalog-migrations", "primary", migration.name));
+        }
         for (const migration of primarySelection) {
           await copyFile(join(WORKER_ROOT, "postgres/migrations/primary", migration.name), join(directory, "primary", migration.name));
         }
@@ -438,6 +445,37 @@ test("PG17 production transfer target: contract, open, roles, trigger policy, co
       for (const rootDirectory of [missingInSource, missingInTarget, checksumDrift]) {
         await assert.rejects(openProductionTransferTarget({ ...target, ...openArgs, sealManifestSha256: SEAL_A, rootDirectory }),
           isCode("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH"));
+      }
+
+      // Both histories must match before their tables are excluded from the
+      // emptiness check. A missing table, missing row or changed checksum fails.
+      const catalogHistory = `"${PRIMARY_SCHEMA}"."_tibotattle_catalog_migration_history"`;
+      const checkCatalogRefused = () => assert.rejects(
+        openProductionTransferTarget({ ...target, ...openArgs, sealManifestSha256: SEAL_A }),
+        isCode("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH"));
+      await ownerPrimary.query(`ALTER TABLE ${catalogHistory} RENAME TO "_catalog_history_hidden"`);
+      try {
+        await checkCatalogRefused();
+      } finally {
+        await ownerPrimary.query(`ALTER TABLE "${PRIMARY_SCHEMA}"."_catalog_history_hidden" RENAME TO "_tibotattle_catalog_migration_history"`);
+      }
+      const lastCatalog = (await ownerPrimary.query(`SELECT version, name, checksum_sha256, applied_at::text AS applied_at
+        FROM ${catalogHistory} ORDER BY version DESC LIMIT 1`)).rows[0];
+      assert.ok(lastCatalog);
+      await ownerPrimary.query(`DELETE FROM ${catalogHistory} WHERE version = $1`, [lastCatalog.version]);
+      try {
+        await checkCatalogRefused();
+      } finally {
+        await ownerPrimary.query(`INSERT INTO ${catalogHistory} (version, name, checksum_sha256, applied_at)
+          VALUES ($1, $2, $3, $4::timestamptz)`, [lastCatalog.version, lastCatalog.name, lastCatalog.checksum_sha256, lastCatalog.applied_at]);
+      }
+      await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+        [lastCatalog.version, "0".repeat(64)]);
+      try {
+        await checkCatalogRefused();
+      } finally {
+        await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+          [lastCatalog.version, lastCatalog.checksum_sha256]);
       }
 
       await insertProbeRow(ownerPrimary);
@@ -480,11 +518,32 @@ test("PG17 production transfer target: contract, open, roles, trigger policy, co
 
       // Emptiness is re-checked at begin, after open.
       const runB = await openProductionTransferTarget({ ...target, ...openArgs, sealManifestSha256: SEAL_B });
+      const catalogHistory = `"${PRIMARY_SCHEMA}"."_tibotattle_catalog_migration_history"`;
+      const lastCatalog = (await ownerPrimary.query(`SELECT version, checksum_sha256 FROM ${catalogHistory}
+        ORDER BY version DESC LIMIT 1`)).rows[0];
+      await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+        [lastCatalog.version, "0".repeat(64)]);
+      try {
+        await assert.rejects(beginRun(runB, { sealedAt: "2026-09-24T12:00:00.000Z" }),
+          isCode("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH"));
+      } finally {
+        await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+          [lastCatalog.version, lastCatalog.checksum_sha256]);
+      }
       await insertProbeRow(ownerPrimary);
       await assert.rejects(beginRun(runB, { sealedAt: "2026-09-24T12:00:00.000Z" }),
         error => isCode("CUTOVER_TARGET_NOT_EMPTY")(error) && error.relation === PROBE_RELATION);
       await deleteProbeRows(ownerPrimary);
       const { runId: runIdB } = await beginRun(runB, { sealedAt: "2026-09-24T12:00:00.000Z" });
+      await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+        [lastCatalog.version, "0".repeat(64)]);
+      try {
+        await assert.rejects(openProductionTransferTarget({ ...target, ...openArgs, sealManifestSha256: SEAL_B }),
+          isCode("CUTOVER_TARGET_MIGRATION_RECEIPTS_MISMATCH"));
+      } finally {
+        await ownerPrimary.query(`UPDATE ${catalogHistory} SET checksum_sha256 = $2 WHERE version = $1`,
+          [lastCatalog.version, lastCatalog.checksum_sha256]);
+      }
       await advanceRun(runB, "importing");
       await withTransferTransaction(runB, "primary", client => recordCheckpoint(client, runB, checkpointWithCursor));
       assert.deepEqual(await cursors(runIdB), [{ last_key: storedCursor }]);
