@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import fsPromises, {
   chmod,
   lstat,
@@ -496,15 +496,46 @@ async function withLocalCollectorMigrationLease(options, callback) {
   }
 }
 
+// SQLite otherwise creates the file with the process umask. A concurrent
+// reader can see that mode before the first commit and refuse the database.
+// Reserve it privately, without yielding between reservation and setup.
+function reserveCollectorDatabase(stateFile) {
+  let descriptor;
+  try {
+    descriptor = openSync(stateFile,
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600);
+  } catch (error) {
+    // Another writer won the race. It owns initialization. Only validate
+    // the existing database, including its schema, in this writer.
+    if (error?.code === "EEXIST" && ownerOnlyRegularFile(lstatSync(stateFile, { bigint: true }))) {
+      return false;
+    }
+    throw error;
+  }
+  try {
+    const opened = fstatSync(descriptor, { bigint: true });
+    const current = lstatSync(stateFile, { bigint: true });
+    if (!ownerOnlyRegularFile(opened) || !ownerOnlyRegularFile(current)
+        || !sameFileIdentity(opened, current)) {
+      throw fixedError("local_collector_state_unavailable");
+    }
+    return true;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 function openDatabase(stateFile, { readOnly = false, create = false } = {}) {
   let database;
   try {
+    const initialize = create && reserveCollectorDatabase(stateFile);
     database = new DatabaseSync(stateFile, {
       readOnly,
       timeout: 5_000,
     });
     configureDatabase(database, { readOnly });
-    if (create) initializeSchema(database);
+    if (initialize) initializeSchema(database);
     validateDatabase(database);
     return database;
   } catch (error) {

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
+import { statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -73,6 +74,26 @@ async function fixture() {
     stateFile: defaultLocalCollectorStatePath(root),
   };
 }
+
+test("the accounting cache database is owner-only before SQLite runs its first statement", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const value = await fixture();
+  const exec = DatabaseSync.prototype.exec;
+  let firstMode;
+  t.mock.method(DatabaseSync.prototype, "exec", function (...args) {
+    firstMode ??= statSync(value.stateFile).mode & 0o777;
+    return exec.apply(this, args);
+  });
+  try {
+    const cache = { priceRegistryVersion: "test" };
+    await writeLocalCollectorAccountingCache({ stateFile: value.stateFile, cache });
+    assert.equal(firstMode, 0o600);
+    assert.deepEqual((await readLocalCollectorState({ stateFile: value.stateFile })).accountingCache, cache);
+  } finally {
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
 
 test("accounting caches use compact JSON while old caches and canonical collector bytes remain compatible", async () => {
   const value = await fixture();
