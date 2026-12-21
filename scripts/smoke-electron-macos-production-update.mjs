@@ -29,6 +29,7 @@ export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V5 = 'tibotattle-signed-macos-pro
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6 = 'tibotattle-signed-macos-production-update-v6';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7 = 'tibotattle-signed-macos-production-update-v7';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8 = 'tibotattle-signed-macos-production-update-v8';
+export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V9 = 'tibotattle-signed-macos-production-update-v9';
 const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v2': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V2 }),
   'tibotattle-production-electron-update-intake-v3': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V3, predecessorUserVersion: 11 }),
@@ -38,6 +39,8 @@ const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v7': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7, predecessorUserVersion: 12, checkPostRestartActivity: true }),
   'tibotattle-production-electron-update-intake-v8': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8,
     predecessorUserVersion: 12, checkPostRestartActivity: true, expectV14ModelTokenColumn: true }),
+  'tibotattle-production-electron-update-intake-v9': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V9,
+    predecessorUserVersion: 14, checkPostRestartActivity: true }),
 });
 const retainedProductionUpdateRoute = input => PRODUCTION_UPDATE_ROUTES[input.schemaVersion]?.predecessorUserVersion !== undefined;
 const ELECTRON_020 = resolveMacOSProductionUpdatePredecessor({ schemaVersion: 'tibotattle-production-electron-update-intake-v1' });
@@ -435,17 +438,17 @@ export async function waitForProductionUpdateSuccessor({ appPath, predecessorPid
   }, 180000, 'updater_relaunch', { now, sleep });
 }
 // v3's verified 026 reader admits live v11 while the successor migrates a
-// staging clone. Later predecessors use v12. Both must refuse v14 with
-// exact compatibility metadata before the current reader verifies it.
+// staging clone. V4 through v8 use v12 and must refuse v14 with exact
+// compatibility metadata. V9 reads v14 directly and checks retained rows.
 export async function readProductionUpdateSuccessorState(stateRoot, predecessorIndex, predecessorUserVersion = 11) {
-  if (![11, 12].includes(predecessorUserVersion)) fail('successor_state_schema');
+  if (![11, 12, 14].includes(predecessorUserVersion)) fail('successor_state_schema');
   let database;
   try {
     database = predecessorIndex.openLocalUnifiedIndex(join(stateRoot, 'local-unified-index-v1.sqlite'), { readOnly: true });
   } catch (error) {
     if (error?.code !== 'local_unified_index_schema_newer') throw error;
     const compatibility = error.compatibility;
-    if (compatibility?.accessMode !== 'read' || compatibility.supportedUserVersion !== predecessorUserVersion
+    if (predecessorUserVersion === 14 || compatibility?.accessMode !== 'read' || compatibility.supportedUserVersion !== predecessorUserVersion
       || compatibility.databaseUserVersion !== 14 || compatibility.formatUserVersion !== 14
       || compatibility.minimumReaderUserVersion !== 14 || compatibility.minimumWriterUserVersion !== 14
       || compatibility.requiredUserVersion !== 14) fail('successor_state_schema');
@@ -462,7 +465,10 @@ export async function readProductionUpdateSuccessorState(stateRoot, predecessorI
       fail('successor_state_schema');
     }
     if (database.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') fail('successor_state_database_integrity');
-    return null;
+    // The current predecessor already uses the current format. Its retained
+    // rows are checked against the seed, and the post-restart activity proves
+    // the successor can write without changing the retained evidence.
+    return predecessorUserVersion === 14 ? readSignedReplacementState(stateRoot) : null;
   } finally { database.close(); }
 }
 export async function waitForProductionUpdateSuccessorState({ stateRoot, predecessorIndex, predecessorUserVersion = 11, successorPid, successorFingerprint }, {

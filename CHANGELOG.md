@@ -37,6 +37,12 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+- [TiboTattle 0.1.34](./release-notes/0.1.34.md) can recognize new Codex
+  models and update API price estimates from a signed catalog. It keeps
+  working offline and shows when a price is unavailable.
+- Stable desktop builds check for updates to that catalog even with usage
+  sharing off. These checks send no usage records or device identifiers.
+
 ## [0.1.33](./release-notes/0.1.33.md) - 2026-12-20
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33) ·

@@ -156,3 +156,11 @@ Both macOS architectures use bundle version `1041` after the published
 Before allocation the repository had no v0.1.33 release, tag or earlier
 allocation of this bundle number. Packaging, signing, installation and update
 delivery each require separate evidence for the candidate.
+
+## 2026-12-21 amendment for the 0.1.34 candidate
+
+Both macOS architectures use bundle version `1042` after the published
+0.1.33 bundle `1041`. The independent provenance build is `2026122101`.
+The allocation enables candidate preparation. Signing, notarization, installed
+qualification, updater delivery and publication each require separate evidence
+for the exact candidate bytes.
