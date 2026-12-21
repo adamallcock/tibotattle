@@ -24,6 +24,30 @@ digests before planning any change. Match them to the reviewed sources.
 | Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus six catalog migrations. |
 | Website and edge | `3358cc6fb` | Use the edge integration, including the typed GCP proxy, new comparison readers and monotonic feed checks. Preserve the coordinated installer descriptor. |
 
+### Catalog first, then the optional refresh change
+
+1. Keep the history correction from [PR 343](https://github.com/adamallcock/tibotattle/pull/343).
+   Resolve duplicate occurrences before looking up a reviewed model. A name
+   or a new price cannot fill in missing effort or create another event.
+2. Compare every stored kernel and digest with the serving registry before
+   rollout. The API candidate at `264b3369d` preserves the released entries
+   through 34, includes the desktop entries 35 and 36 and uses 37 for the
+   service. Apply the matching migrations and grants. Qualify the origin,
+   jobs and public readers together, then complete the baseline replay
+   below before promoting a price change.
+3. Keep the refresh optimization separate until its performance and parity
+   checks pass on the chosen source. The local rehearsal at `6a76342c9`
+   preserves 1 through 37 and assigns the combined calculation 38. It
+   keeps both migration histories. The original experiment at `fdc4287c2`
+   and the reverse-order rehearsal at `4ac10aabb` use different identities
+   from 36 onward. Never mix those histories.
+
+If a source or stored digest differs, stop and rebuild on the actual
+history. Append any new identity and repeat the upgrade, replay and stale
+writer checks. Once a newer kernel has written a run, an older image may
+no longer write. Recover with compatible forward code. A catalog rollback
+selects earlier signed data or built-in pricing through the current code.
+
 The main-only rehearsal uses kernel 36, 78 primary migrations and five
 catalog migrations. The API's extra catalog migration covers performance
 stamps. The two database histories are distinct. The production migration
@@ -121,6 +145,48 @@ the manual `catalog-operator` job. The committed target renders its
 There must be no scheduler, trigger grant, job-level IAM binding or mounted
 secret. Never give this identity to the origin, a scheduled refresh, the
 probe or the migration job.
+
+### First deployment into an existing service
+
+Rollout preflight requires the job to exist. The infrastructure planner
+defers creating it until a bootstrap image is supplied. Use the **serving
+API checkout** for every command below. The desktop checkout has a
+different migration history.
+
+1. Run the backup audit and the read-only inventory from `apps/worker`.
+   For an otherwise current installation without the operator, expect
+   `readback --require-clean` to exit 2. Check each reason. The only new
+   resources should be the operator service account, its
+   `roles/cloudsql.client` and `roles/cloudsql.instanceUser` bindings,
+   its Cloud SQL IAM user and the deferred manual job. Investigate
+   unrelated changes before proceeding.
+2. Before any infrastructure change, obtain the authorized build of the
+   exact API commit, verify its provenance and confirm that it includes
+   `dist/catalog-manifest-ops.mjs`. The build step can run independently
+   of migration preflight. Never substitute an older service image or a
+   placeholder digest. Follow the rollout runbook for scheduling, draining
+   jobs and the maintenance window. Coordinate with other deployers since
+   infrastructure apply and rollout are separate operations.
+3. With the build's 64-digit hex digest and full source commit, review the
+   plan. The same five changes should now be executable on a first install.
+   If a previous attempt stopped part way, verify the completed resources
+   and review only the remainder. Paused triggers can have deferred resume
+   entries. Refuse unrelated changes, removals, blockers or findings.
+
+```sh
+node scripts/gcp-infra.mjs readback --require-clean --environment=production
+node scripts/gcp-infra.mjs plan --environment=production \
+  --bootstrap-image-digest="$IMAGE_DIGEST" --bootstrap-source-commit="$SOURCE_COMMIT"
+```
+
+4. Obtain approval for the reviewed plan before applying it. Recheck the
+   inventory, which must now be clean, and repeat rollout preflight before
+   migration. Older deployment tools may refuse the new job. Keep the job
+   idle until both migration histories, the grants below, the image and
+   service readback are verified. Do not undo a partial rollout by dropping
+   identities or rewriting migration history.
+
+### Verify privileges and grants
 
 Review project and inherited permissions as well as the job policy.
 Restrict [execution with overrides](https://docs.cloud.google.com/run/docs/execute/jobs)

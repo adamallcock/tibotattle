@@ -10,8 +10,8 @@ status: implemented
 Implemented from main `cec142203` on `codex/remote-model-catalog`. The
 [December review](../reviews/2026-12-20-remote-model-catalog.md) records
 the original branch map, baseline observations and known counterexamples.
-This change is local. Production signing, release evidence regeneration,
-deployments and writes to existing databases remain separate operations.
+This change is local. Production signing, deployment and changes to live
+databases remain separate operations.
 
 ## Work and acceptance
 
@@ -118,12 +118,42 @@ and quit cleanly. The extracted application files also passed the joined
 rehearsal under Electron's Node runtime using a separate test harness.
 The development channel keeps automatic catalog checks disabled.
 
+## Release qualification on 2026-12-21
+
+The [0.1.34 candidate](../../release-notes/0.1.34.md) keeps the format-14
+index introduced in 0.1.33. The four published predecessor installers
+matched the release manifest. Both Mac images also matched their updater
+archives at the application archive level. With synthetic history created
+by each predecessor's own JavaScript, the new reader preserved the model
+token IDs, quota history and opt-out state. New activity added one event
+and repeating the scan added none. These were archive checks on a Mac.
+
+Use the [catalog-first order](../runbooks/2026-12-21-hosted-catalog-activation.md#catalog-first-then-the-optional-refresh-change).
+One local PostgreSQL 17 database accepted the service from `2272e70e7`,
+the catalog service from `264b3369d` and the combined refresh from
+`6a76342c9`, in that order. Replaying the same version 5 after changing
+the calculation left the public days, contribution versions and archived
+inputs unchanged. Both prior writers refused to regress. A rollback after
+version 10 kept the unchanged built-in day distinct from the two days
+priced by signed catalogs. Re-activation restored the expected costs.
+The optional refresh still needs independent performance qualification.
+
+The owner-authorized [R7 replay](../runbooks/2026-08-19-r7-release-evidence-receipt-maintenance.md)
+regenerated all ten receipts locally on Node 24.14.0 and 26.2.0. Both
+runtime checks passed against the candidate source. Repeated projections
+matched within each workload and runtime. The decision on each runtime
+remains `release_open` with 19 unresolved bounds, as in
+[0.1.33](../receipts/2026-12-20-v0-1-33-release-publication.md).
+Fresh receipts do not resolve those resource decisions. Recheck freshness
+on the exact release commit and regenerate if the workload changes.
+
 ## Remaining release work
 
 Version 3 is an unsigned candidate. Check the deployed versions, actual
 catalog store and owner-held signing history before first publication.
-The R7 source fingerprint has changed. The [protected evidence procedure](../runbooks/2026-08-19-r7-release-evidence-receipt-maintenance.md)
-requires a separate owner-authorized run using private local history.
+The first production inventory check on December 21 found four existing
+jobs on the origin image. The manual catalog job, its service account,
+two project grants and the Cloud SQL user still needed provisioning.
 Signed and installed app qualification, service and website deployment,
 database changes and live readback remain outside this local rehearsal.
 Existing 0.1.33 installations need an enabling app update before they can
