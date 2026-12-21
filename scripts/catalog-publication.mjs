@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { DEPLOYMENT_ENDPOINTS } from "../config/deployment-endpoints.js";
 import {
-  CATALOG_MAX_VERSION, canonicalCatalogPayloadText, verifyCatalogEnvelope,
+  CATALOG_MAX_PAYLOAD_BYTES, CATALOG_MAX_VERSION, canonicalCatalogPayloadText, verifyCatalogEnvelope,
 } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
 import { NODE_CATALOG_CRYPTO } from "../src/platform/catalog-manifest-crypto.js";
 import { syncDirectory } from "../src/platform/owner-only-filesystem.js";
@@ -186,10 +186,15 @@ async function repository(context, publishedOnly = false) {
   return { published, verified, source };
 }
 
+function payloadCapacity(bytes) {
+  return { payloadLimitBytes: CATALOG_MAX_PAYLOAD_BYTES, remainingPayloadBytes: CATALOG_MAX_PAYLOAD_BYTES - bytes };
+}
+
 function receipt(mode, verified, extra = {}) {
   return {
     status: "ok", mode, ...extra, signedHighest: verified.signedHighest, latestVersion: verified.latestVersion,
     pending: [...verified.pending], unpublishedChanges: verified.unpublishedChanges,
+    ...payloadCapacity(verified.versions.at(-1).payloadBytes),
     versions: verified.versions.map(({ version, digest, payloadBytes, keyId }) => ({ version, digest, payloadBytes, keyId })),
   };
 }
@@ -428,7 +433,8 @@ async function runPreview(context, args) {
     await verifyPublishedCatalog(snapshot, { catalogTrust: context.trust, projectNext: (r, p) => project(source, r, p) });
   }
   const result = await writeNew(args.out, text, "--out");
-  return { status: "ok", mode: "preview", digest: sha(text), bytes: Buffer.byteLength(text), size: result.size };
+  return { status: "ok", mode: "preview", digest: sha(text), bytes: Buffer.byteLength(text), size: result.size,
+    ...payloadCapacity(result.size) };
 }
 
 async function runVerifyLive(context) {
