@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import {
   mkdtemp,
   mkdir,
+  readFile,
+  readdir,
   rm,
   symlink,
   writeFile,
@@ -15,6 +17,7 @@ import {
   ARCHITECTURE_BOUNDARY_CATEGORIES,
   CURRENT_ARCHITECTURE_BOUNDARY_BASELINE,
   RETIRED_PRODUCTION_SOURCE_PATHS,
+  REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS,
   RETIRED_PRODUCTION_TREE_PATHS,
   checkArchitectureBoundaries,
   formatArchitectureBoundaryReport,
@@ -784,6 +787,184 @@ test("owned root source may consume an allowed workspace package through its bar
       );
     },
   );
+});
+
+test("owned root source may consume an exact reviewed subpath the package exports map declares, and nothing else under it", async () => {
+  const exportsMap = {
+    ".": "./index.js",
+    "./catalog-manifest": {
+      types: "./catalog-manifest.d.ts",
+      import: "./src/catalog-manifest.js",
+      default: "./src/catalog-manifest.js",
+    },
+    "./lib/*": "./src/lib/*.js",
+    "./escape": "./../outside.js",
+  };
+  const tree = {
+    "packages/telemetry-contract/index.js": "export const publicValue = true;",
+    "packages/telemetry-contract/package.json": JSON.stringify({
+      name: "@fixture/telemetry-contract",
+      exports: exportsMap,
+    }),
+    "packages/telemetry-contract/src/catalog-manifest.js": "export const catalogValue = true;",
+    "packages/telemetry-contract/src/private.js": "export const privateValue = true;",
+    "packages/telemetry-contract/src/lib/private.js": "export const libValue = true;",
+    "packages/outside.js": "export const outsideValue = true;",
+  };
+  await withFixtureTree(
+    {
+      ...tree,
+      "src/providers/codex/client.js": [
+        'import { publicValue } from "@fixture/telemetry-contract";',
+        'import { catalogValue } from "@fixture/telemetry-contract/catalog-manifest";',
+      ].join("\n"),
+    },
+    async (rootDirectory) => {
+      const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+      assert.equal(result.ok, true, formatArchitectureBoundaryReport(result));
+    },
+  );
+  await withFixtureTree(
+    {
+      ...tree,
+      "src/providers/codex/client.js": [
+        'import { catalogValue } from "@fixture/telemetry-contract/src/catalog-manifest.js";',
+        'import { privateValue } from "@fixture/telemetry-contract/src/private.js";',
+        'import { libValue } from "@fixture/telemetry-contract/lib/private";',
+        'import { outsideValue } from "@fixture/telemetry-contract/escape";',
+      ].join("\n"),
+    },
+    async (rootDirectory) => {
+      const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+      assert.equal(result.ok, false);
+      assert.deepEqual(
+        result.violations.map(({ category, specifier }) => ({ category, specifier })),
+        [
+          "@fixture/telemetry-contract/src/catalog-manifest.js",
+          "@fixture/telemetry-contract/src/private.js",
+          "@fixture/telemetry-contract/lib/private",
+          "@fixture/telemetry-contract/escape",
+        ].map((specifier) => ({ category: "workspace_package_public_api", specifier })),
+        "a deep path to a reviewed target, an undeclared path, a pattern export and a target outside the package stay private",
+      );
+    },
+  );
+});
+
+test("a package.json exports declaration alone never makes a workspace package subpath public", async () => {
+  await withFixtureTree(
+    {
+      "packages/telemetry-contract/index.js": "export const publicValue = true;",
+      "packages/telemetry-contract/package.json": JSON.stringify({
+        name: "@fixture/telemetry-contract",
+        exports: {
+          ".": "./index.js",
+          // Declared, literal and inside the package, but not in the reviewed ledger.
+          "./catalog": "./src/catalog.js",
+          // A reviewed key re-pointed at a target the ledger does not name.
+          "./catalog-manifest-keys": "./src/private.js",
+          // A reviewed key and target whose conditions disagree: Node takes the
+          // first matching key ("node"), so the reviewed target is not what loads.
+          "./catalog-manifest": {
+            node: "./src/private.js",
+            import: "./src/catalog-manifest.js",
+            default: "./src/catalog-manifest.js",
+          },
+        },
+      }),
+      "packages/telemetry-contract/src/catalog.js": "export const catalogValue = true;",
+      "packages/telemetry-contract/src/private.js": "export const privateValue = true;",
+      "packages/telemetry-contract/src/catalog-manifest.js": "export const manifestValue = true;",
+      "packages/quota-analysis/index.js": "export const quotaValue = true;",
+      "packages/quota-analysis/package.json": JSON.stringify({
+        name: "@fixture/quota-analysis",
+        exports: {
+          ".": "./index.js",
+          // A reviewed key and target shape declared by a package the ledger does not name.
+          "./catalog-manifest": "./src/catalog-manifest.js",
+        },
+      }),
+      "packages/quota-analysis/src/catalog-manifest.js": "export const otherValue = true;",
+      "src/providers/codex/client.js": [
+        'import { catalogValue } from "@fixture/telemetry-contract/catalog";',
+        'import { privateValue } from "@fixture/telemetry-contract/catalog-manifest-keys";',
+        'import { manifestValue } from "@fixture/telemetry-contract/catalog-manifest";',
+        'import { otherValue } from "@fixture/quota-analysis/catalog-manifest";',
+      ].join("\n"),
+    },
+    async (rootDirectory) => {
+      const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+      assert.equal(result.ok, false);
+      assert.deepEqual(
+        result.violations.map(({ category, specifier, target }) => ({ category, specifier, target })),
+        [
+          {
+            specifier: "@fixture/telemetry-contract/catalog",
+            target: "packages/telemetry-contract/src/catalog.js",
+          },
+          {
+            specifier: "@fixture/telemetry-contract/catalog-manifest-keys",
+            target: "packages/telemetry-contract/src/private.js",
+          },
+          {
+            // Ambiguous declarations are never recorded, so the import cannot
+            // resolve to the reviewed target and stays a violation.
+            specifier: "@fixture/telemetry-contract/catalog-manifest",
+            target: "packages/telemetry-contract/catalog-manifest",
+          },
+          {
+            specifier: "@fixture/quota-analysis/catalog-manifest",
+            target: "packages/quota-analysis/src/catalog-manifest.js",
+          },
+        ].map((violation) => ({ category: "workspace_package_public_api", ...violation })),
+        "only the reviewed ledger, with one unambiguous declared target agreeing, makes a subpath public",
+      );
+    },
+  );
+});
+
+test("the reviewed workspace subpath ledger is exact and matches the live package exports maps", async () => {
+  assert.ok(Object.isFrozen(REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS));
+  const ledger = REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS.map((entry) => {
+    assert.ok(Object.isFrozen(entry));
+    assert.deepEqual(Object.keys(entry).sort(), ["exportKey", "packageDirectory", "rationale", "target"]);
+    assert.match(entry.packageDirectory, /^packages\/[a-z0-9-]+$/u);
+    assert.match(entry.exportKey, /^\.\/[A-Za-z0-9][A-Za-z0-9._-]*$/u, "a literal key, never a pattern");
+    assert.ok(entry.target.startsWith(`${entry.packageDirectory}/`), "the target stays inside its package");
+    assert.ok(entry.rationale.length > 0);
+    return `${entry.packageDirectory} ${entry.exportKey} ${entry.target}`;
+  });
+  assert.equal(new Set(ledger).size, ledger.length, "no duplicate ledger entries");
+
+  const declared = [];
+  for (const container of ["apps", "packages", "tools"]) {
+    for (const entry of await readdir(join(REPOSITORY_ROOT, container), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      let manifest;
+      try {
+        manifest = JSON.parse(await readFile(join(REPOSITORY_ROOT, container, entry.name, "package.json"), "utf8"));
+      } catch (error) {
+        if (error?.code === "ENOENT") continue;
+        throw error;
+      }
+      const exportsMap = manifest.exports;
+      if (!exportsMap || typeof exportsMap !== "object" || Array.isArray(exportsMap)) continue;
+      for (const [key, value] of Object.entries(exportsMap)) {
+        if (key === ".") continue;
+        const target = typeof value === "string" ? value : value?.import ?? value?.default;
+        assert.equal(typeof target, "string", `${container}/${entry.name} ${key} has a single target`);
+        declared.push(`${container}/${entry.name} ${key} ${join(container, entry.name, target.replace(/^\.\//u, ""))}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    declared.sort(),
+    [...ledger].sort(),
+    "every declared workspace subpath export is reviewed in the ledger, and every ledger entry is declared",
+  );
+  for (const entry of REVIEWED_WORKSPACE_PACKAGE_SUBPATH_EXPORTS) {
+    await readFile(join(REPOSITORY_ROOT, entry.target), "utf8");
+  }
 });
 
 test("retired production paths must stay absent", async () => {
