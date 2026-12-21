@@ -3200,7 +3200,8 @@
         "scripts/catalog-publication.mjs",
         "test/catalog-source.test.js",
         "test/web-release-lane.test.js",
-        "test/catalog-publication.test.js"
+        "test/catalog-publication.test.js",
+        "test/helpers/catalog-baseline.js"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "config/catalog/README.md",

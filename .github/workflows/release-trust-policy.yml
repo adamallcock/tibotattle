@@ -14,7 +14,9 @@ on:
       - "src/platform/**"
       - "packages/accounting/**"
       - "packages/telemetry-contract/**"
-      - "test/helpers/catalog-baseline.js"
+      - "test/helpers/catalog-*.js"
+      - "test/tool-inventory.test.js"
+      - "tools/tool-inventory.json"
       - "test/catalog-source.test.js"
       - "test/catalog-publication.test.js"
       - "release-notes/**"
@@ -60,7 +62,9 @@ on:
       - "src/platform/**"
       - "packages/accounting/**"
       - "packages/telemetry-contract/**"
-      - "test/helpers/catalog-baseline.js"
+      - "test/helpers/catalog-*.js"
+      - "test/tool-inventory.test.js"
+      - "tools/tool-inventory.json"
       - "test/catalog-source.test.js"
       - "test/catalog-publication.test.js"
       - "release-notes/**"
@@ -140,6 +144,9 @@ jobs:
 
       - name: Test future-release Mac qualification admission
         run: node --test test/electron-macos-qualification-identity.test.mjs
+
+      - name: Check the catalog tooling inventory
+        run: node --test test/tool-inventory.test.js
 
       - name: Verify catalog data and publication contracts
         run: |

@@ -91,7 +91,9 @@ function assertCatalogWorkflow(workflow) {
     "src/platform/**",
     "packages/accounting/**",
     "packages/telemetry-contract/**",
-    "test/helpers/catalog-baseline.js",
+    "test/tool-inventory.test.js",
+    "tools/tool-inventory.json",
+    "test/helpers/catalog-*.js",
     "test/catalog-source.test.js",
     "test/catalog-publication.test.js"
   ]) {
@@ -107,6 +109,7 @@ function assertCatalogWorkflow(workflow) {
   const catalog = steps.filter(step => step.startsWith(" Verify catalog data and publication contracts"));
   assert.equal(catalog.length, 1, "one catalog verification step is required");
   assert.ok(install >= 0 && steps.indexOf(catalog[0]) > install, "install precedes catalog verification");
+  assert.equal(steps[steps.indexOf(catalog[0]) - 1].trim(), "Check the catalog tooling inventory\n        run: node --test test/tool-inventory.test.js");
   assert.equal(catalog[0].trim(), `Verify catalog data and publication contracts
         run: |
           npm run catalog:check
@@ -118,6 +121,7 @@ test("catalog data and publication changes run the locked read-only checks", asy
   const workflow = await readFile(new URL("../.github/workflows/release-trust-policy.yml", import.meta.url), "utf8");
   assertCatalogWorkflow(workflow);
   for (const mutate of [
+    value => value.replace("node --test test/tool-inventory.test.js", "node --test test/tool-inventory.test.js || true"),
     value => value.replace('- "config/catalog/**"', '- "config/other/**"'),
     value => value.replace("npm run catalog:check", "npm run catalog:check || true"),
     value => value.replace("test/catalog-publication.test.js\n", "test/other.test.js\n"),
