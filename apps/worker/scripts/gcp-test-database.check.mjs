@@ -23,12 +23,13 @@ import {
   ensureSchema,
   GCP_TEST_DATABASE_GRANT_CODE_PREFIX,
   grantRuntimePrivileges,
+  inspectRuntimePrivileges,
   JobError,
 } from "./gcp-test-database.mjs";
 
 const SCRIPTS_ROOT = dirname(fileURLToPath(import.meta.url));
 
-test("the active GCP qualification context includes exactly the current primary chain and refuses stale or future tails", async () => {
+test("the GCP qualification context checks both migration series and refuses stale or future tails", async () => {
   const root = await mkdtemp(join(tmpdir(), "gcp-test-context-check-"));
   const builder = join(SCRIPTS_ROOT, "gcp-test-build-context.mjs");
   const sourceMigrations = join(SCRIPTS_ROOT, "../postgres/migrations/primary");
@@ -52,6 +53,20 @@ test("the active GCP qualification context includes exactly the current primary 
       assert.deepEqual(await readFile(join(migrationRoot, "primary", name)),
         await readFile(join(sourceMigrations, name)), `${name} is copied without modification`);
     }
+    assert.equal(receipt.catalogMigrations, 6);
+    const catalogRoot = join(output, "apps/worker/postgres/catalog-migrations");
+    const sourceCatalog = join(SCRIPTS_ROOT, "../postgres/catalog-migrations/primary");
+    const catalogNames = (await readdir(sourceCatalog)).sort();
+    assert.deepEqual((await readdir(join(output, "apps/worker/postgres"))).sort(), ["catalog-migrations", "migrations"]);
+    assert.deepEqual(await readdir(catalogRoot), ["primary"]);
+    assert.equal(catalogNames.length, 6);
+    assert.equal(catalogNames.at(-1), "0006_performance_catalog_stamp.sql");
+    assert.deepEqual((await readdir(join(catalogRoot, "primary"))).sort(), catalogNames);
+    for (const name of catalogNames) {
+      assert.deepEqual(await readFile(join(catalogRoot, "primary", name)), await readFile(join(sourceCatalog, name)));
+    }
+    const dockerfile = await readFile(join(output, "apps/worker/gcp-test/Dockerfile"), "utf8");
+    assert.ok(dockerfile.includes("COPY apps/worker/postgres/catalog-migrations ./apps/worker/postgres/catalog-migrations"));
     const copiedBuilder = join(output, "apps/worker/scripts/gcp-test-build-context.mjs");
     await cp(builder, copiedBuilder);
     const checked = invoke(copiedBuilder, ["--check"]);
@@ -61,11 +76,19 @@ test("the active GCP qualification context includes exactly the current primary 
     assert.equal(overwrite.status, 1);
     assert.equal(JSON.parse(overwrite.stderr).code, "GCP_TEST_CONTEXT_OUTPUT_EXISTS");
 
-    for (const variant of ["prefix73", "prefix79", "wrong-tail", "future81"]) {
+    for (const variant of ["prefix73", "prefix79", "wrong-tail", "future81",
+      "catalog-prefix", "catalog-tail", "catalog-future"]) {
       const fixture = join(root, variant);
       await cp(output, fixture, { recursive: true });
       const primary = join(fixture, "apps/worker/postgres/migrations/primary");
-      if (variant.startsWith("prefix")) {
+      const catalog = join(fixture, "apps/worker/postgres/catalog-migrations/primary");
+      if (variant === "catalog-prefix") {
+        await rm(join(catalog, catalogNames.at(-1)));
+      } else if (variant === "catalog-tail") {
+        await rename(join(catalog, catalogNames.at(-1)), join(catalog, "0006_unexpected.sql"));
+      } else if (variant === "catalog-future") {
+        await writeFile(join(catalog, "0007_unexpected.sql"), "SELECT 1;\n", { flag: "wx" });
+      } else if (variant.startsWith("prefix")) {
         for (const name of names.slice(Number(variant.slice("prefix".length)))) {
           await rm(join(primary, name));
         }
@@ -136,6 +159,74 @@ function injectedClient({ role = "primary", posture = {}, extra = [], failOn = (
 }
 
 const refusedWith = (code) => (error) => error instanceof JobError && error.code === code;
+
+const qualificationManifest = Object.freeze({
+  roles: { primary: [{ version: 1, name: "0001_primary.sql", sha256: "a".repeat(64) }] },
+  catalog: [{ version: 1, name: "0001_catalog.sql", sha256: "b".repeat(64) }],
+  sha256: "c".repeat(64), catalogSha256: "d".repeat(64),
+});
+const qualificationPrivileges = Object.freeze({
+  schema_exists: true, data_table_exists: true, schema_usage: true, schema_create: false,
+  data_select: true, data_insert: true, data_update: true, data_delete: true,
+  history_select: true, history_insert: false, history_update: false, history_delete: false,
+  history_extra: false, history_columns_closed: true, catalog_history_exists: true, catalog_history_select: true,
+  catalog_history_write: false, catalog_history_columns_closed: true,
+});
+
+function qualificationPool({ primary, catalog, privileges = qualificationPrivileges, failure } = {}) {
+  const receipt = (entry) => ({ version: entry.version, name: entry.name, checksum_sha256: entry.sha256 });
+  const statements = [];
+  return { statements, async query(sql, params) {
+    statements.push({ sql, params });
+    if (failure && sql.includes(failure)) throw new Error("synthetic driver detail");
+    if (sql.includes("has_schema_privilege")) return { rows: [privileges] };
+    if (sql.includes("_tibotattle_catalog_migration_history")) {
+      return { rows: catalog ?? qualificationManifest.catalog.map(receipt) };
+    }
+    if (sql.includes("_tibotattle_migration_history")) {
+      return { rows: primary ?? qualificationManifest.roles.primary.map(receipt) };
+    }
+    throw new Error("unexpected query");
+  } };
+}
+
+test("qualification checks both exact migration receipts and read-only history privileges", async () => {
+  const pool = qualificationPool();
+  const result = await inspectRuntimePrivileges(pool, PRIMARY, RUNTIME, qualificationManifest);
+  assert.equal(result.migrations.applied, 1);
+  assert.equal(result.migrations.catalog.applied, 1);
+  assert.equal(result.privileges.catalogMigrationTable.select, true);
+  assert.equal(result.privileges.catalogMigrationTable.write, false);
+  assert.ok(pool.statements[2].params.includes(`${PRIMARY.schema}._tibotattle_catalog_migration_history`));
+  for (const series of ["primary", "catalog"]) {
+    for (const bad of [[], [{ version: 1, name: "changed", checksum_sha256: "0".repeat(64) }],
+      [{ version: 1, name: "0001_catalog.sql", checksum_sha256: "0".repeat(64) }]]) {
+      await assert.rejects(inspectRuntimePrivileges(qualificationPool({ [series]: bad }), PRIMARY, RUNTIME,
+        qualificationManifest), refusedWith("PRIMARY_MIGRATION_METADATA_MISMATCH"), series);
+    }
+  }
+  await assert.rejects(inspectRuntimePrivileges(qualificationPool({ failure: "_tibotattle_catalog_migration_history" }),
+    PRIMARY, RUNTIME, qualificationManifest), refusedWith("PRIMARY_MIGRATION_METADATA_UNAVAILABLE"));
+  await assert.rejects(inspectRuntimePrivileges(qualificationPool(), PRIMARY, RUNTIME,
+    { ...qualificationManifest, catalog: [] }), refusedWith("PRIMARY_MIGRATION_METADATA_MISMATCH"));
+  for (const [field, value] of Object.entries({
+    schema_create: true, data_insert: false, history_select: false, history_insert: true,
+    history_update: true, history_delete: true, history_extra: true,
+    history_columns_closed: false, catalog_history_select: false, catalog_history_write: true,
+    catalog_history_columns_closed: false,
+  })) {
+    const privileges = { ...qualificationPrivileges, [field]: value };
+    await assert.rejects(inspectRuntimePrivileges(qualificationPool({ privileges }), PRIMARY, RUNTIME,
+      qualificationManifest), refusedWith("PRIMARY_RUNTIME_PRIVILEGES_INVALID"), field);
+  }
+  for (const field of ["catalog_history_exists", "catalog_history_select", "catalog_history_write", "history_extra",
+    "history_columns_closed", "catalog_history_columns_closed"]) {
+    const privileges = { ...qualificationPrivileges };
+    delete privileges[field];
+    await assert.rejects(inspectRuntimePrivileges(qualificationPool({ privileges }), PRIMARY, RUNTIME,
+      qualificationManifest), refusedWith("PRIMARY_SCHEMA_UNAVAILABLE"), field);
+  }
+});
 
 test("importing the job runs nothing; it applies the shared policy under its own code family", () => {
   assert.equal(GCP_TEST_DATABASE_GRANT_CODE_PREFIX, "");

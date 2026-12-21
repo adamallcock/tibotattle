@@ -92,13 +92,16 @@ export const GCP_FASTPATH_SEED = Object.freeze({
   }),
   migrationPaths: Object.freeze([
     "apps/worker/postgres/migrations",
+    "apps/worker/postgres/catalog-migrations",
     "apps/worker/cloud-run/postgres-migrations.mjs",
+    "apps/worker/cloud-run/postgres-runtime-grants.mjs",
+    "apps/worker/cloud-run/test-migrations.mjs",
     "apps/worker/scripts/postgres-migrations.mjs",
   ]),
-  // Not a stage, but it decides whether the ingestion-journal stage accepts
-  // the cloud target, so it too must equal the deployed commit's.
+  // Shared target and transfer guards must also match the deployed commit.
   supportPaths: Object.freeze([
     "apps/worker/scripts/gcp-fastpath-cloud-target.mjs",
+    "apps/worker/scripts/postgres-transfer-target.mjs",
   ]),
   // A --sealed-corpus seed also runs these, so they too must equal the commit.
   sealedCorpusPaths: Object.freeze([
@@ -363,13 +366,48 @@ const READBACK_TABLES = Object.freeze([
   "analytics_v2_published_daily",
 ]);
 
-/** Read-only counts as the runtime IAM user: proves its grants, not the migrator's. */
+async function runtimeMigrationHistory(client, schema, series, table, expected) {
+  const relation = `"${schema}"."${table}"`;
+  const { rows: [access] } = await client.query(`SELECT
+      has_schema_privilege(current_user, $1, 'CREATE') AS schema_create,
+      has_table_privilege(current_user, to_regclass($2), 'SELECT') AS readable,
+      has_table_privilege(current_user, to_regclass($2), 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+        OR has_any_column_privilege(current_user, to_regclass($2), 'INSERT,UPDATE,REFERENCES') AS writable`,
+  [schema, relation]);
+  if (access?.schema_create !== false || access.readable !== true || access.writable !== false) {
+    fail("GCP_FASTPATH_SEED_RUNTIME_HISTORY_ACCESS_INVALID", series);
+  }
+  const { rows } = await client.query(`SELECT version, name, checksum_sha256 FROM ${relation}
+    ORDER BY version LIMIT $1`, [expected.length + 1]);
+  if (!expected.length || rows.length !== expected.length || expected.some((entry, index) =>
+    rows[index]?.version !== entry.version || rows[index]?.name !== entry.name
+    || rows[index]?.checksum_sha256 !== entry.sha256)) {
+    fail("GCP_FASTPATH_SEED_MIGRATION_HISTORY_MISMATCH", series);
+  }
+  return Object.freeze({ applied: rows.length, latest: rows.at(-1).version });
+}
+
+/** Require both histories and read the counts as the runtime IAM user. */
 export async function readBackAsRuntime(schema, { createPool = createGcpFastpathPool, measInstance } = {}) {
+  const prefix = GCP_FASTPATH_SEED.targetPrefix;
+  if (typeof schema !== "string" || !schema.startsWith(prefix) || !SUFFIX.test(schema.slice(prefix.length))) {
+    fail("GCP_FASTPATH_SEED_SCHEMA_INVALID");
+  }
+  const { readPostgresMigrations } = await import("../cloud-run/postgres-migrations.mjs");
+  const { CATALOG_MIGRATION_HISTORY_TABLE, MIGRATION_HISTORY_TABLE } = await import("../cloud-run/postgres-runtime-grants.mjs");
+  const [primary, catalog] = await Promise.all(["primary", "catalog"].map(series =>
+    readPostgresMigrations({ role: "primary", series })));
   const runtime = await createPool({ as: "runtime", max: 1, applicationName: "tibotattle-fastpath-readback",
     ...(measInstance === undefined ? {} : { measInstance }) });
-  const client = await runtime.pool.connect();
+  let client;
+  let discard = true;
   try {
-    await client.query("BEGIN READ ONLY");
+    client = await runtime.pool.connect();
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await client.query("SET LOCAL lock_timeout = '5s'");
+    await client.query("SET LOCAL statement_timeout = '30s'");
+    const migrations = await runtimeMigrationHistory(client, schema, "primary", MIGRATION_HISTORY_TABLE, primary);
+    const catalogMigrations = await runtimeMigrationHistory(client, schema, "catalog", CATALOG_MIGRATION_HISTORY_TABLE, catalog);
     const counts = {};
     for (const table of READBACK_TABLES) {
       const exists = await client.query("SELECT to_regclass($1) AS relation", [`"${schema}"."${table}"`]);
@@ -377,18 +415,16 @@ export async function readBackAsRuntime(schema, { createPool = createGcpFastpath
       const counted = await client.query(`SELECT count(*)::int AS rows FROM "${schema}"."${table}"`);
       counts[table] = counted.rows[0].rows;
     }
-    const history = await client.query(
-      `SELECT count(*)::int AS applied, max(version)::int AS latest FROM "${schema}"."_tibotattle_migration_history"`);
-    const privileges = await client.query(`SELECT has_schema_privilege(current_user, $1, 'CREATE') AS schema_create,
-      has_table_privilege(current_user, $2, 'INSERT') AS history_insert`,
-    [schema, `"${schema}"."_tibotattle_migration_history"`]);
     await client.query("ROLLBACK");
-    return Object.freeze({ user: runtime.identity, schema, migrations: history.rows[0], counts,
-      runtimeCanCreateInSchema: privileges.rows[0].schema_create,
-      runtimeCanWriteMigrationHistory: privileges.rows[0].history_insert });
+    discard = false;
+    return Object.freeze({ user: runtime.identity, schema, migrations, catalogMigrations, counts,
+      runtimeCanCreateInSchema: false, runtimeCanWriteMigrationHistory: false });
+  } catch (error) {
+    if (error?.code === "GCP_FASTPATH_SEED_RUNTIME_HISTORY_ACCESS_INVALID"
+        || error?.code === "GCP_FASTPATH_SEED_MIGRATION_HISTORY_MISMATCH") throw error;
+    fail("GCP_FASTPATH_SEED_READBACK_FAILED");
   } finally {
-    client.release();
-    await runtime.close();
+    try { client?.release(discard); } finally { await runtime.close(); }
   }
 }
 
@@ -400,7 +436,8 @@ async function grantRuntime(pool, schema) {
 async function applyPrimaryMigrations(pool, schema) {
   const { applyCurrentPostgresMigrations } = await import("../cloud-run/postgres-migrations.mjs");
   const applied = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
-  return { applied: applied.applied, latest: applied.migrations.at(-1)?.name ?? null };
+  return { applied: applied.applied, latest: applied.migrations.at(-1)?.name ?? null,
+    catalog: { applied: applied.catalog.applied, latest: applied.catalog.migrations.at(-1)?.name ?? null } };
 }
 
 function verificationsEqual(verification) {
