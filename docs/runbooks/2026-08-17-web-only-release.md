@@ -116,8 +116,11 @@ development still runs the catalog generator and its checks.
 The read-only release trust job checks catalog pull requests against their
 Git base. It verifies the initial version 3 baseline or runs the publication
 proof on the submitted changes. It also runs the release-site tests, including
-the web-only lane. To repeat the comparison from a clean, committed checkout,
-set `CATALOG_BASE_COMMIT` to the full SHA of the pull request base and run
+the web-only lane. Use a clean, committed checkout with the full tag history,
+the root pnpm install and the Worker runtime dependencies from its own lockfile.
+The CI job uses `npm --prefix apps/worker ci --omit=dev --ignore-scripts --no-audit --no-fund`.
+To repeat the comparison, export `CATALOG_BASE_COMMIT` as the full SHA of the
+pull request base and run
 
 ```sh
 node --input-type=module <<'JS'

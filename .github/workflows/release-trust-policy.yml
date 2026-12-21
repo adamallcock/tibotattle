@@ -12,6 +12,9 @@ on:
       - "scripts/deploy-web-release.js"
       - "scripts/public-release-provenance.js"
       - "scripts/preview-public-release-site.js"
+      - "apps/worker/package.json"
+      - "apps/worker/package-lock.json"
+      - "apps/worker/scripts/production-*.mjs"
       - "apps/worker/scripts/stage-production-assets.mjs"
       - "packages/telemetry-contract/src/catalog-manifest*.js"
       - "src/platform/catalog-manifest-crypto.js"
@@ -61,6 +64,9 @@ on:
       - "scripts/deploy-web-release.js"
       - "scripts/public-release-provenance.js"
       - "scripts/preview-public-release-site.js"
+      - "apps/worker/package.json"
+      - "apps/worker/package-lock.json"
+      - "apps/worker/scripts/production-*.mjs"
       - "apps/worker/scripts/stage-production-assets.mjs"
       - "packages/telemetry-contract/src/catalog-manifest*.js"
       - "src/platform/catalog-manifest-crypto.js"
@@ -144,6 +150,9 @@ jobs:
           import { verifyWebReleaseCatalogChange } from "./scripts/web-release-lane.js";
           await verifyWebReleaseCatalogChange({ repositoryRoot: process.cwd(), baseCommit: process.env.CATALOG_BASE_COMMIT });
           JS
+
+      - name: Install the locked Worker runtime for the release tests
+        run: npm --prefix apps/worker ci --omit=dev --ignore-scripts --no-audit --no-fund
 
       - name: Test the release site and web-only publication lane
         run: npm run product:release-site:test

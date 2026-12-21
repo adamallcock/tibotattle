@@ -86,6 +86,7 @@ function assertCatalogReleaseWorkflow(workflow, siteTests) {
     for (const path of [
       "config/catalog/**", "scripts/lib/catalog-*", "scripts/web-release-lane.js",
       "scripts/build-public-release-site.js", "apps/worker/scripts/stage-production-assets.mjs",
+      "apps/worker/package.json", "apps/worker/package-lock.json", "apps/worker/scripts/production-*.mjs",
       "packages/telemetry-contract/src/catalog-manifest*.js", "src/platform/catalog-manifest-crypto.js",
       "test/helpers/catalog-*.js", "test/web-release-lane.test.js", "test/public-release-site.test.js",
     ]) assert.ok(section.includes(`      - "${path}"\n`), path + " must trigger both events");
@@ -104,7 +105,8 @@ function assertCatalogReleaseWorkflow(workflow, siteTests) {
           import { verifyWebReleaseCatalogChange } from "./scripts/web-release-lane.js";
           await verifyWebReleaseCatalogChange({ repositoryRoot: process.cwd(), baseCommit: process.env.CATALOG_BASE_COMMIT });
           JS`);
-  assert.equal(steps[at + 1].trim(), "Test the release site and web-only publication lane\n        run: npm run product:release-site:test");
+  assert.equal(steps[at + 1].trim(), "Install the locked Worker runtime for the release tests\n        run: npm --prefix apps/worker ci --omit=dev --ignore-scripts --no-audit --no-fund");
+  assert.equal(steps[at + 2].trim(), "Test the release site and web-only publication lane\n        run: npm run product:release-site:test");
   assert.equal(siteTests, "node --test test/public-release-site.test.js test/public-release-site-preview.test.js test/web-release-lane.test.js test/electron-public-site.test.js");
 }
 
@@ -116,6 +118,7 @@ test("release trust checks the selected Git catalog and both publication lanes w
   for (const mutate of [
     text => text.replace('- "config/catalog/**"', '- "config/unrelated/**"'),
     text => text.replace("github.event.pull_request.base.sha", "github.sha"),
+    text => text.replace("ci --omit=dev --ignore-scripts", "install"),
     text => text.replace("          await verifyWebReleaseCatalogChange", "          // await verifyWebReleaseCatalogChange"),
     text => text.replace("        run: npm run product:release-site:test", "        if: false\n        run: npm run product:release-site:test"),
   ]) assert.throws(() => assertCatalogReleaseWorkflow(mutate(workflow), siteTests));
