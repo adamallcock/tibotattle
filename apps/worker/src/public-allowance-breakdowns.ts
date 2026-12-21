@@ -4,6 +4,8 @@ import {
   ADMIN_COMMUNITY_ALLOWANCE_PRO10_MODELS_BASIS,
   PREVIEW_CACHE_JSON_LIMIT_BYTES,
   validCachedAdminCommunityAllowancePreview,
+  validBoundAdminCommunityAllowancePreview,
+  type BoundAllowanceCatalog,
   validRetainedPro10AdminCommunityAllowancePreview,
 } from "./admin-community-allowance";
 import type {
@@ -192,6 +194,17 @@ export function projectPublicAllowanceGraph(
   options: { publishedDays: readonly string[]; nowMs: number },
 ): { breakdowns: PublicAllowanceBreakdowns } | null {
   return projectWith(CURRENT_PROJECTION, row, options);
+}
+
+/** Current previews validated against the pinned catalog's exact roster. */
+export function projectBoundPublicAllowanceGraph(
+  row: PublicAllowanceBreakdownsCacheRow | null,
+  options: { publishedDays: readonly string[]; nowMs: number },
+  catalog: BoundAllowanceCatalog,
+): { breakdowns: PublicAllowanceBreakdowns } | null {
+  return projectWith({ ...CURRENT_PROJECTION,
+    valid: (value, generatedAt, now) => validBoundAdminCommunityAllowancePreview(value, generatedAt, now, catalog),
+  }, row, options);
 }
 
 /** Retained v0.4 previews only, as their unchanged v1.2 base envelope. */

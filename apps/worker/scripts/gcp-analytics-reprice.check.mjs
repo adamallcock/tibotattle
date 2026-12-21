@@ -666,3 +666,36 @@ test("current correction failed executions write a source-bound failure receipt 
     assert.equal(gcloud.calls.filter(argv => argv[3] === "execute").length, 1);
   });
 });
+
+test("signed catalog plans bind the effective registry and forward the manifest digest to execute", async () => {
+  await withDirectory(async directory => {
+    const manifestDigest = "c".repeat(64);
+    const registrySha256 = "d".repeat(64);
+    const catalog = { source: "manifest", manifestVersion: 2, manifestDigest,
+      pin: { mode: "pinned", version: 2 }, pinEventNo: 3, compiledReason: null, registrySha256 };
+    const kernel = { kernelId: KERNEL, manifestVersion: 2 };
+    const plan = planResult({ target: { ...planResult().target, manifestVersion: 2, registrySha256 } });
+    const planJob = stubGcloud({ payloads: [okReceipt("plan", plan, { kernel, catalog })] });
+    const path = join(directory, "manifest-plan.json");
+    await verb.runAnalyticsRepriceVerb([...planArgs(), `--receipt-out=${path}`,
+      `--authorize=reprice-plan:production:${COMMIT}`, "--execute"], deps(planJob));
+    const sealed = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(sealed.catalog, catalog);
+    assert.deepEqual(verb.verifyRepriceReceipt(sealed, { registry: REGISTRY }), sealed);
+    const executeJob = stubGcloud({ payloads: [okReceipt("execute", executionResult(), { kernel, catalog })] });
+    await verb.runAnalyticsRepriceVerb(executeArgs(path, [`--receipt-out=${join(directory, "execute.json")}`,
+      `--authorize=reprice-execute:production:${PLAN_HASH}`, "--execute"]), deps(executeJob));
+    assert.match(executeJob.calls.find(argv => argv[3] === "execute")[5], new RegExp(`--expected-catalog-sha256=${manifestDigest}`, "u"));
+    for (const changed of [{ ...catalog, manifestDigest: "e".repeat(64) }, { ...catalog, registrySha256: "e".repeat(64) }]) {
+      const job = stubGcloud({ payloads: [okReceipt("execute", executionResult(), { kernel, catalog: changed })] });
+      await assert.rejects(verb.runAnalyticsRepriceVerb(executeArgs(path, [`--receipt-out=${join(directory, `bad-${changed.manifestDigest[0]}-${changed.registrySha256[0]}.json`)}`,
+        `--authorize=reprice-execute:production:${PLAN_HASH}`, "--execute"]), deps(job)), rejectsCode("REPRICE_CATALOG_MISMATCH"));
+    }
+    const legacy = { ...sealed }; delete legacy.catalog; delete legacy.digestSha256;
+    assert.throws(() => verb.verifyRepriceReceipt(verb.sealRepriceReceipt(legacy), { registry: REGISTRY }),
+      rejectsCode("REPRICE_RECEIPT_FILE_INVALID"), "legacy receipts cannot claim a signed catalog");
+    const changedPlan = okReceipt("plan", plan, { kernel, catalog: { ...catalog, registrySha256: "e".repeat(64) } });
+    assert.throws(() => verb.validateJobReceipt(changedPlan, { mode: "plan", environment: "production",
+      bounds: BOUNDS_OBJECT, kernel: REGISTRY.kernels[1] }), rejectsCode("REPRICE_RECEIPT_INVALID"));
+  });
+});

@@ -93,6 +93,9 @@ before(async () => {
   modules = {
     owners: await load("/src/analytics-v2/owners.ts"),
     occurrences: await load("/src/analytics-v2/occurrence-source.ts"),
+    catalogPreview: await load("/src/analytics-v2/catalog-source-preview.ts"),
+    catalogReplay: await load("/src/analytics-v2/catalog-replay-source.ts"),
+    catalogLocks: await load("/src/analytics-v2/catalog-shadow-state.ts"),
     devices: await load("/src/analytics-v2/devices.ts"),
     queued: await load("/src/analytics-v2/queued-days.ts"),
     pin: await load("/src/analytics-v2/pin.ts"),
@@ -125,6 +128,101 @@ after(async () => {
 });
 
 const context = (runtime) => ({ pool, schema: fixtures[runtime].schema, nowMs: NOW_MS });
+
+test("catalog preview rebuilds a recorded owner-day from reconciled sources without writes",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const owner = fixtures.active.owners.bravo;
+    const options = { owner, day: D1, maxCandidates: 10 };
+    const first = await modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"), options);
+    const again = await modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"), options);
+    assert.deepEqual(again, first, "source proof and result are deterministic");
+    assert.equal(first.candidates, 1);
+    assert.match(first.evidenceSha256, /^[0-9a-f]{64}$/u);
+    assert.equal(first.daily.counts.usage, 1);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { ...options, day: D3 }), /ANALYTICS_V2_CATALOG_PREVIEW_SOURCE_UNAVAILABLE/u);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { ...options, maxCandidates: 0 }), /ANALYTICS_V2_CATALOG_PREVIEW_LIMIT/u);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { owner: fixtures.active.owners.alpha, day: D1, maxCandidates: 1 }));
+  });
+
+test("source fingerprints can be rechecked in an existing transaction", { skip: SKIP, timeout: 120_000 }, async () => {
+  const ctx = context("active");
+  const ownerDigest = fixtures.active.owners.bravo.ownerDigest;
+  const options = { ownerDigest, fromDay: D1, throughDay: D1 };
+  const expected = await modules.occurrences.readOwnerDayFingerprints(ctx, options);
+  const expectedWatermark = await modules.occurrences.readOwnerWatermarks(ctx, [ownerDigest]);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert.deepEqual(await modules.occurrences.readOwnerDayFingerprintsFromClient(
+      client, ctx.schema, ctx.nowMs, options), expected);
+    assert.deepEqual(await modules.occurrences.readOwnerWatermarksFromClient(
+      client, ctx.schema, ctx.nowMs, [ownerDigest]), expectedWatermark);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+});
+
+test("catalog replay ignores an erased identity outside the fresh eligible roster",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const ctx = context("active"), client = await pool.connect();
+    const old = fixtures.active.owners.alpha, fresh = fixtures.active.owners.bravo;
+    const options = { schema: ctx.schema, nowMs: ctx.nowMs, days: [D1, D2] };
+    try {
+      await client.query("BEGIN");
+      await modules.catalogLocks.lockCatalogShadowSources(client, ctx.schema);
+      // A contradictory receipt for an eligible digest must fail closed, even
+      // if the roster still looks active. PostgreSQL's trigger prevents this
+      // state in ordinary operation, so inject the read result here.
+      const contradictory = { query: (sql, binds) => sql.includes("storage_owner_erasure_receipts")
+        ? Promise.resolve({ rows: [{ "?column?": 1 }] }) : client.query(sql, binds) };
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplayProof(contradictory, options),
+        /ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE/u);
+      await client.query(`UPDATE "${ctx.schema}".participants SET state='deleting' WHERE id=$1`, [old.participantId]);
+      await client.query(`UPDATE "${ctx.schema}".storage_v11_owner_links SET state='erased' WHERE owner_digest=$1`, [old.ownerDigest]);
+      const receipt = await client.query(`SELECT owner_digest FROM "${ctx.schema}".storage_owner_erasure_receipts
+        WHERE owner_digest=$1`, [old.ownerDigest]);
+      assert.equal(receipt.rowCount, 1);
+      const proof = await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options);
+      assert.ok(!proof.evidenceOwners.get(D1).includes(old.ownerDigest));
+      assert.ok(proof.evidenceOwners.get(D1).includes(fresh.ownerDigest));
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
+test("catalog replay evidence changes when retained exclusions change under the source locks",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const ctx = context("active"), client = await pool.connect();
+    const options = { schema: ctx.schema, nowMs: ctx.nowMs, days: [D1, D2] };
+    try {
+      await client.query("BEGIN");
+      const original = await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options);
+      assert.match(original, /^[0-9a-f]{64}$/u);
+      assert.equal(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options), original);
+      const proof = await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options);
+      assert.equal(proof.digest, original, "owner coverage and digest use the same evidence");
+      const evidence = proof.evidenceOwners;
+      assert.ok(evidence.get(D1).includes(fixtures.active.owners.alpha.ownerDigest));
+      assert.ok(evidence.get(D1).includes(fixtures.active.owners.bravo.ownerDigest));
+      await modules.catalogLocks.lockCatalogShadowSources(client, ctx.schema);
+      await client.query(`INSERT INTO "${ctx.schema}".community_aggregate_exclusions
+        (exclusion_id,participant_id,scope,reason_code,state,effective_at,created_at,created_by_digest)
+        VALUES ('synthetic-replay-race',$1,'community_weekly','manual_review','active',$2,$2,$3)`,
+      [fixtures.active.owners.alpha.participantId, `${D1}T00:00:00.000Z`, "c".repeat(64)]);
+      assert.notEqual(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options), original);
+      const excluded = (await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options)).evidenceOwners;
+      assert.ok(!excluded.get(D1).includes(fixtures.active.owners.alpha.ownerDigest));
+      assert.ok(excluded.get(D1).includes(fixtures.active.owners.bravo.ownerDigest));
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
 
 function only(rows, occurrenceId) {
   const matches = rows.filter((row) => row.occurrenceId === occurrenceId);

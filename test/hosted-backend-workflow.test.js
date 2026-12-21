@@ -25,6 +25,7 @@ const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
 const SETUP_NODE = "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020";
 const EXPECTED_PATHS = Object.freeze([
   "apps/worker/**",
+  "apps/local/**",
   "apps/web/public/**",
   "apps/electron/**",
   "config/**",
@@ -42,6 +43,8 @@ const START_POSTGRES = "node apps/worker/scripts/ci-postgres-container.mjs --exp
 const STOP_POSTGRES = "node apps/worker/scripts/ci-postgres-container.mjs --stop";
 const SUITE_SCRIPT = "apps/worker/scripts/ci-postgres-suite.mjs";
 const SHARD_COMMAND = `node ${SUITE_SCRIPT} --shard "$PG_SUITE_SHARD"`;
+const CATALOG_REHEARSAL = 'GCP_FASTPATH_NODE22="$EDGE_E2E_NODE" npm --prefix apps/worker run catalog:e2e:bundled:check';
+const CATALOG_REHEARSAL_IF = "matrix.shard == 'edge-e2e'";
 const AGGREGATE_JOB = "postgres-17-complete";
 const AGGREGATE_CONTRACT = Object.freeze({
   name: "PostgreSQL 17 suite",
@@ -249,6 +252,17 @@ function postgresShardFailures(workflow) {
       || runs(job).filter((command) => command === SHARD_COMMAND).length !== 1) {
     failures.push("PostgreSQL shards must run the closed selector without conditional or tolerated failures");
   }
+  const steps = job?.steps ?? [];
+  const rehearsal = steps.filter(step => step.run?.trim() === CATALOG_REHEARSAL);
+  const buildIndex = steps.findIndex(step => step.run?.trim() === "node apps/worker/cloud-run/build.mjs");
+  const gateIndex = steps.findIndex(step => step.run?.trim() === SHARD_COMMAND);
+  if (rehearsal.length !== 1 || rehearsal[0].if !== CATALOG_REHEARSAL_IF
+      || buildIndex < 0 || steps.indexOf(rehearsal[0]) !== buildIndex + 1
+      || gateIndex !== steps.indexOf(rehearsal[0]) + 1
+      || steps.some(step => step.if !== undefined && step !== rehearsal[0]
+        && !(step.if === "always()" && step.run?.trim() === STOP_POSTGRES))) {
+    failures.push("The edge shard must run the signed catalog rehearsal once after building and before the PostgreSQL gate");
+  }
   if (JSON.stringify(workflow.jobs[AGGREGATE_JOB]) !== JSON.stringify(AGGREGATE_CONTRACT)) {
     failures.push("PostgreSQL suite must always require the successful result of every shard");
   }
@@ -444,7 +458,7 @@ test("execution jobs run every Worker and PostgreSQL partition, the Cloud Run ga
 
     const last = job.steps.at(-1);
     assert.deepEqual([last.if, last.run?.trim()], ["always()", STOP_POSTGRES], `${id} always stops PostgreSQL`);
-    assert.equal(job.steps.filter((step) => step.if !== undefined).length, id === "worker-gate" ? 2 : 1,
+    assert.equal(job.steps.filter((step) => step.if !== undefined).length, id === "worker-gate" || id === "postgres-17-suite" ? 2 : 1,
       `${id} has only its reviewed conditional prerequisite and cleanup steps`);
   }
   const worker = runs(workflow.jobs["worker-gate"]);
@@ -509,6 +523,9 @@ test("all four canonical PostgreSQL shards and the fail-closed aggregate are man
     (copy) => { copy.jobs["postgres-17-suite"]["continue-on-error"] = true; },
     (copy) => { copy.jobs["postgres-17-suite"].if = "false"; },
     (copy) => { copy.jobs["postgres-17-suite"].env.PG_SUITE_SHARD = "vitest"; },
+    (copy) => { copy.jobs["postgres-17-suite"].steps.find(step => step.run === CATALOG_REHEARSAL).if = "false"; },
+    (copy) => { copy.jobs["postgres-17-suite"].steps.find(step => step.run === CATALOG_REHEARSAL).run += " || true"; },
+    (copy) => { copy.jobs["postgres-17-suite"].steps.push(structuredClone(copy.jobs["postgres-17-suite"].steps.find(step => step.run === CATALOG_REHEARSAL))); },
     (copy) => { delete copy.jobs[AGGREGATE_JOB]; },
     (copy) => { delete copy.jobs[AGGREGATE_JOB].if; },
     (copy) => { copy.jobs[AGGREGATE_JOB].needs = []; },

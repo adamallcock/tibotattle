@@ -20,6 +20,7 @@ const nullableInteger = (value: unknown): number | null => value === null ? null
 export interface CurrentCorrectionOptions {
   readonly schema: string; readonly bounds: AnalyticsV2RepriceBounds; readonly stamp: AnalyticsV2RunStamp;
   readonly sourceKernelId: number;
+  readonly catalogGuard?: import("./store-run").AnalyticsV2CatalogGuard;
 }
 export interface CurrentCorrectionMetadata {
   readonly headRows: readonly Row[]; readonly memberRows: readonly Row[];

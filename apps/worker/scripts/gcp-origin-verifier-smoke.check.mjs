@@ -43,7 +43,7 @@ const TARGET = Object.freeze({
   region: "us-east1",
   service: "tibotattle-origin",
   migrationJob: "tibotattle-production-migrate",
-  jobNames: Object.freeze(["tibotattle-production-migrate", "tibotattle-analytics-refresh"]),
+  jobNames: Object.freeze(["tibotattle-production-migrate", "tibotattle-analytics-refresh", "tibotattle-catalog-operator"]),
   primaryInstance: "tibotattle-primary",
   imageRepository: `us-east1-docker.pkg.dev/${PROJECT}/tibotattle/origin`,
   builderServiceAccount: `tibotattle-builder@${PROJECT}.iam.gserviceaccount.com`,
@@ -51,6 +51,7 @@ const TARGET = Object.freeze({
   originAudience: AUDIENCE,
   // The rollout target's maintenance Job (D-CRB): none until D-OPS4.
   maintenanceJob: null,
+  catalogOperatorJob: "tibotattle-catalog-operator",
 });
 const NOW = Date.parse("2026-10-02T12:00:00.000Z");
 const CYCLE = "2026-10-02T11:00:00.000Z";

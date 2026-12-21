@@ -211,7 +211,7 @@ test("the plan for the synthetic fixture holds the whole estate and no bucket ch
   // manual reprice job (OPS-REPRICE) has no trigger and no executor grant.
   // Round 12 retired the two sign-in secrets, so the fixture holds five containers.
   // BUILD-SOURCE adds the builder's read binding on the project's default Cloud Build bucket.
-  assert.deepEqual(result.summary, { executable: 38, deferred: 2, refused: 0 });
+  assert.deepEqual(result.summary, { executable: 43, deferred: 2, refused: 0 });
   assert.deepEqual(ops(result, (entry) => entry.id.includes("analytics-reprice")).map((entry) => entry.id),
     ["run-job:create:analytics-reprice"]);
   const byId = new Map(result.operations.map((entry) => [entry.id, entry]));
@@ -237,6 +237,7 @@ test("the plan for the synthetic fixture holds the whole estate and no bucket ch
   assert.equal(byId.get("cloud-sql-user:create:runtime").argv.some((arg) => arg.endsWith(".gserviceaccount.com")), false);
   assert.equal(byId.get("cloud-sql-user:create:migrator").argv[3], desired.cloudSql.migratorIamUser);
   assert.ok(byId.has("cloud-sql-user:create:migrator"));
+  assert.equal(byId.get("cloud-sql-user:create:catalog-operator").argv[3], desired.cloudSql.catalogOperatorIamUser);
   // The conditional custom role, with exactly the parsed permissions.
   assert.ok(byId.get("custom-role:create").argv.includes(`--permissions=${desired.customRole.permissions.join(",")}`));
   const conditional = ops(result, (entry) => entry.id.startsWith("project-iam:bind:projects/synthetic-ops-project/roles/"));
@@ -250,12 +251,12 @@ test("the plan for the synthetic fixture holds the whole estate and no bucket ch
     `${desired.artifactRegistry.imageRepository}@sha256:${BOOTSTRAP.imageDigest}`);
   assert.deepEqual(ops(result, (entry) => entry.id.startsWith("run-service-iam:bind:")).map((entry) => entry.argv.at(-1)),
     ["--role=roles/run.invoker", "--role=roles/run.invoker"]);
-  // Exactly the four fast-path jobs, all created; only the refresh trigger
+  // Exactly the five fast-path jobs, all created; only the refresh trigger
   // waits, for the owner's cadence, and with it the scheduler's executor grant
   // on the refresh job. The maintenance trigger has its own: every minute.
   assert.deepEqual(ops(result, (entry) => entry.id.startsWith("run-job:")).map((entry) => entry.id),
     ["run-job:create:production-migrate", "run-job:create:analytics-refresh", "run-job:create:maintenance",
-      "run-job:create:analytics-reprice"]);
+      "run-job:create:analytics-reprice", "run-job:create:catalog-operator"]);
   // The manual reprice job: the entry alone, as the runtime account, with the
   // refresh job's env and no secret; executions supply their own arguments.
   const repriceJob = JSON.parse(byId.get("run-job:create:analytics-reprice").file.content);
@@ -437,12 +438,40 @@ test("apply refuses bucket metadata changes and a stale or public bucket, and ne
   refusedApply((world) => { world.roles[0].deleted = true; }, "APPLY_BLOCKED");
 });
 
+test("the manual catalog operator restores its fixed identity and command and refuses public or scheduler access", () => {
+  const desired = desiredState({ synthetic: false });
+  const world = convergedWorld(desired, UNDEFERRED);
+  const name = desired.jobs["catalog-operator"].name;
+  const job = world.jobs.find((entry) => entry.metadata.name === name);
+  const task = job.spec.template.spec.template.spec;
+  assert.equal(task.serviceAccountName, desired.serviceAccounts.catalogOperator.email);
+  assert.deepEqual(task.containers[0].command, ["node", "dist/catalog-manifest-ops.mjs"]);
+  assert.deepEqual(task.containers[0].args, ["status"]);
+  assert.equal(JSON.stringify(world.jobPolicies[name] ?? {}).includes(desired.serviceAccounts.scheduler.member), false);
+  task.serviceAccountName = desired.serviceAccounts.runtime.email;
+  task.containers[0].command = ["node", "-e"];
+  const drift = plan(desired, fake(desired, world).runner, UNDEFERRED);
+  assert.ok(drift.operations.some((entry) => entry.id === "run-job:update:catalog-operator"));
+  task.serviceAccountName = desired.serviceAccounts.catalogOperator.email;
+  task.containers[0].command = ["node", "dist/catalog-manifest-ops.mjs"];
+  for (const member of ["allUsers", desired.serviceAccounts.scheduler.member]) {
+    world.jobPolicies[name] = { bindings: [{ role: "roles/run.jobsExecutor", members: [member] }] };
+    const gcloud = fake(desired, world);
+    const result = plan(desired, gcloud.runner, UNDEFERRED);
+    assert.ok(result.operations.some((entry) => entry.id.startsWith("run-job-iam:catalog-operator:delete:")));
+    assert.throws(() => operations.applyInfrastructure(desired, { runner: gcloud.runner,
+      authorize: result.planDigest, createSpecWriter: () => gcloud.writer.create(), ...UNDEFERRED }),
+      { code: "APPLY_DELETE_REFUSED" });
+    assert.equal(kinds(gcloud.calls).includes("mutate"), false);
+  }
+});
+
 test("apply runs only the authorized plan, mutating only after its reads, and converges", () => {
   const desired = desiredState({ synthetic: false, mutate: CADENCE });
   const world = bornWorld(desired);
   const gcloud = fake(desired, world);
   const result = plan(desired, gcloud.runner, { bootstrap: BOOTSTRAP, ...UNDEFERRED });
-  assert.deepEqual(result.summary, { executable: 41, deferred: 0, refused: 0 });
+  assert.deepEqual(result.summary, { executable: 46, deferred: 0, refused: 0 });
   gcloud.calls.length = 0;
   const receipt = operations.applyInfrastructure(desired, { runner: gcloud.runner, authorize: result.planDigest,
     bootstrap: BOOTSTRAP, createSpecWriter: () => gcloud.writer.create(), ...UNDEFERRED });
@@ -455,7 +484,7 @@ test("apply runs only the authorized plan, mutating only after its reads, and co
   const firstMutation = sequence.indexOf("mutate");
   const lastMutation = sequence.lastIndexOf("mutate");
   assert.ok(firstMutation > 0 && sequence.slice(0, firstMutation).every((kind) => kind === "read"));
-  assert.equal(sequence.filter((kind) => kind === "mutate").length, 41);
+  assert.equal(sequence.filter((kind) => kind === "mutate").length, 46);
   assert.ok(sequence.slice(lastMutation + 1).every((kind) => kind === "read"));
   // Both triggers were created and then paused; apply never resumes either.
   assert.equal(trigger(world).state, "PAUSED");
@@ -477,7 +506,7 @@ test("by default the analytics-refresh job deploys, and its trigger is created a
   const world = bornWorld(desired);
   const gcloud = fake(desired, world);
   const result = plan(desired, gcloud.runner, { bootstrap: BOOTSTRAP });
-  assert.deepEqual(result.summary, { executable: 41, deferred: 0, refused: 0 });
+  assert.deepEqual(result.summary, { executable: 46, deferred: 0, refused: 0 });
   // Create, then pause at once, then (only then) the scheduler's run.jobsExecutor, for each trigger in turn.
   const executor = `run-job-iam:analytics-refresh:bind:roles/run.jobsExecutor|${desired.serviceAccounts.scheduler.member}|`;
   const maintenanceExecutor = `run-job-iam:maintenance:bind:roles/run.jobsExecutor|${desired.serviceAccounts.scheduler.member}|`;
@@ -489,7 +518,7 @@ test("by default the analytics-refresh job deploys, and its trigger is created a
   assert.deepEqual({ ...receipt.remaining, planDigest: null }, { planDigest: null, executable: 0, deferred: 0, refused: 0 });
   assert.deepEqual(world.jobs.map((job) => job.metadata.name),
     ["synthetic-production-migrate", "synthetic-analytics-refresh", "synthetic-maintenance",
-      "synthetic-analytics-reprice"]);
+      "synthetic-analytics-reprice", "synthetic-catalog-operator"]);
   // The manual reprice job carries no scheduler executor grant: only the operator executes it.
   assert.equal(JSON.stringify(world.jobPolicies["synthetic-analytics-reprice"] ?? {}).includes("roles/run.jobsExecutor"), false);
   assert.equal(trigger(world).state, "PAUSED");
@@ -568,7 +597,7 @@ test("the scheduler's executor grant follows its trigger: withheld while the cad
   assert.deepEqual(ops(first, (entry) => entry.deferred !== undefined).map((entry) => [entry.id, entry.deferred]),
     [[create, "SCHEDULER_CADENCE_UNSET"], [EXECUTOR(unset), "SCHEDULER_CADENCE_UNSET"]]);
   apply(unset, gcloud, first, { bootstrap: BOOTSTRAP });
-  assert.deepEqual([granted(world), trigger(world), world.schedulerJobs.length, world.jobs.length], [false, undefined, 1, 4]);
+  assert.deepEqual([granted(world), trigger(world), world.schedulerJobs.length, world.jobs.length], [false, undefined, 1, 5]);
   assert.equal(operations.infrastructureCleanliness(plan(unset, gcloud.runner, UNDEFERRED)).clean, true);
 
   // The owner commits a cadence: the next plan creates, pauses, and only then grants.
@@ -772,7 +801,7 @@ test("first creates wait for a bootstrap image and the owner's pinned, enabled s
   // refresh trigger for its cadence, and the scheduler's grant for each scheduled job
   // (the maintenance trigger itself is created, paused, with no image to wait for).
   assert.deepEqual(noImage.operations.filter((entry) => entry.deferred !== undefined).map((entry) => entry.deferred),
-    [...Array(7).fill("BOOTSTRAP_IMAGE_REQUIRED"), "SCHEDULER_CADENCE_UNSET", "BOOTSTRAP_IMAGE_REQUIRED",
+    [...Array(8).fill("BOOTSTRAP_IMAGE_REQUIRED"), "SCHEDULER_CADENCE_UNSET", "BOOTSTRAP_IMAGE_REQUIRED",
       "BOOTSTRAP_IMAGE_REQUIRED"]);
   assert.equal(noImage.operations.find((entry) => entry.id === "run-job:create:analytics-reprice").deferred,
     "BOOTSTRAP_IMAGE_REQUIRED");
@@ -847,7 +876,8 @@ test("a rerun with the instance present creates missing IAM users by their Postg
   assert.deepEqual(world.sqlInstances.map((entry) => entry.name), [instance]);
   assert.ok(world.sqlDatabases[instance].some((database) => database.name === desired.cloudSql.database));
   const gcloud = fake(desired, world);
-  const users = [["runtime", desired.cloudSql.runtimeIamUser], ["migrator", desired.cloudSql.migratorIamUser]];
+  const users = [["runtime", desired.cloudSql.runtimeIamUser], ["migrator", desired.cloudSql.migratorIamUser],
+    ["catalog-operator", desired.cloudSql.catalogOperatorIamUser]];
   const createArgv = (iamUser) => ["sql", "users", "create", iamUser, `--instance=${instance}`,
     `--project=${desired.project}`, "--type=cloud_iam_service_account"];
   const result = plan(desired, gcloud.runner, UNDEFERRED);
@@ -856,8 +886,8 @@ test("a rerun with the instance present creates missing IAM users by their Postg
   assert.deepEqual(executable.map((entry) => [entry.id, entry.argv]),
     users.map(([role, iamUser]) => [`cloud-sql-user:create:${role}`, createArgv(iamUser)]));
   for (const [role, iamUser] of users) {
-    assert.notEqual(iamUser, desired.serviceAccounts[role].email, role);
-    assert.equal(desired.serviceAccounts[role].email.endsWith(".gserviceaccount.com"), true, role);
+    assert.notEqual(iamUser, desired.serviceAccounts[role === "catalog-operator" ? "catalogOperator" : role].email, role);
+    assert.equal(desired.serviceAccounts[role === "catalog-operator" ? "catalogOperator" : role].email.endsWith(".gserviceaccount.com"), true, role);
   }
   for (const entry of executable) {
     assert.equal(entry.argv.some((arg) => arg.endsWith(".gserviceaccount.com")), false, entry.id);
@@ -865,10 +895,10 @@ test("a rerun with the instance present creates missing IAM users by their Postg
   operations.applyInfrastructure(desired, { runner: gcloud.runner, authorize: result.planDigest,
     createSpecWriter: () => gcloud.writer.create(), ...UNDEFERRED });
   assert.equal(plan(desired, gcloud.runner, UNDEFERRED).summary.executable, 0);
-  // A first apply that made only the runtime user: the rerun creates only the migrator.
-  world.sqlUsers[instance] = world.sqlUsers[instance].filter((user) => user.name !== desired.cloudSql.migratorIamUser);
+  // A partial apply is resumed by creating only the missing user.
+  world.sqlUsers[instance] = world.sqlUsers[instance].filter((user) => user.name !== desired.cloudSql.catalogOperatorIamUser);
   assert.deepEqual(ops(plan(desired, fake(desired, world).runner, UNDEFERRED), (entry) => entry.deferred === undefined)
-    .map((entry) => [entry.id, entry.argv]), [["cloud-sql-user:create:migrator", createArgv(desired.cloudSql.migratorIamUser)]]);
+    .map((entry) => [entry.id, entry.argv]), [["cloud-sql-user:create:catalog-operator", createArgv(desired.cloudSql.catalogOperatorIamUser)]]);
 });
 
 test("a failed operation stops apply, journals what ran and closes the spec writer", () => {
@@ -1026,6 +1056,8 @@ function sharedStaging(value) {
   value.jobs["production-migrate"].name = "synthetic-staging-migrate";
   value.jobs["analytics-refresh"].name = "synthetic-staging-refresh";
   value.jobs.maintenance.name = "synthetic-staging-maintenance";
+  value.jobs["catalog-operator"].name = "synthetic-staging-catalog-operator";
+  value.serviceAccounts.catalogOperator.accountId = "synthetic-staging-catalog-ops";
   value.jobs["analytics-reprice"].name = "synthetic-staging-reprice";
   value.scheduler["analytics-refresh"].name = "synthetic-staging-trigger";
   value.scheduler.maintenance.name = "synthetic-staging-maintenance-trigger";
@@ -1068,7 +1100,7 @@ test("a shared project's co-tenants and project-wide settings are never read int
     `DEFERRED:run-job-iam:maintenance:bind:roles/run.jobsExecutor|${shared.serviceAccounts.scheduler.member}|:STAGING_ORIGIN_UNASSIGNED`,
   ]);
   assert.deepEqual(world.jobs.filter((job) => /staging/u.test(job.metadata.name)).map((job) => job.metadata.name),
-    ["synthetic-staging-migrate", "synthetic-staging-refresh", "synthetic-staging-reprice"],
+    ["synthetic-staging-migrate", "synthetic-staging-refresh", "synthetic-staging-reprice", "synthetic-staging-catalog-operator"],
     "no staging maintenance job exists (the reprice job reads no stagingOrigin value)");
   assert.equal(world.schedulerJobs.some((job) => job.name.endsWith("synthetic-staging-maintenance-trigger")), false);
   for (const [key, value] of Object.entries(before)) {
@@ -1231,7 +1263,8 @@ test("the maintenance job and its trigger wait for what only the desired state a
     // Every other job still renders and is created.
     assert.deepEqual(ops(result, (entry) => entry.id.startsWith("run-job:")).map((entry) => [entry.id, entry.deferred]),
       [["run-job:create:production-migrate", undefined], ["run-job:create:analytics-refresh", undefined],
-        ["run-job:create:maintenance", reason], ["run-job:create:analytics-reprice", undefined]]);
+        ["run-job:create:maintenance", reason], ["run-job:create:analytics-reprice", undefined],
+        ["run-job:create:catalog-operator", undefined]]);
     assert.ok(operations.infrastructureCleanliness(result).reasons.includes(`DEFERRED:run-job:create:maintenance:${reason}`));
     assert.equal(ops(result, (entry) => entry.id === "scheduler:pause:maintenance").length, 0);
   }

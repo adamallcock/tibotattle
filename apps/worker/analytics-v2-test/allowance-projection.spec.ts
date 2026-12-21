@@ -400,12 +400,13 @@ describe("GCP current Pro 20x B' projection with retained Pro 10x and legacy pro
       const pool = { connect: async () => ({
         query: async (sql: string) => {
           statements.push(sql);
-          return { rows: sql.includes("SELECT preview::text") ? [{ preview_text: JSON.stringify(preview) }] : [], rowCount: null };
+          return { rows: sql.includes('FROM "synthetic_schema"."analytics_v2_preview"')
+            ? [{ preview_text: JSON.stringify(preview), manifest_version: "1" }] : [], rowCount: null };
         },
         release: () => { released = true; },
       }) } as PostgresPool;
       expect(await readPostgresAdminAllowancePreview(pool, "synthetic_schema", NOW)).toEqual(preview);
-      expect(statements.filter(sql => sql.includes("SELECT preview::text"))).toHaveLength(1);
+      expect(statements.filter(sql => sql.includes('FROM "synthetic_schema"."analytics_v2_preview"'))).toHaveLength(1);
       expect(statements[0]).toContain("READ ONLY");
       expect(statements.some(sql => /\b(?:INSERT|DELETE|UPDATE)\b/u.test(sql))).toBe(false);
       expect(released).toBe(true);

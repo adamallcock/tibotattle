@@ -10,7 +10,9 @@ import { Worker } from "node:worker_threads";
 import { serialize } from "node:v8";
 import { createAnalyticsRefreshOwnerPool } from "../cloud-run/analytics-refresh-pool.mjs";
 import { analyticsRefreshSerializationBound } from "../cloud-run/analytics-refresh-worker.mjs";
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { catalogBindingProductionDefines } from "../cloud-run/analytics-catalog-binding.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { ANALYTICS_COMPILED_CATALOG_TRANSFER } from "../cloud-run/analytics-refresh-catalog.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TEMP = await mkdtemp(join(tmpdir(), "tibotattle-model-blocks-proof-"));
@@ -29,7 +31,9 @@ export function proofInput() {
 `);
 await build({ entryPoints: { proof: entry, "analytics-refresh-worker": join(ROOT, "cloud-run/analytics-refresh-worker.mjs") },
   bundle: true, platform: "node", format: "esm", target: "node22", outdir: TEMP, outExtension: { ".js": ".mjs" },
-  plugins: cloudRunBuildPlugins(ROOT), external: ["pg"], mainFields: ["module", "main"], logLevel: "silent" });
+  // The analytics bundles' plugins and production define (S-BIND), as the Worker entry ships.
+  plugins: analyticsKernelBuildPlugins(ROOT), define: { ...catalogBindingProductionDefines() }, external: ["pg"],
+  mainFields: ["module", "main"], logLevel: "silent" });
 const { computeAnalyticsV2, proofInput, ANALYTICS_V2_DEFAULT_RESOURCES } = await import(pathToFileURL(join(TEMP, "proof.mjs")));
 const MIB = 1048576;
 const input = proofInput();
@@ -40,6 +44,8 @@ const inline = clean(await computeAnalyticsV2({ ...input, emissionSequenceDigest
 async function run(workers, size, extra = {}) {
   const pool = createAnalyticsRefreshOwnerPool({ workers, memoryBudgetBytes: ANALYTICS_V2_DEFAULT_RESOURCES.memoryBudgetBytes,
     poolBytes: 8192 * MIB, modelBlockSize: size, modelFanOut: "all",
+    // S-BIND: the compiled transfer an unbundled main thread hands its Workers; each binds it first.
+    catalog: ANALYTICS_COMPILED_CATALOG_TRANSFER,
     workerUrl: pathToFileURL(join(TEMP, "analytics-refresh-worker.mjs")), ...extra });
   let sequence;
   try {
@@ -95,4 +101,13 @@ test("real child failure discards first owner attempt and recomputes once alone 
   } });
   assert.ok(injected);
   assert.equal(stats.retriedAlone, 1);
+});
+test("S-BIND: real Workers bind the main thread's catalog before any kernel module: a mismatched key or a malformed manifest transfer fails the run", { timeout: 60000 }, async () => {
+  const mismatched = { ...ANALYTICS_COMPILED_CATALOG_TRANSFER, key: "[\"analytics-v2-catalog-binding-v2\",\"compiled\",1,null,\"synthetic\"]" };
+  const malformed = { ...ANALYTICS_COMPILED_CATALOG_TRANSFER, mode: "manifest", manifestVersion: 2, manifestDigest: "4".repeat(64),
+    payloadText: "{}", key: "synthetic-main-thread-key" };
+  for (const [catalog, code] of [[mismatched, "ANALYTICS_V2_CATALOG_WORKER_MISMATCH"],
+    [malformed, "ANALYTICS_V2_CATALOG_TRANSFER_INVALID"]]) {
+    await assert.rejects(run(2, 5, { catalog }), { code }, code);
+  }
 });

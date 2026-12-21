@@ -8,7 +8,7 @@ import {
   persistPostgresCommunityAllowanceFitResult,
   readPostgresCommunityAllowanceFitResult,
 } from "../src/postgres-community-allowance-fits.ts";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
 const PG_TEST_PORT = Number(process.env.PG_TEST_PORT ?? "5432");
@@ -61,7 +61,7 @@ describe.skipIf(!PG_TEST_SOCKET)("PostgreSQL persisted allowance-fit boundary", 
     schema = `pcaf_${randomBytes(6).toString("hex")}`;
     sqlSchema = `"${schema}"`;
     await pool.query(`CREATE SCHEMA ${sqlSchema}`);
-    await applyPostgresMigrations({ role: "primary", schema, pool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
     await seedGlobalAuthority();
     await seedOwner();
   }, 120_000);

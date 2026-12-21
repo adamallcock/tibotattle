@@ -370,6 +370,22 @@ test("verified 200: each store-written slot is served byte for byte, publicly ca
   assert.notEqual(JSON.parse(replaced.text).error.requestId, "not-a-request-id");
 });
 
+test("format 2 wraps the compiled head with its public roster", { skip: PG_SKIP }, async () => {
+  const { route: built } = createRoute(publishedSchema);
+  const body = assertPublicPayload(await get(built, "?period=7&speedMode=standard&format=2"));
+  assert.equal(body.schemaVersion, "community-model-performance-v2");
+  assert.equal(body.catalog.manifestVersion, 1);
+  assert.equal(body.catalog.manifestDigest, null);
+  assert.deepEqual(body.catalog.modelConfig.map(({ order }) => order),
+    body.catalog.modelConfig.map((_, index) => index));
+  const ids = new Set(body.catalog.modelConfig.map(({ id }) => id));
+  assert.ok(body.performance.models.every(({ provider, modelId }) => provider === "openai_codex" && ids.has(modelId)));
+  assert.deepEqual(telemetryContract.parseCommunityModelPerformance(body.performance), body.performance);
+  for (const format of ["1", "3", "2&format=2", ""]) {
+    assertErrorEnvelope(await get(built, `?period=7&speedMode=standard&format=${format}`), 400, "BODY_INVALID");
+  }
+});
+
 test("parameter matrix: exactly one period and one speedMode; anything else is 400 BODY_INVALID", {
   skip: PG_SKIP,
 }, async () => {

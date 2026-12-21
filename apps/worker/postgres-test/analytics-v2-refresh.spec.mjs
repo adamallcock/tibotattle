@@ -39,7 +39,7 @@ import {
   postgresTestEndpoint,
   stagedOrPromotedMigrationName,
 } from "./staged-migrations-harness.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import * as job from "../cloud-run/analytics-refresh.mjs";
 import { FASTPATH_MEASUREMENT_CLOUD_TARGET, FASTPATH_TEST_CLOUD_TARGET } from "../cloud-run/origin-fastpath-mode.mjs";
 import { CLOUD_RUN_IAM_TEST_TARGET } from "../cloud-run/cloud-run-iam-test-target.mjs";
@@ -116,6 +116,18 @@ let contract;
 let store;
 let kernelIdentity;
 let specStamp;
+// These source-level orchestration tests use the compiled catalog. Bundled
+// binding and signed selection are exercised by the catalog binding suite.
+const compiledCatalogSelection = Object.freeze({ source: "compiled", manifestVersion: 1, manifestDigest: null,
+  verified: null, compiledReason: "no_active_manifest", pinEventNo: null,
+  pin: Object.freeze({ mode: "latest_verified", version: null }) });
+const compiledCatalogModules = Object.freeze({
+  async readCatalogSelectionFromPool() { return compiledCatalogSelection; },
+  async readCatalogSelectionIdentity() { return compiledCatalogSelection; },
+  catalogKeyChannelForTarget: () => "staging", catalogTrustedKeys: () => [],
+  catalogPinGuardRefusal: () => null, CatalogPinGuardError: Error, CatalogStoreError: Error,
+  resolveBundledCatalogKernel: (identity) => store.resolveAnalyticsV2Kernel(identity ?? kernelIdentity),
+});
 /** K-PERCARD: the price attribution, and the stored inputs of an owner-day with no usage event. */
 let prices;
 let emptyPriceInputs;
@@ -142,9 +154,9 @@ before(async () => {
   const load = (path) => vite.ssrLoadModule(path);
   contract = await load("/src/analytics-v2/contract.ts");
   store = await load("/src/analytics-v2/store.ts");
-  // The sources run unbundled here, so they carry no build-time kernel
-  // identity: the spec states registry entry 1's (K-STAMP).
-  const kernel = store.analyticsV2KernelRegistry()[0];
+  // The unbundled sources have no build identity. Use the current kernel,
+  // whose registry matches the catalog the source process actually prices.
+  const kernel = store.analyticsV2KernelRegistry().at(-1);
   kernelIdentity = Object.freeze({ vendorManifestSha256: kernel.vendorManifestSha256,
     computeClosureSha256: kernel.computeClosureSha256, methodVersion: kernel.methodVersion });
   specStamp = store.analyticsV2BaselineRunStamp(kernel);
@@ -217,6 +229,7 @@ async function withDatabase(label, callback) {
         applied.staged.some(({ name }) => name === STAGED_FILE) || applied.promoted.includes(STAGED_FILE),
         "0059 applied through the staged-migrations harness",
       );
+      await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
       await pool.query(`CREATE TABLE ${quoted(schema, "spec_source_usage")} (
         owner_digest text NOT NULL, day date NOT NULL, usage_events integer NOT NULL,
         conflict boolean NOT NULL DEFAULT false, PRIMARY KEY (owner_digest, day))`);
@@ -608,7 +621,7 @@ function runJob({ schema, now = NOW_1, seed, pipeline = createSpecPipeline(), en
     argv: ["--mode=full", `--schema=${schema}`, ...(now === null ? [] : [`--now=${now}`]),
       ...(seed === undefined ? [] : [`--revision-seed=${seed}`])],
     env: env ?? jobEnvironment(),
-    dependencies: { modules: { store, pipeline }, createPool, kernelIdentity },
+    dependencies: { modules: { store, pipeline }, createPool, kernelIdentity, catalogModules: compiledCatalogModules },
   });
 }
 
@@ -1041,14 +1054,15 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
           horizon: STAND_IN_HORIZON, stamp, exclusionsSha256: digest.length === 0 ? NO_EXCLUSIONS : digest[0] });
       await write(specStamp, { dailyCandidates: [{ day: DAY_1, payload,
         payloadSha256: await store.analyticsV2DailyContentSha256(payload), members: [], bootstrap: FIRST_RECORDING }] });
-      assert.deepEqual(await kernels(), [{ kernel_id: 1, production_commit: registry[0].productionCommit,
-        vendor_manifest_sha256: registry[0].vendorManifestSha256, compute_closure_sha256: registry[0].computeClosureSha256,
-        price_registry_sha256: registry[0].priceRegistrySha256, price_registry_version: registry[0].priceRegistryVersion,
-        method_version: registry[0].methodVersion }]);
+      const current = specStamp.kernel;
+      assert.deepEqual(await kernels(), [{ kernel_id: current.kernelId, production_commit: current.productionCommit,
+        vendor_manifest_sha256: current.vendorManifestSha256, compute_closure_sha256: current.computeClosureSha256,
+        price_registry_sha256: current.priceRegistrySha256, price_registry_version: current.priceRegistryVersion,
+        method_version: current.methodVersion }]);
       for (const table of ["analytics_v2_runs", "analytics_v2_owner_day", "analytics_v2_owner_fits",
         "analytics_v2_owner_model_dates", "analytics_v2_published_daily", "analytics_v2_preview"]) {
         const stamps = await pool.query(`SELECT DISTINCT kernel_id, manifest_version FROM ${quoted(schema, table)}`);
-        assert.deepEqual(stamps.rows, [{ kernel_id: 1, manifest_version: 1 }], table);
+        assert.deepEqual(stamps.rows, [{ kernel_id: current.kernelId, manifest_version: 1 }], table);
       }
       await write(specStamp);
       assert.equal(await count(pool, schema, "analytics_v2_kernels"), 1, "the registered kernel is not duplicated");
@@ -1076,19 +1090,19 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
       }
 
       // A newer kernel registers itself and stamps its rows; the older one may not write after it.
-      const kernel2 = { ...specStamp.kernel, kernelId: 2, computeClosureSha256: "d".repeat(64) };
-      await write({ kernel: kernel2, manifestVersion: 3 });
-      assert.deepEqual((await kernels()).map((row) => row.kernel_id), [1, 2]);
+      const kernel2 = { ...specStamp.kernel, kernelId: current.kernelId + 1, computeClosureSha256: "d".repeat(64) };
+      await write({ kernel: kernel2, manifestVersion: 1 });
+      assert.deepEqual((await kernels()).map((row) => row.kernel_id), [current.kernelId, current.kernelId + 1]);
       assert.deepEqual((await pool.query(`SELECT DISTINCT kernel_id, manifest_version
-        FROM ${quoted(schema, "analytics_v2_owner_day")}`)).rows, [{ kernel_id: 2, manifest_version: 3 }]);
+        FROM ${quoted(schema, "analytics_v2_owner_day")}`)).rows, [{ kernel_id: current.kernelId + 1, manifest_version: 1 }]);
       const newer = await analyticsSnapshot(pool, schema);
       await assert.rejects(write(specStamp), { code: "ANALYTICS_V2_KERNEL_REGRESSION" });
       assert.deepEqual(await analyticsSnapshot(pool, schema), newer, "an older kernel never mutates newer state");
 
       // The kernel rows are append-only, and every stamp column is required and bounded.
       await assert.rejects(pool.query(`UPDATE ${quoted(schema, "analytics_v2_kernels")} SET method_version =
-        'analytics-v2-method-v9' WHERE kernel_id = 1`), { code: "P1005" });
-      await assert.rejects(pool.query(`DELETE FROM ${quoted(schema, "analytics_v2_kernels")} WHERE kernel_id = 2`),
+        'analytics-v2-method-v9' WHERE kernel_id = $1`, [current.kernelId]), { code: "P1005" });
+      await assert.rejects(pool.query(`DELETE FROM ${quoted(schema, "analytics_v2_kernels")} WHERE kernel_id = $1`, [current.kernelId + 1]),
         { code: "P1005" });
       await assert.rejects(pool.query(`INSERT INTO ${quoted(schema, "analytics_v2_owner_day")}
         (owner_digest, day, daily, refusal, run_id, manifest_version) VALUES ($1, $2, '{}', NULL, $3, 1)`,
@@ -1104,8 +1118,8 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
       [OWNER_B, DAY_2, randomUUID()]), { code: "23503" }, "a kernel id the registry copy does not hold");
       await assert.rejects(pool.query(`INSERT INTO ${quoted(schema, "analytics_v2_runs")} (run_id, started_at,
         finished_at, mode, state, owners, owner_days, refusals, publication, timings, kernel_id, manifest_version)
-        VALUES ($1, $2, $2, 'full', 'complete', 0, 0, '[]', '{"published":[],"unchanged":[],"blocked":[]}', '{}', 1, 1)`,
-      [randomUUID(), NOW_1]), { code: "23514" }, "a new run row must record the exclusions it applied");
+        VALUES ($1, $2, $2, 'full', 'complete', 0, 0, '[]', '{"published":[],"unchanged":[],"blocked":[]}', '{}', $3, 1)`,
+      [randomUUID(), NOW_1, current.kernelId]), { code: "23514" }, "a new run row must record the exclusions it applied");
     } finally {
       client.release();
     }
@@ -1159,6 +1173,11 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
             await client.query(await readFile(join(PRIMARY_MIGRATIONS_DIRECTORY, migration.name), "utf8"));
           }
         }
+        // This fixture applied the primary suffix manually after the historical
+        // insert, so its primary migration ledger does not name that suffix.
+        for (const migration of await readPostgresMigrations({ role: "primary", series: "catalog" })) {
+          await client.query(migration.sql);
+        }
         await client.query("COMMIT");
         assert.equal(await count(pool, schema, "analytics_v2_kernels"), 0, "no kernel is seeded");
         for (const table of ["analytics_v2_runs", "analytics_v2_owner_day", "analytics_v2_published_daily"]) {
@@ -1182,7 +1201,7 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
         }), { schema, runId: randomUUID(), startedAtMs: Date.parse(NOW_2), expectedCursor: null,
           horizon: STAND_IN_HORIZON, stamp: specStamp, exclusionsSha256: NO_EXCLUSIONS });
         assert.deepEqual((await pool.query(`SELECT owner_digest, kernel_id FROM ${quoted(schema, "analytics_v2_owner_day")}
-          ORDER BY owner_digest`)).rows, [{ owner_digest: OWNER_A, kernel_id: 1 }, { owner_digest: OWNER_B, kernel_id: null }]
+          ORDER BY owner_digest`)).rows, [{ owner_digest: OWNER_A, kernel_id: specStamp.kernel.kernelId }, { owner_digest: OWNER_B, kernel_id: null }]
           .sort((left, right) => (left.owner_digest < right.owner_digest ? -1 : 1)));
       } finally {
         client.release();
@@ -1191,6 +1210,35 @@ test("PG17: K-STAMP stamps every row with the registry kernel, refuses conflicts
       await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await rm(prefixRoot, { recursive: true, force: true });
     }
+  });
+});
+
+test("PG17: catalog replay compares pin events in bigint order after event 9", { skip: PG_SKIP }, async () => {
+  await withDatabase("catalog-pin-order", async ({ pool, createSchema }) => {
+    const { schema } = await createSchema(), client = await pool.connect();
+    try {
+      await client.query(`INSERT INTO "${schema}".catalog_pin_events(mode,version,reason)
+        SELECT 'latest_verified',NULL,'advance' FROM generate_series(1,10)`);
+      const replay = await vite.ssrLoadModule("/src/analytics-v2/catalog-recompute-store.ts");
+      await replay.recordAnalyticsV2CatalogRecompute(client, schema, { eventNo: "10", days: [] }, randomUUID(), []);
+      await assert.rejects(replay.recordAnalyticsV2CatalogRecompute(client, schema,
+        { eventNo: "9", days: [] }, randomUUID(), []), { code: "ANALYTICS_V2_CATALOG_PIN_MOVED" });
+    } finally { client.release(); }
+  });
+});
+
+test("PG17: a stale catalog replay source refuses the entire publication", { skip: PG_SKIP }, async () => {
+  await withDatabase("catalog-replay-race", async ({ pool, createSchema }) => {
+    const { schema } = await createSchema(), client = await pool.connect();
+    try {
+      const before = await analyticsSnapshot(pool, schema);
+      await assert.rejects(store.writeRunOutputs(client, minimalOutputs(), {
+        schema, runId: randomUUID(), startedAtMs: Date.parse(NOW_1), expectedCursor: null,
+        horizon: STAND_IN_HORIZON, stamp: specStamp, exclusionsSha256: NO_EXCLUSIONS,
+        catalogRecomputeDays: { eventNo: "1", days: [DAY_1] }, catalogReplaySourceSha256: "0".repeat(64),
+      }), { code: "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_CHANGED" });
+      assert.deepEqual(await analyticsSnapshot(pool, schema), before);
+    } finally { client.release(); }
   });
 });
 
@@ -1219,7 +1267,7 @@ test("PG17: 0059 constraints refuse malformed digests, bands, counters, reasons 
       await client.query("BEGIN");
       // 0059's own constraints: the run stamps (a later migration, with no
       // defaults and no seeded kernel) are given transaction-local defaults
-      // and kernel 1 here; the stamp constraints have their own case.
+      // and the current kernel here; the stamp constraints have their own case.
       const kernel = specStamp.kernel;
       await client.query(`INSERT INTO ${quoted(schema, "analytics_v2_kernels")} (kernel_id, production_commit,
           vendor_manifest_sha256, compute_closure_sha256, price_registry_sha256, price_registry_version, method_version,
@@ -1229,7 +1277,7 @@ test("PG17: 0059 constraints refuse malformed digests, bands, counters, reasons 
       for (const table of ["analytics_v2_runs", "analytics_v2_owner_day", "analytics_v2_cache_bands",
         "analytics_v2_owner_fits", "analytics_v2_owner_model_dates", "analytics_v2_published_daily",
         "analytics_v2_preview"]) {
-        await client.query(`ALTER TABLE ${quoted(schema, table)} ALTER COLUMN kernel_id SET DEFAULT 1,
+        await client.query(`ALTER TABLE ${quoted(schema, table)} ALTER COLUMN kernel_id SET DEFAULT ${kernel.kernelId},
           ALTER COLUMN manifest_version SET DEFAULT 1`);
       }
       await client.query(`ALTER TABLE ${quoted(schema, "analytics_v2_runs")}
@@ -1356,7 +1404,7 @@ test("PG17 (a)(b)(c): full runs write every family, rerun publishes nothing, one
     assert.deepEqual(runs1[0].refusals, [
       { ownerDigest: OWNER_LEGACY, day: null, family: "owner", reason: "non_effective_source_unported" },
     ]);
-    assert.deepEqual(runs1[0].publication, { published: [DAY_1, DAY_2, DAY_3], unchanged: [], blocked: [],
+    assert.deepEqual(runs1[0].publication, { published: [DAY_1, DAY_2, DAY_3], unchanged: [], blocked: [], stampOnlyKept: 0,
       ownerSets: ownerSetWrites(4, 4, 3) });
     assert.ok(Number.isFinite(runs1[0].timings.read) && Number.isFinite(runs1[0].timings.write));
     const heads1 = await publishedRows(pool, schema);
@@ -1386,7 +1434,7 @@ test("PG17 (a)(b)(c): full runs write every family, rerun publishes nothing, one
     assert.equal(second.cursor, "4");
     const runs2 = await runRows(pool, schema);
     assert.equal(runs2.length, 2);
-    assert.deepEqual(runs2[1].publication, { published: [], unchanged: [], blocked: [], ownerSets: ownerSetWrites(0, 0) });
+    assert.deepEqual(runs2[1].publication, { published: [], unchanged: [], blocked: [], stampOnlyKept: 0, ownerSets: ownerSetWrites(0, 0) });
     assert.deepEqual(await publishedRows(pool, schema), heads1, "published heads are byte-identical");
     // Journal events re-queue the days without a source change, at a later
     // --now: the digests exclude releasedAt, so the run row records the three
@@ -1401,7 +1449,7 @@ test("PG17 (a)(b)(c): full runs write every family, rerun publishes nothing, one
     assert.equal(third.unchanged, 3);
     assert.equal(third.cursor, "7");
     assert.deepEqual((await runRows(pool, schema))[2].publication,
-      { published: [], unchanged: [DAY_1, DAY_2, DAY_3], blocked: [], ownerSets: ownerSetWrites(0, 0) });
+      { published: [], unchanged: [DAY_1, DAY_2, DAY_3], blocked: [], stampOnlyKept: 0, ownerSets: ownerSetWrites(0, 0) });
     assert.deepEqual(await publishedRows(pool, schema), heads1, "published heads are byte-identical");
 
     // (c) One owner-day changes: exactly that day's revision moves by one.
@@ -2038,7 +2086,7 @@ test("PG17 (g): a blocked conflict day keeps its prior row, stays pending, and i
     assert.deepEqual(heads2.get(DAY_2), heads1.get(DAY_2), "the blocked day keeps its prior row exactly");
     assert.equal(heads2.get(DAY_3).revision, 2);
     const runs = await runRows(pool, schema);
-    assert.deepEqual(runs.at(-1).publication, { published: [DAY_3], unchanged: [], blocked: [DAY_2],
+    assert.deepEqual(runs.at(-1).publication, { published: [DAY_3], unchanged: [], blocked: [DAY_2], stampOnlyKept: 0,
       ownerSets: ownerSetWrites(0, 1) });
     assert.deepEqual(runs.at(-1).refusals.filter((refusal) => refusal.family === "daily"),
       [{ ownerDigest: OWNER_A, day: DAY_2, family: "daily", reason: "source_conflict_or_order" }]);
@@ -2936,6 +2984,7 @@ test("refresh read timeout preserves its closed failure and SQLSTATE without com
     };
     await assert.rejects(job.runAnalyticsRefresh({ argv: ["--mode=full", "--schema=synthetic"],
       env: jobEnvironment({ PG_TEST_HOST: "127.0.0.1" }), dependencies: { createPool: () => pool, kernelIdentity,
+        catalogModules: compiledCatalogModules,
         modules: { pipeline, store: { ...store,
           async readAnalyticsV2RefreshState() { return WIRING_STATE; },
           async proveAnalyticsV2PriceTransitions() { return []; },
@@ -3767,7 +3816,7 @@ test("PG17 K-PAR: W=2/4/8 x b=1/5/14/70 over the real readers and kernels writes
       const run = await job.runAnalyticsRefresh({
         argv: ["--mode=full", `--schema=${schema}`, `--now=${now}`, `--workers=${workers}`, `--model-block-size=${blockSize}`, "--model-fanout=all"],
         env: jobEnvironment(),
-        dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity,
+        dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity, catalogModules: compiledCatalogModules,
           workerUrl },
       });
       assert.equal(run.state, "complete");
@@ -3798,7 +3847,7 @@ test("PG17 K-PAR: W=2/4/8 x b=1/5/14/70 over the real readers and kernels writes
       const second = await job.runAnalyticsRefresh({
         argv: ["--mode=full", `--schema=${schema}`, `--now=${now}`, `--workers=${workers}`, `--model-block-size=${blockSize}`, "--model-fanout=all"],
         env: jobEnvironment(),
-        dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity,
+        dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity, catalogModules: compiledCatalogModules,
           workerUrl },
       });
       assert.deepEqual(second.published, []);
@@ -3821,7 +3870,7 @@ test("PG17 K-PAR: a compute Worker that cannot run fails the run with a closed c
     const failed = await job.runAnalyticsRefresh({
       argv: ["--mode=full", `--schema=${schema}`, `--now=${now}`, "--workers=2"],
       env: jobEnvironment(),
-      dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity,
+      dependencies: { modules: { store, pipeline: realPipeline() }, createPool: jobPool, kernelIdentity, catalogModules: compiledCatalogModules,
         // A Worker script that exits without a result.
         workerUrl: new URL("data:text/javascript,process.exit(0)") },
     }).then(() => null, (error) => error);
@@ -4230,8 +4279,8 @@ test("PG17 E-OWNERSET: saved owner sets keep departed members, block unfoldable 
     const digests = await a1.ownerSets.analyticsV2ContributionDigests(foreign);
     await pool.query(`INSERT INTO ${contributions} (day, owner_digest, version, daily_values, values_schema, values_sha256,
         stable_values_sha256, devices, price_kernel_id, first_revision, run_id, kernel_id, manifest_version)
-        VALUES ($1, $2, 2, $3::jsonb, $4, $5, $6, 1, 1, $7, $8, 1, 1)`, [today, third.ownerDigest, JSON.stringify(foreign),
-      foreign.schemaVersion, digests.valuesSha256, digests.stableValuesSha256, heads1.get(today).revision + 1, randomUUID()]);
+        VALUES ($1, $2, 2, $3::jsonb, $4, $5, $6, 1, $9, $7, $8, $9, 1)`, [today, third.ownerDigest, JSON.stringify(foreign),
+      foreign.schemaVersion, digests.valuesSha256, digests.stableValuesSha256, heads1.get(today).revision + 1, randomUUID(), specStamp.kernel.kernelId]);
     journal.push({ sequence: journal.length + 1, day: today });
     const run4 = await runJob({ schema, now, pipeline });
     assert.deepEqual([run4.published, run4.blocked], [[], [today]]);
@@ -4864,7 +4913,7 @@ test("PG17: the production target path runs a full refresh on the real clock and
       env: runEnv,
       dependencies: {
         modules: { store, pipeline: createSpecPipeline({ beforeCompute: () => { computed += 1; } }) },
-        kernelIdentity,
+        kernelIdentity, catalogModules: compiledCatalogModules,
         createConnector: () => ({ close() {} }),
         // The Cloud SQL target resolved from the contract, served by the local cluster.
         createPool: async (database) => {
@@ -5012,7 +5061,7 @@ test("PG17: the time guard refuses with a receipt before the deadline and writes
     await assert.rejects(job.runAnalyticsRefresh({
       argv: ["--mode=full", `--schema=${schema}`, `--now=${now}`],
       env: jobEnvironment({ ANALYTICS_V2_REFRESH_TASK_TIMEOUT_SECONDS: "3600" }),
-      dependencies: { modules: { store, pipeline }, createPool: jobPool, wallClock, kernelIdentity },
+      dependencies: { modules: { store, pipeline }, createPool: jobPool, wallClock, kernelIdentity, catalogModules: compiledCatalogModules },
     }), (error) => {
       assert.equal(error.code, "ANALYTICS_V2_REFRESH_DEADLINE_EXCEEDED");
       assert.ok(["read", "compute"].includes(error.phase), error.phase);
@@ -5041,7 +5090,7 @@ test("PG17: the time guard refuses with a receipt before the deadline and writes
           throw Object.assign(new Error("ANALYTICS_V2_OUTPUT_BUDGET_EXCEEDED"), {
             code: "ANALYTICS_V2_OUTPUT_BUDGET_EXCEEDED", accountBytes: 70 * MIB + 1, outputBudgetBytes: 70 * MIB });
         },
-      } }, createPool: jobPool, kernelIdentity },
+      } }, createPool: jobPool, kernelIdentity, catalogModules: compiledCatalogModules },
     }).then(() => null, (error) => error);
     assert.equal(refused?.code, "ANALYTICS_V2_OUTPUT_BUDGET_EXCEEDED");
     assert.equal(refused.phase, "compute");

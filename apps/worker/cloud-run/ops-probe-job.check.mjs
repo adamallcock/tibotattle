@@ -59,7 +59,8 @@ function refusedWith(code, run) {
 test("the probe names are closed, split by job, and carry no ledger, tombstone, replay or erasure signal", () => {
   assert.equal(contract.OPS_PROBE_SCHEMA, "tibotattle-ops-probe-v1");
   assert.deepEqual([...contract.OPS_PROBE_STATES], ["ok", "unavailable"]);
-  assert.deepEqual([...contract.OPS_PROBE_JOB_NAMES], ["ops-runtime-probe", "ops-backup-audit"]);
+  assert.deepEqual([...contract.OPS_PROBE_JOB_NAMES], ["ops-runtime-probe", "ops-backup-audit", "unseen-token-probe"]);
+  assert.deepEqual(Object.keys(contract.OPS_PROBE_JOBS), [...contract.OPS_PROBE_JOB_NAMES]);
   assert.deepEqual([...contract.OPS_PROBE_NAMES].sort(), [
     "analytics_journal_lag_sequences", "analytics_journal_oldest_undelivered_age_seconds",
     "analytics_journal_pending_events", "analytics_refresh_completed_age_seconds", "backup_audit_level",
@@ -78,6 +79,8 @@ test("the probe names are closed, split by job, and carry no ledger, tombstone, 
   assert.deepEqual([...contract.opsProbeNamesForJob("ops-backup-audit")].sort(),
     ["backup_audit_level", "backup_last_automated_age_hours", "backup_pitr_enabled"]);
   assert.equal(contract.opsProbeNamesForJob("ops-runtime-probe").length, contract.OPS_PROBE_NAMES.length - 3);
+  // K-DETECT (S-OPS C) writes its own line (tibotattle-unseen-token-probe-v1), never an OPS_PROBES signal.
+  assert.deepEqual([...contract.opsProbeNamesForJob("unseen-token-probe")], []);
   assert.deepEqual(contract.OPS_PROBE_NAMES.filter((name) => contract.OPS_PROBES[name].kind === "counter").sort(),
     ["database_conflicts_total", "database_deadlocks_total"]);
   assert.deepEqual(contract.OPS_PROBE_NAMES.filter((name) => contract.OPS_PROBES[name].perClass).sort(),
@@ -181,6 +184,21 @@ test("the job definitions are the item's contract: cadence, timeouts, pools, acc
   // The probe's bounds are the ones the module enforces.
   assert.equal(probe.OPS_RUNTIME_PROBE_ENTRY, runtime.entry);
   assert.equal(audit.OPS_BACKUP_AUDIT_ENTRY, backup.entry);
+  // K-DETECT (S-OPS C): daily, read-only on one primary connection, as the runtime
+  // account and the probe class, its one bounded read inside a deadline that ends
+  // before the task timeout. Its line is its own schema, so it has no signal here
+  // (cloud-run/unseen-token-probe-job.check.mjs checks the job against this definition).
+  const unseen = contract.OPS_PROBE_JOBS["unseen-token-probe"];
+  assert.deepEqual({ ...unseen, pools: { ...unseen.pools }, permissions: [...unseen.permissions], env: [...unseen.env] }, {
+    entry: "unseen-token-probe-job", schedule: "15 5 * * *", timeoutSeconds: 300, deadlineSeconds: 240,
+    account: "runtime", pools: { primary: 1 }, access: "read-only", applicationName: "tibotattle-ops-probe",
+    statementTimeoutMilliseconds: 120_000, lockTimeoutMilliseconds: 500, permissions: [], env: [...runtime.env],
+  });
+  assert.ok(unseen.deadlineSeconds < unseen.timeoutSeconds, "the deadline ends the run before the task timeout");
+  assert.ok(unseen.statementTimeoutMilliseconds < unseen.deadlineSeconds * 1_000, "the read fits inside the deadline");
+  assert.equal(contract.opsActivityClass(unseen.applicationName), "probe");
+  assert.equal(Object.isFrozen(unseen) && Object.isFrozen(unseen.pools) && Object.isFrozen(unseen.env)
+    && Object.isFrozen(unseen.permissions), true);
 });
 
 test("buildOpsProbeLine builds the closed ok and unavailable shapes", () => {
@@ -404,6 +422,23 @@ test("each job reads a closed environment and refuses everything else", () => {
   refusedWith("POSTGRES_IAM_USER_INVALID", run("ops-runtime-probe", (env) => { env.POSTGRES_IAM_USER = "a b"; }));
   refusedWith("OPS_PROBE_ENVIRONMENT_INVALID", () => contract.readOpsProbeEnvironment(null, "ops-runtime-probe"));
   refusedWith("OPS_PROBE_ENVIRONMENT_INVALID", () => contract.readOpsProbeEnvironment({}, "no-such-job"));
+  // K-DETECT reads the runtime probe's closed environment and refuses what it refuses.
+  const unseenEnv = { ...RUNTIME_ENV, CLOUD_RUN_JOB: "synthetic-unseen-token-probe" };
+  assert.deepEqual({ ...contract.readOpsProbeEnvironment(unseenEnv, "unseen-token-probe") },
+    { ...runtime, job: "unseen-token-probe", cloudRunJob: "synthetic-unseen-token-probe" });
+  const unseenRun = (mutate) => () => {
+    const env = { ...unseenEnv };
+    mutate(env);
+    return contract.readOpsProbeEnvironment(env, "unseen-token-probe");
+  };
+  refusedWith("OPS_PROBE_HOST_MODE_FORBIDDEN", unseenRun((env) => { env.HOST_MODE = "postgres-production"; }));
+  refusedWith("OPS_PROBE_CONTEXT_INVALID", unseenRun((env) => { env.K_SERVICE = "svc"; }));
+  refusedWith("OPS_PROBE_LOCAL_ENDPOINT_FORBIDDEN", unseenRun((env) => { env.PG_TEST_PORT = "55433"; }));
+  refusedWith("OPS_PROBE_TUNABLE_FORBIDDEN", unseenRun((env) => { env.OPS_PROBE_DAY = "2026-10-01"; }));
+  refusedWith("OPS_PROBE_SECRET_FORBIDDEN", unseenRun((env) => { env.CATALOG_SIGNING_PRIVATE_KEY = SENTINEL; }));
+  for (const name of ["PRIMARY_DATABASE", "PRIMARY_SCHEMA", "POSTGRES_IAM_USER"]) {
+    refusedWith(`${name}_MISSING`, unseenRun((env) => { delete env[name]; }));
+  }
 });
 
 // ---------------------------------------------------------------------------

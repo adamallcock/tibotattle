@@ -117,6 +117,7 @@ async function newSchemaName(label) {
 async function promotedSchema(label) {
   const schema = await newSchemaName(label);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
   assert.equal(applied.migrations.at(-2)?.name, PERFORMANCE_MIGRATION_NAME);
   assert.equal(applied.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql");
   await setControls(schema, { uploadRegistration: true, processing: true });

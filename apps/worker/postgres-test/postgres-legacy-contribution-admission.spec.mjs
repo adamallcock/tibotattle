@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations, readPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations, applyPostgresMigrations, readPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import {
   DENSE_ORACLE_SOURCE_COMMIT,
   materializeD43c8f92,
@@ -379,6 +379,7 @@ async function withTwin(operation) {
     await applyStockAndStagedMigrations({
       role: "primary", schema, pool, stagedFiles: [await legacyAdmissionMigration()],
     });
+    await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
     return await operation({ twin: new Twin(d1, pool), pool, schema, d1 });
   } finally {
     if (created) await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});

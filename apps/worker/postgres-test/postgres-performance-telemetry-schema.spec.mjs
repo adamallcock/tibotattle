@@ -115,6 +115,7 @@ async function newSchemaName(label) {
 async function promotedSchema(label) {
   const schema = await newSchemaName(label);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
   assert.equal(applied.migrations.at(-2)?.name, PERFORMANCE_MIGRATION_NAME);
   assert.equal(applied.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql");
   return schema;
@@ -227,6 +228,9 @@ test("0079 stays in the promoted prefix: a pre-0079 schema lacks it and is not c
   assert.equal(prefix.target.version, 79);
   assert.equal(prefix.applied, 78);
   const full = await promotedSchema("full");
+  // Compare the primary chain alone when checking the objects added by 0079.
+  const primaryOnly = await newSchemaName("primary");
+  await applyPostgresMigrations({ role: "primary", schema: primaryOnly, pool });
   const expected = modules.runtime.POSTGRES_RUNTIME_MIGRATIONS.primary;
   assert.equal(expected.length, 80);
   assert.equal(expected.at(-2).name, PERFORMANCE_MIGRATION_NAME);
@@ -245,7 +249,7 @@ test("0079 stays in the promoted prefix: a pre-0079 schema lacks it and is not c
   // Exactly the reviewed relations are new; the draft's community_model_performance_* never exist.
   const tables = async (schema) => new Set((await pool.query(`SELECT table_name FROM information_schema.tables
       WHERE table_schema = $1 AND table_type = 'BASE TABLE'`, [schema])).rows.map((row) => row.table_name));
-  const [beforeTables, fullTables] = [await tables(before), await tables(full)];
+  const [beforeTables, fullTables] = [await tables(before), await tables(primaryOnly)];
   assert.deepEqual([...fullTables].filter((name) => !beforeTables.has(name)).sort(), [...NEW_TABLES]);
   assert.equal([...fullTables].some((name) => name.startsWith("community_model_performance")), false);
   // No new analytics_v2_% table holds an owner digest (out of the offline-purge inventory).
@@ -254,14 +258,14 @@ test("0079 stays in the promoted prefix: a pre-0079 schema lacks it and is not c
   const ownerColumns = await pool.query(`SELECT table_name, column_name FROM information_schema.columns
       WHERE table_schema = $1 AND table_name = ANY($2::text[])
         AND column_name IN ('owner_digest', 'participant_id', 'device_id', 'enrollment_device_id')`,
-  [full, [...newAnalytics, "telemetry_performance_refusal_counts"]]);
+  [primaryOnly, [...newAnalytics, "telemetry_performance_refusal_counts"]]);
   assert.deepEqual(ownerColumns.rows, []);
 
   // Every new function is plpgsql and pins its search_path.
   const functions = async (schema) => new Map((await pool.query(`SELECT p.proname, l.lanname, p.proconfig
       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang
      WHERE n.nspname = $1`, [schema])).rows.map((row) => [row.proname, row]));
-  const [beforeFunctions, fullFunctions] = [await functions(before), await functions(full)];
+  const [beforeFunctions, fullFunctions] = [await functions(before), await functions(primaryOnly)];
   const added = [...fullFunctions.values()].filter((row) => !beforeFunctions.has(row.proname));
   assert.deepEqual(added.map((row) => row.proname).sort(), [
     "accountless_telemetry_performance_authorization_admission",

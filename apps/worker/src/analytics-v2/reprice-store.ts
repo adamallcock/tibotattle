@@ -1,10 +1,48 @@
-/** Separate bounded plan/execute lane. Neither advances the journal nor rewrites owner-day evidence. */
-import { withPostgresRead, withPostgresMutation, type PostgresPool } from "../postgres-client";
+/**
+ * Separate bounded plan/execute lane. Neither advances the journal nor rewrites owner-day evidence.
+ *
+ * READ COMMITTED EXECUTE (S-PRICE D-S7; AUD-SA finding 1). Every analytics
+ * writer calls the catalog write guard (store-price.ts
+ * assertAnalyticsV2WriteIdentity) inside its own write transaction, and the
+ * guard runs only in READ COMMITTED: under REPEATABLE READ a snapshot fixed
+ * before its SHARE locks could hide a pin committed in between. So the
+ * execute's one transaction is READ COMMITTED (a plain BEGIN; a role or
+ * database default of another isolation makes the guard refuse, which
+ * surfaces as ANALYTICS_V2_CATALOG_STORE_UNAVAILABLE and writes nothing), the
+ * guard runs in it before any write, and its locks are held to commit.
+ *
+ * Why the execute's reads are still one consistent view under per-statement
+ * snapshots. Before its first snapshot-taking statement the transaction takes
+ * SHARE locks on every source another writer can change: the published heads,
+ * saved owner sets, contributions, bootstrap receipts, owner-day price rows,
+ * owner links and aggregate exclusions (no writer can commit to them until
+ * this transaction ends; the lock waits are bounded by the lock timeout). It
+ * then takes the analytics_v2_refresh advisory key, which the refresh Job holds
+ * for its whole run and its store retakes in its write transaction. Every
+ * other table the execute reads is written only by a holder of that key:
+ * analytics_v2_reprice_runs, analytics_v2_price_equivalences and
+ * analytics_v2_contribution_price_inputs (this execute and the refresh store's
+ * owner-set writer), analytics_v2_runs (the refresh store), and the kernel and
+ * price-identity tables (analytics_v2_kernels, _kernel_prices, _price_cards,
+ * _kernel_cards, _pricing_classes, _kernel_pricing_classes, _manifest_prices,
+ * _manifest_cards, _manifest_pricing_classes, _price_identity_catalogs: the
+ * run-kernel and identity registration both writers run).
+ *
+ * S-DELTA §6.4: the execute registers its identity for EVERY manifest
+ * version, version 1 included, so the catalog the reprice priced under is
+ * named before any equivalence is recorded under it, and the origin's serving
+ * read (which matches the catalog core) can serve a version-1 equivalence. The catalog tables are read only after the
+ * guard SHARE-locks them. So nothing the execute reads can change between its
+ * statements, and the plan digest it recomputes is the digest of one state.
+ */
+import { withPostgresRead, withPostgresMutation, type PostgresPool, type PostgresClient } from "../postgres-client";
 import { canonicalJson } from "../canonical-json";
 import { ANALYTICS_V2_REFRESH_LOCK_KEY, ANALYTICS_V2_TABLES as T, type AnalyticsV2DailyMember } from "./contract";
 import { quotedSchema } from "./owners";
-import { validRunStamp, registerAnalyticsV2RunKernel, analyticsV2DailyContentSha256,
+import { validRunStamp, validCatalogGuard, registerAnalyticsV2RunKernel, analyticsV2DailyContentSha256,
+  ANALYTICS_V2_WRITE_IDENTITY_CODES, AnalyticsV2StoreError, type AnalyticsV2CatalogGuard,
   type PreparedDailyCandidate } from "./store-run";
+import { assertAnalyticsV2WriteIdentity, registerAnalyticsV2PriceIdentity } from "./store-price";
 import { writeAnalyticsV2PublishedDaily } from "./store-publication";
 import { writeAnalyticsV2OwnerSets } from "./store-owner-sets";
 import { analyticsV2ContributionDigests } from "./owner-sets";
@@ -27,19 +65,51 @@ const REFUSALS = ["owner_set_unavailable","member_link_unavailable","price_input
   "reprice_membership_or_evidence_drift"] as const;
 export interface AnalyticsV2RepricePlanOptions {
   readonly schema: string; readonly bounds: AnalyticsV2RepriceBounds; readonly stamp: AnalyticsV2RunStamp;
+  /**
+   * S-PRICE: the catalog this process bound (S-BIND's catalogGuard), re-proved
+   * by the write guard at execute. Required when stamp.manifestVersion >= 2;
+   * absent means { manifestVersion: 1, manifestDigest: null } (store-run.ts
+   * validCatalogGuard). Planning reads it for nothing.
+   */
+  readonly catalogGuard?: AnalyticsV2CatalogGuard;
 }
 export interface AnalyticsV2RepriceExecutionReceipt {
   readonly schema: "analytics-v2-reprice-execution-v1"; readonly status: "complete"; readonly planSha256: string;
   readonly counts: { planned: number; changed: number; equivalent: number; unchanged: number; refused: number; contributionVersions: number };
   readonly refusals: Readonly<Record<AnalyticsV2RepriceRefusal,number>>; readonly replayed: boolean;
 }
-const preserve = (error: unknown): Error | null => error instanceof AnalyticsV2RepriceError ? error : null;
+/** The write-identity refusals the lane passes through with their own closed codes (S-PRICE section 5.8). */
+const writeIdentityRefusal = (error: unknown): error is AnalyticsV2StoreError => error instanceof AnalyticsV2StoreError
+  && (ANALYTICS_V2_WRITE_IDENTITY_CODES as readonly string[]).includes(error.code);
+const preserve = (error: unknown): Error | null => error instanceof AnalyticsV2RepriceError || writeIdentityRefusal(error)
+  ? error : null;
+/**
+ * Stored price inputs can contain masked models. Only source replay can recover
+ * those names, so this lane waits until the reviewed source queue is complete.
+ */
+async function assertCatalogReplayComplete(client: PostgresClient, schema: string): Promise<void> {
+  const schemaReady = await client.query<{ present: boolean }>(`SELECT
+    to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL
+      AND to_regclass($3) IS NOT NULL AS present`,
+    [`${schema}.catalog_recompute_days`, `${schema}.catalog_recompute_completions`, `${schema}.catalog_pin_events`]);
+  if (schemaReady.rows[0]?.present !== true) repriceFail("ANALYTICS_V2_REPRICE_SCHEMA_UNAVAILABLE");
+  const result = await client.query<{ pending: boolean }>(`SELECT EXISTS (
+    SELECT 1 FROM ${schema}.catalog_recompute_days q
+    WHERE q.event_no=(SELECT max(event_no) FROM ${schema}.catalog_pin_events)
+      AND NOT EXISTS (SELECT 1 FROM ${schema}.catalog_recompute_completions c
+        WHERE c.event_no=q.event_no AND c.day=q.day)
+    ) AS pending`);
+  if (result.rows.length !== 1 || result.rows[0]?.pending !== false) {
+    repriceFail("ANALYTICS_V2_REPRICE_PLAN_CHANGED");
+  }
+}
 /** Planning is genuinely read-only: counts, cap flags and a digest only. */
 export async function planAnalyticsV2Reprice(pool: PostgresPool, options: AnalyticsV2RepricePlanOptions) {
   const bounds = validAnalyticsV2RepriceBounds(options.bounds), stamp = validRunStamp(options.stamp);
   try {
     return await withPostgresRead(pool,async (client) => {
       const metadata = await readAnalyticsV2RepriceMetadata(client,{ schema: options.schema,bounds,stamp });
+      await assertCatalogReplayComplete(client, quotedSchema(options.schema));
       return { schema: "analytics-v2-reprice-plan-v1" as const,status: "planned" as const,
         planSha256: metadata.planSha256,counts: metadata.counts,caps: metadata.caps,target: analyticsV2RepriceTarget(stamp) };
     },{ statementTimeoutMilliseconds: 15000,lockTimeoutMilliseconds: 250,operation: "analytics_v2.reprice_plan",preserveSafeError: preserve });
@@ -51,6 +121,9 @@ export async function executeAnalyticsV2Reprice(pool: PostgresPool, options: Ana
 }): Promise<AnalyticsV2RepriceExecutionReceipt> {
   const bounds = validAnalyticsV2RepriceBounds(options.bounds),stamp = validRunStamp(options.stamp);
   const s = quotedSchema(options.schema),target = analyticsV2RepriceTarget(stamp);
+  let catalogGuard: AnalyticsV2CatalogGuard;
+  try { catalogGuard = validCatalogGuard(options.catalogGuard, stamp); }
+  catch { return repriceFail("ANALYTICS_V2_REPRICE_INVALID"); }
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(options.runId)
     || !/^[0-9a-f]{64}$/u.test(options.expectedPlanSha256) || !Number.isSafeInteger(options.nowMs) || options.nowMs < 0) {
     repriceFail("ANALYTICS_V2_REPRICE_INVALID");
@@ -108,6 +181,12 @@ export async function executeAnalyticsV2Reprice(pool: PostgresPool, options: Ana
       }
       const releasedAt = new Date(options.nowMs).toISOString();
       await registerAnalyticsV2RunKernel(client,s,stamp,releasedAt);
+      // S-PRICE: the write identity, catalog guard included (READ COMMITTED; its locks are held to commit),
+      // for every manifest version; the identity, with the catalog it names (S-DELTA §6.4), is registered
+      // before anything is stamped with it, version 1 included.
+      const identity = await assertAnalyticsV2WriteIdentity(client,s,{ stamp,guard: catalogGuard,nowMs: options.nowMs });
+      await assertCatalogReplayComplete(client, s);
+      await registerAnalyticsV2PriceIdentity(client,s,{ stamp,identity,registeredAt: releasedAt });
       const newer = await client.query<{ newest: number | null }>(`SELECT max(kernel_id)::integer AS newest FROM ${s}.${R.runs}`);
       if((newer.rows[0]?.newest ?? 0) > target.kernelId) repriceFail("ANALYTICS_V2_REPRICE_INVALID");
       const publication = await writeAnalyticsV2PublishedDaily(client,s,{ dailyCandidates: candidates,revisionSeed: 0 },
@@ -146,7 +225,10 @@ export async function executeAnalyticsV2Reprice(pool: PostgresPool, options: Ana
           options.expectedPlanSha256,target.kernelId,target.manifestVersion,target.registrySha256,target.pricingMethodVersion,
           bounds,receipt,releasedAt]);
       return receipt;
-    },{ isolationLevel: "repeatable_read",statementTimeoutMilliseconds: 30000,lockTimeoutMilliseconds: 250,
+    },{ isolationLevel: "read_committed",statementTimeoutMilliseconds: 30000,lockTimeoutMilliseconds: 250,
       operation: "analytics_v2.reprice_execute",preserveSafeError: preserve });
-  } catch(error) { if(error instanceof AnalyticsV2RepriceError) throw error; return repriceFail("ANALYTICS_V2_REPRICE_WRITE_FAILED"); }
+  } catch(error) {
+    if(error instanceof AnalyticsV2RepriceError || writeIdentityRefusal(error)) throw error;
+    return repriceFail("ANALYTICS_V2_REPRICE_WRITE_FAILED");
+  }
 }

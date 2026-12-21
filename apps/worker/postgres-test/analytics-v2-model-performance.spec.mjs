@@ -93,6 +93,18 @@ let a2;
 let seedModules;
 let kernelIdentity;
 let pool;
+// Source-level orchestration runs the compiled catalog. Signed binding is
+// exercised by the catalog integration tests and the bundled checks.
+const compiledCatalogSelection = Object.freeze({ source: "compiled", manifestVersion: 1, manifestDigest: null,
+  verified: null, compiledReason: "no_active_manifest", pinEventNo: null,
+  pin: Object.freeze({ mode: "latest_verified", version: null }) });
+const compiledCatalogModules = Object.freeze({
+  async readCatalogSelectionFromPool() { return compiledCatalogSelection; },
+  async readCatalogSelectionIdentity() { return compiledCatalogSelection; },
+  catalogKeyChannelForTarget: () => "staging", catalogTrustedKeys: () => [],
+  catalogPinGuardRefusal: () => null, CatalogPinGuardError: Error, CatalogStoreError: Error,
+  resolveBundledCatalogKernel: (identity) => store.resolveAnalyticsV2Kernel(identity ?? kernelIdentity),
+});
 const schemas = [];
 
 before(async () => {
@@ -125,9 +137,9 @@ before(async () => {
     reconciliation: await load("/src/telemetry-usage-reconciliation.ts"),
     sha256Hex: (await load("/src/crypto.ts")).sha256Hex,
   };
-  // The sources run unbundled, so they carry no build-time kernel identity:
-  // the spec states registry entry 1's (K-STAMP), as the refresh spec does.
-  const kernel = store.analyticsV2KernelRegistry()[0];
+  // The unbundled sources use the current compiled catalog. Select its kernel
+  // identity for the write-time registry proof.
+  const kernel = store.analyticsV2KernelRegistry().at(-1);
   kernelIdentity = Object.freeze({ vendorManifestSha256: kernel.vendorManifestSha256,
     computeClosureSha256: kernel.computeClosureSha256, methodVersion: kernel.methodVersion });
   if (ENDPOINT !== null) {
@@ -223,6 +235,7 @@ async function promotedSchema() {
   schemas.push(schema);
   await pool.query(`CREATE SCHEMA "${schema}"`);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
   assert.equal(applied.migrations.at(-2)?.name, PERFORMANCE_MIGRATION_NAME, "0079 remains in the promoted prefix");
   assert.equal(applied.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql", "the promoted chain ends at 0080");
   await activatePerformanceRuntime(pool, { schema, nowEpoch: SEEDED_AT_MS });
@@ -291,7 +304,8 @@ function runJob(schema, pipeline) {
   return job.runAnalyticsRefresh({
     argv: ["--mode=full", `--schema=${schema}`, `--now=${NOW}`],
     env: jobEnvironment(),
-    dependencies: { modules: { store, pipeline }, createPool: jobPool, kernelIdentity },
+    dependencies: { modules: { store, pipeline }, createPool: jobPool, kernelIdentity,
+      catalogModules: compiledCatalogModules },
   });
 }
 
@@ -397,8 +411,8 @@ test("PG17: the first run with data publishes twelve stamped heads, a rerun writ
     assert.equal(head.payload.end, END);
     // Kernel stamps: the run's kernel and manifest, and the run itself.
     assert.equal(head.kernel_id, row1.kernel_id);
-    assert.equal(head.kernel_id, store.analyticsV2KernelRegistry()[0].kernelId);
-    assert.equal(head.manifest_version, store.analyticsV2BaselineRunStamp(store.analyticsV2KernelRegistry()[0]).manifestVersion);
+    assert.equal(head.kernel_id, store.resolveAnalyticsV2Kernel(kernelIdentity).kernelId);
+    assert.equal(head.manifest_version, store.analyticsV2BaselineRunStamp(store.resolveAnalyticsV2Kernel(kernelIdentity)).manifestVersion);
     assert.equal(head.run_id, run1.runId);
     assert.equal(head.payload_sha256, await performanceContract.analyticsV2PerformanceContentSha256(head.payload));
   }

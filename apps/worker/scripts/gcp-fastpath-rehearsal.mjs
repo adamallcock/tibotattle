@@ -144,7 +144,7 @@ import {
   createSealedSqliteIngestionJournalSource,
   transferPostgresIngestionJournal,
 } from "./postgres-ingestion-journal-transfer.mjs";
-import { applyPostgresMigrations, readPostgresMigrations } from "./postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations, readPostgresMigrations } from "./postgres-migrations.mjs";
 import { applyStockAndStagedMigrations } from "../postgres-test/staged-migrations-harness.mjs";
 import {
   createSealedSqliteTypedLegacyRehearsalSource,
@@ -932,10 +932,11 @@ async function main() {
         let primary;
         let staged = [];
         if (options.stagedPrimary.length === 0) {
-          primary = await applyPostgresMigrations({ role: "primary", schema, pool });
+          primary = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
         } else {
           const applied = await applyStockAndStagedMigrations({ role: "primary", schema, pool,
             stagedFiles: options.stagedPrimary });
+          await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
           primary = { applied: applied.stockApplied, migrations: await readPostgresMigrations({ role: "primary" }) };
           staged = applied.staged.map(({ name, sha256 }) => ({ name, sha256 }));
         }

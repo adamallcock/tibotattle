@@ -695,6 +695,11 @@ async function serveBehindBoundary(req, res, runtime, requestFromNode) {
  * - Every test runtime listens on 127.0.0.1, except the pinned edge-test
  *   Cloud Run pair.
  */
+/** The production runtime's origin catalog binding, when it has one (test runtimes have none). */
+function closeCatalogBinding(runtime) {
+  try { runtime?.catalogBinding?.close(); } catch { /* closing the binding is best effort */ }
+}
+
 export async function serve(runtime) {
   const production = typeof runtime.productionDispatch === "function";
   const edgeTest = typeof runtime.edgeTestRequestFromNode === "function";
@@ -744,6 +749,7 @@ export async function serve(runtime) {
       server.listen(port, host, resolve);
     });
   } catch (error) {
+    closeCatalogBinding(runtime);
     await closeCloudSqlResources(runtime).catch(() => undefined);
     throw Object.assign(new Error("HOST_LISTEN_FAILED"), { code: "HOST_LISTEN_FAILED", cause: error });
   }
@@ -766,6 +772,8 @@ export async function serve(runtime) {
       }, 8_500);
       server.close(finish);
     });
+    // The origin catalog binding stops its refresh timer before its pool closes.
+    closeCatalogBinding(runtime);
     await closeCloudSqlResources(runtime);
   };
   process.once("SIGTERM", () => { void close().then(() => process.exit(0)); });

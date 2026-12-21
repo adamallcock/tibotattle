@@ -398,8 +398,8 @@ async function grantRuntime(pool, schema) {
 }
 
 async function applyPrimaryMigrations(pool, schema) {
-  const { applyPostgresMigrations } = await import("../cloud-run/postgres-migrations.mjs");
-  const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  const { applyCurrentPostgresMigrations } = await import("../cloud-run/postgres-migrations.mjs");
+  const applied = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
   return { applied: applied.applied, latest: applied.migrations.at(-1)?.name ?? null };
 }
 

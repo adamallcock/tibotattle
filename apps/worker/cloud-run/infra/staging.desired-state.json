@@ -34,6 +34,10 @@
       "accountId": "tibotattle-staging-verifier",
       "projectRoles": [],
       "tokenCreators": ["user:adamallcock@gmail.com"]
+    },
+    "catalogOperator": {
+      "accountId": "tibotattle-staging-catalog-ops",
+      "projectRoles": ["roles/cloudsql.client", "roles/cloudsql.instanceUser"]
     }
   },
   "customRole": {
@@ -92,6 +96,10 @@
     },
     "analytics-reprice": {
       "name": "tibotattle-staging-analytics-reprice",
+      "maxConnections": 2
+    },
+    "catalog-operator": {
+      "name": "tibotattle-staging-catalog-operator",
       "maxConnections": 2
     }
   },

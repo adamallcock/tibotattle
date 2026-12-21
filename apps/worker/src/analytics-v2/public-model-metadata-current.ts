@@ -53,11 +53,45 @@ export function buildCurrentPublicModelMetadata(
   return Object.freeze(entries);
 }
 
+/** The compiled current roster, or null when the compiled catalog drifted
+ * from the one it was reviewed against (CurrentPublicModelMetadataError). Any
+ * other failure still throws. */
+export function compiledCurrentPublicModelMetadataOrNull(): readonly PublicModelMetadataEntry[] | null {
+  try {
+    return buildCurrentPublicModelMetadata([{ models: [["gpt-6.3-astra"], ["gpt-6.2-astra-law"]] }] as never);
+  } catch (error) {
+    if (error instanceof CurrentPublicModelMetadataError) return null;
+    throw error;
+  }
+}
+
 /** Only a validated current (v1.5) or retained Pro 10x (v1.4) projection
  * receives current presentation. The retained v1.3 object, an absent
- * projection, and every value stay unchanged. */
-export function withCurrentPublicModelMetadata(graph: ReturnType<typeof projectPublicAllowanceGraphForGcp>) {
+ * projection, and every value stay unchanged. `roster` is the origin catalog
+ * binding's current roster (the roster-from-data rule, decision record
+ * 2026-10-11 origin catalog binding): undefined (the default) is the compiled
+ * current roster above; an array is the pinned manifest's public roster
+ * (catalogPublicRoster, already block-validated); null withholds a v1.4 or
+ * v1.5 graph whole, never filling it with the compiled list. Drift in the
+ * compiled current roster also withholds the graph (null) instead of failing
+ * the whole daily response, the rule d4bf32371 set for the legacy handler. */
+export function withCurrentPublicModelMetadata(graph: ReturnType<typeof projectPublicAllowanceGraphForGcp>,
+  roster?: readonly PublicModelMetadataEntry[] | null) {
   if (graph === null || (graph.breakdowns.schemaVersion !== PUBLIC_ALLOWANCE_BREAKDOWNS_V14_SCHEMA_VERSION
     && graph.breakdowns.schemaVersion !== PUBLIC_ALLOWANCE_BREAKDOWNS_V15_SCHEMA_VERSION)) return graph;
-  return { breakdowns: { ...graph.breakdowns, modelConfig: buildCurrentPublicModelMetadata(graph.breakdowns.days) } };
+  if (roster === null) return null;
+  if (roster !== undefined && !isPublicModelMetadataBlock(roster)) throw new CurrentPublicModelMetadataError();
+  let modelConfig = roster;
+  if (modelConfig === undefined) {
+    try { modelConfig = buildCurrentPublicModelMetadata(graph.breakdowns.days); }
+    catch (error) { if (error instanceof CurrentPublicModelMetadataError) return null; throw error; }
+  }
+  if (modelConfig === null) return null;
+  // Keep model tuples within the same verified public roster as their labels.
+  // Independent plan totals retain all qualifying evidence.
+  const publicIds = new Set(modelConfig.map(({ id }) => id));
+  const days = graph.breakdowns.days.map((day) => ({
+    ...day, models: day.models.filter(([id]) => publicIds.has(id)),
+  }));
+  return { breakdowns: { ...graph.breakdowns, days, modelConfig } };
 }

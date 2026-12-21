@@ -475,14 +475,34 @@ the owning kernel and analytics gates on the merged tree. This fix branch's
 focused checks do not qualify its retained branch-local kernel closure, deployment
 or combined performance; those remain integrator gates.
 
+## Signed model catalog
+
+The default selection uses the running kernel's compiled rates and the
+version 1 compatibility stamp. A signed version 3 can bootstrap a store
+without historical signatures. Loading a file does not change the selected
+catalog. Explicit pins bind recognition, effective-dated prices and public
+metadata to one digest. Before a production selection change, compare
+retained evidence and approve any historical differences. The next full
+refresh processes the recorded days in bounded batches.
+
+The runtime can read the six catalog control tables. Only a separately
+provisioned operator job may append to them. The schema owner applies
+`postgres/catalog-operator-grants.sql` after the runtime grant checks.
+Keep this identity separate from the web service and scheduled refreshes.
+
+See [hosted review and recovery](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md)
+for the deployment lineage, operator commands and proof limits. Run
+`npm run catalog:manifest:check` here to check signing, then use
+`npm run catalog:e2e:check` and `npm run catalog:e2e:bundled:check` with a
+disposable PostgreSQL 17 cluster and the built Cloud Run jobs. These tests
+generate ephemeral keys. They never need the owner's signing credentials.
+
 ## Client classification compatibility
 
-The source contract accepts known `promax` plan attribution and the reviewed
-`gpt-6.1-sol` identity. This intake contract does not change the public allowance
-normalization or qualify installed-client uploads. The immutable catalog
-`catalog/manifest-0001.json` and its public model roster stay at their original
-identity; kernel11 and intake use the separately identified compiled v0.9 price
-registry. No catalog successor is loaded or activated by this change.
+The intake contract accepts known `promax` plan attribution and the reviewed
+`gpt-6.1-sol` identity. The original `catalog/manifest-0001.json` cutover
+record remains immutable. Catalog updates do not revise the upload contract,
+public allowance normalization or installed-client consent.
 
 Primary migration `0076_classification_correction_links.sql` follows the existing
 `0075_github_distribution_manifest_visibility.sql` without changing its bytes.
@@ -501,7 +521,7 @@ verified again when reading it. A partial parser, changed token count,
 changed identity or changed timestamp cannot use this rule.
 
 After reconciling duplicates, analytics can resolve a v1.2 name with an
-unknown provider against the compiled Codex catalog. Until review, public
+unknown provider against the selected Codex catalog. Until review, public
 analytics show it as unknown. The private submitted name stays intact so a
 later computation can recognize it. A literal `unknown` still requires a
 qualified replacement from the contributing device.

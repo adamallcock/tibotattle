@@ -7,7 +7,7 @@ import { Buffer } from 'node:buffer';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script, createContext } from 'node:vm';
-import { cloudRunBuildPlugins } from './node-host-build.mjs';
+import { analyticsKernelBuildPlugins, cloudRunBuildPlugins } from './node-host-build.mjs';
 import { assertTelemetryByteBoundsBinding, telemetryByteBoundsSource, bindTelemetryByteBoundsSource,
   TELEMETRY_BYTE_BOUNDS_POLICY } from './telemetry-byte-bounds-binding.mjs';
 import { computeAnalyticsKernelIdentity } from './analytics-kernel-closure.mjs';
@@ -16,6 +16,8 @@ const workerRoot=resolve(dirname(fileURLToPath(import.meta.url)),'..'),vendorRoo
 const source=telemetryByteBoundsSource(workerRoot),host=resolve(workerRoot,'cloud-run/node-host-primitives.mjs');
 const options={bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:cloudRunBuildPlugins(workerRoot),
   external:['@google-cloud/cloud-sql-connector','google-auth-library','jsonc-parser','pg']};
+// The kernel identity is the analytics builds' (S-BIND: their plugins add the catalog binding).
+const analyticsOptions={...options,plugins:analyticsKernelBuildPlugins(workerRoot)};
 export async function loadComposedBounds({directory,platform='node',format='esm',entry=source}={}) {
   const result=await build({...options,platform,format,plugins:cloudRunBuildPlugins(workerRoot),entryPoints:[entry],write:false,metafile:true,
     ...(format==='iife'?{globalName:'PortableBounds'}:{})});
@@ -55,7 +57,7 @@ test('browser, IIFE and non-target defaults keep portable original source',async
   }
 });
 test('compute closure and applicable pricing identity hash exact host and binding policy bytes',async()=> {
-  const identity=read=>computeAnalyticsKernelIdentity({build,options,vendorRoot,...(read?{read}:{})});
+  const identity=read=>computeAnalyticsKernelIdentity({build,options:analyticsOptions,vendorRoot,...(read?{read}:{})});
   const baseline=await identity();assert.ok(baseline.names.includes('apps/worker/cloud-run/telemetry-byte-bounds-binding.mjs'));
   const isPricerInput=baseline.pricerNames.includes('apps/worker/cloud-run/telemetry-byte-bounds-binding.mjs');
   assert.equal(isPricerInput,baseline.pricerNames.includes('apps/worker/vendor/analytics-d43c8f92/packages/telemetry-contract/src/primitives.js'));
@@ -69,9 +71,9 @@ test('compute closure and applicable pricing identity hash exact host and bindin
   // contribute code, so its transformation policy must enter that class.
   const reachedBuild=args=>build(args.stdin?.sourcefile==='<analytics-v2-pricer-entry>'
     ?{...args,stdin:{...args.stdin,contents:args.stdin.contents+`\nexport { assertTelemetryClientBounds } from ${JSON.stringify(source)};`}}:args);
-  const reached=await computeAnalyticsKernelIdentity({build:reachedBuild,options,vendorRoot});
+  const reached=await computeAnalyticsKernelIdentity({build:reachedBuild,options:analyticsOptions,vendorRoot});
   assert.ok(reached.pricerNames.includes('apps/worker/cloud-run/telemetry-byte-bounds-binding.mjs'));
-  const changed=await computeAnalyticsKernelIdentity({build:reachedBuild,options,vendorRoot,
+  const changed=await computeAnalyticsKernelIdentity({build:reachedBuild,options:analyticsOptions,vendorRoot,
     read:async path=>Buffer.concat([await readFile(path),...(path===TELEMETRY_BYTE_BOUNDS_POLICY?[Buffer.from('\n// reached pricing policy')]:[])])});
   assert.notEqual(changed.pricerSha256,reached.pricerSha256);
 });

@@ -18,8 +18,11 @@ changes with separate migration, deployment and publication gates. This runbook
 grants no permission to migrate, deploy, apply infrastructure
 or execute a production Job. Each is an owner-only protected step.
 The operator retains the exact source commit, image digest, registered kernel,
-manifest version, target configuration, plan receipt and operation identity
-before any separately authorized execution.
+manifest version and digest, effective price registry, target configuration,
+plan receipt and operation identity before any separately authorized execution.
+The catalog-aware contract below is source behavior. Follow the
+[hosted catalog runbook](./2026-12-21-hosted-catalog-activation.md) for separate
+activation and deployment gates.
 
 The maintained CLI is [analytics-reprice.mjs](../../apps/worker/cloud-run/analytics-reprice.mjs),
 bundled as `apps/worker/cloud-run/dist/analytics-reprice.mjs`. Its contract is
@@ -50,24 +53,34 @@ calendar dates `--from-day` and `--through-day`, and all three bounds:
 The domain also limits selected input events to 500,000 and exclusion rows to
 10,000. Planning fetches metadata, not contribution bodies or compressed input
 bodies. It returns `analytics-v2-reprice-plan-v1`, aggregate counts, cap flags,
-a plan SHA256 and the compiled target's kernel/manifest/registry/pricing-method
+a plan SHA256 and the bound target's kernel/manifest/registry/pricing-method
 identity. A cap flag means the bounded result is incomplete; counts are not
 whole-history totals. Execution refuses every capped plan. Planning does not
 prove that every selected contribution will qualify for repricing.
 
-The digest binds the exact bounds and target, selected day/revision/payload and
-run stamps, saved contribution/source metadata, and the exclusion digest.
+The plan digest binds the exact bounds and target, selected day/revision/payload
+and run stamps, saved contribution/source metadata, and the exclusion digest.
+The Job also reports the catalog source, version, signed manifest digest, pin
+and effective registry digest. The operator retains these with the plan.
 Execution additionally requires `--run-id=<UUID>` and
-`--expected-plan-sha256=<reviewed lowercase SHA256>`. Neither is permitted in
-plan mode. Duplicate or unknown flags fail closed. There is no implicit execute,
-automatic retry, pagination expansion, HTTP endpoint or credential override.
+`--expected-plan-sha256=<reviewed lowercase SHA256>`. A signed-manifest
+execution also requires `--expected-catalog-sha256=<reviewed manifest digest>`
+when invoking the Job directly. The operator forwards it from the sealed plan.
+The Job refuses a missing or changed digest before dispatch. Compiled version 1
+requires no catalog digest and rejects one if supplied. Execution arguments are
+not permitted in plan mode. Duplicate or unknown flags fail closed. There is no
+implicit execute, automatic retry, pagination expansion, HTTP endpoint or
+credential override.
 
 Production inherits the refresh Job's closed environment and IAM connection,
 uses `PRIMARY_SCHEMA` and the real clock, and forbids `--schema` and `--now`
 overrides. Synthetic local targets may select their isolated schema; a test
-clock requires the existing refresh test-clock guard. The compiled registry
-must match the kernel's registered registry identity. Record the image/source
-binding externally; there is no CLI flag that substitutes a different kernel.
+clock requires the existing refresh test-clock guard. For compiled version 1,
+the effective registry must match the kernel's registered registry identity.
+For a signed manifest, the Job verifies the selected manifest and binds its
+effective registry before loading the pricing modules. Record the image/source
+binding externally. No flag substitutes a different kernel. The Job rechecks
+the catalog guard in the write transaction.
 
 The following are templates for a disposable local fixture only, from the
 repository root with the maintained local PostgreSQL test environment already
@@ -188,7 +201,11 @@ replay; a closed CLI failure alone does not prove rollback. There is no separate
 ## Verification and evidence
 
 The outer `analytics-reprice-receipt-v1` validates a closed plan or execution
-result before printing it. Execute reports `planned`, `changed`, `equivalent`,
+result before printing it. Its catalog facts identify the selected source,
+manifest version and digest, pin, and effective registry digest. The operator
+validates the plan target's registry against those facts and checks the same
+catalog identity on execution. The `v2` receipt carries the same facts for
+explicit current-source correction. Execute reports `planned`, `changed`, `equivalent`,
 `unchanged`, `refused`, `contributionVersions`, the exact refusal histogram and
 `replayed`. The four outcome counts must sum to `planned`, and the refusal
 histogram must sum to `refused`. `status: complete` means the bounded transaction
@@ -284,21 +301,34 @@ With `--execute`, the verb holds the environment's deployment coordination lock
    from Cloud Logging. While no line has been ingested, it retries a bounded
    number of times.
 5. It validates the receipt with the CLI's own `validateAnalyticsRepriceResult`.
-   The receipt must name the requested mode, this environment, the wall clock,
-   the expected kernel and that kernel's registered price-registry digest.
-   Execute must also carry the reviewed plan hash.
+   The receipt must name the requested mode, this environment, the wall clock
+   and the expected kernel. Compiled version 1 must use the registered kernel
+   price-registry digest. For a signed manifest, the Job reports the verified
+   manifest digest and effective registry digest, which the operator retains
+   and checks against the result. Execute must also carry the reviewed plan hash
+   and match the plan's catalog identity and registry.
 6. It writes a digest-sealed `tibotattle-gcp-analytics-reprice-v1` receipt
    (`v2` for explicit current-source correction),
    owner-only, to `--receipt-out`.
 
 The verb prints only counts, cap flags, the refusal histogram, `replayed`,
-names, digests and closed codes.
+names, digests and closed codes. The sealed receipt includes catalog facts
+when the Job supplies them. Its SHA256 is an integrity checksum, not a
+signature. Authentication of a signed catalog occurs in the Job using its
+code-pinned keys. The operator relies on the checked Job image and execution-
+scoped Cloud Logging readback for the reported registry and catalog facts.
+Offline verification checks internal consistency and the checksum; it cannot
+independently authenticate a manifest or prove a receipt came from that Job.
+Retain the original receipt and execution evidence. Legacy receipts without
+catalog facts are accepted only for compiled manifest version 1. A legacy plan
+cannot authorize a signed-manifest execution.
 
 Execute requires the verb's own plan receipt, and that receipt must match the
 execution in every one of these ways:
 
 - the same environment, Job, commit and expected kernel;
-- the same bounds;
+- the same bounds and catalog source, manifest version/digest and effective
+  registry identity;
 - `planSha256` equal to `--expected-plan-sha256`;
 - uncapped and non-empty;
 - at most 24 hours old.
@@ -337,12 +367,13 @@ failure receipt is still written.
 |---|---|---|
 | `REPRICE_AUTHORIZATION_REQUIRED`, `REPRICE_AUTHORIZATION_MISMATCH` | `--execute` without authorization, or a token for another mode, plane, commit or plan | Obtain the owner's authorization for exactly this step |
 | `REPRICE_KERNEL_UNREGISTERED`, `REPRICE_KERNEL_UNEXPECTED` | The expected kernel is not in this checkout's registry, or the Job's receipt names another kernel or manifest version | Stop. The checkout or the rolled image is not the kernel you meant. Never substitute the receipt's kernel |
+| `REPRICE_CATALOG_MISMATCH`, or `REPRICE_JOB_REFUSED` with `ANALYTICS_V2_CATALOG_PIN_MOVED` | The executed Job reported a different catalog identity, or refused the expected manifest before dispatch | Stop and reconcile the operation if execution was attempted. Prepare a matching plan after checking the pin and registry |
 | `REPRICE_SOURCE_INVALID`, `REPRICE_SOURCE_CATALOG_MISMATCH`, `REPRICE_PLAN_SOURCE_MISMATCH` | Current-source flags are incomplete, the source catalog differs, or the plan belongs to another source/mode | Correct the explicit source binding and prepare a matching plan; never substitute another receipt |
 | `REPRICE_JOB_COMMIT_MISMATCH`, `REPRICE_JOB_IMAGE_UNRECOGNIZED`, `REPRICE_JOB_UNRECOGNIZED` | The live Job is not the reviewed render at `--commit` | Nothing ran. Read back the estate (`gcp-infra.mjs readback --require-clean`) and finish the roll |
 | `REPRICE_OVERLAP_REFUSED` | A refresh, reprice or migration execution is running | Nothing ran. Wait for it. Never cancel a refresh to make room |
 | `REPRICE_PLAN_RECEIPT_REQUIRED`, `REPRICE_PLAN_RECEIPT_MISMATCH`, `REPRICE_PLAN_BOUNDS_MISMATCH`, `REPRICE_PLAN_DIGEST_MISMATCH`, `REPRICE_PLAN_CAPPED`, `REPRICE_PLAN_EMPTY`, `REPRICE_PLAN_RECEIPT_STALE`, `REPRICE_PLAN_IMAGE_MISMATCH`, `REPRICE_RECEIPT_FILE_INVALID` | Execution without a matching, sealed, fresh, uncapped and non-empty plan on the same image | Nothing ran. Plan again |
 | `REPRICE_RECEIPT_UNAVAILABLE`, `REPRICE_RECEIPT_AMBIGUOUS`, `REPRICE_RECEIPT_INVALID`, `REPRICE_EXECUTION_TIMEOUT`, `REPRICE_EXECUTION_OUTCOME_UNKNOWN` | The execution ran but its outcome is unproven | For execute, reconcile with the same run id as above. For plan, plan again |
-| `REPRICE_JOB_REFUSED` with `jobCode` `ANALYTICS_V2_REPRICE_PLAN_CHANGED` | The plan changed before execution | Plan again |
+| `REPRICE_JOB_REFUSED` with `jobCode` `ANALYTICS_V2_REPRICE_PLAN_CHANGED` | Source replay is pending or the plan changed | Check the [catalog queue](2026-12-21-hosted-catalog-activation.md#verify-replay-and-promote), wait for completion, then plan again |
 | `REPRICE_JOB_REFUSED` with `jobCode` `ANALYTICS_V2_REPRICE_SCHEMA_UNAVAILABLE` | Required repricing schema is missing (0077 for the default mode, 0080 for current correction) | Stop. Migration is a separate owner step |
 | `REPRICE_JOB_REFUSED`, other `jobCode` | One of the CLI's closed refusals | Read this runbook's sections above for that code |
 | `PRODUCTION_COORDINATION_*`, `STAGING_COORDINATION_*` | The deployment lock is held | Stop, as for OPS-10 ([GCP origin rollout](./gcp-rollout.md#when-something-fails)) |
@@ -366,8 +397,10 @@ refresh or backup restore.
 Both the CLI and operator require the paired flags
 `--input-source=current-owner-day --source-kernel=<registered-source-kernel>`.
 Omitting them retains the original saved-snapshot behavior. The source kernel
-may precede the executing kernel, but must have the same catalog and analytics
-method identities. The compiled and database kernel identities must agree.
+may precede the executing kernel, but must have the same registered price
+registry identity. The effective registry must also match the target kernel
+registry for this correction mode. The compiled and database kernel identities
+must agree.
 Source identity is evidence, never an instruction to rewrite old run stamps.
 
 The domain contracts are in

@@ -901,9 +901,11 @@ export function createAnalyticsV2Pipeline({ owners, occurrences, devices, queued
      * chunk divided by it, so the loads in flight together hold about one
      * read chunk of occurrences in the main heap, as one load did.
      */
-    async read({ pool, schema, nowMs, state, resources, checkpoint = () => {}, readConcurrency = 1,
+    async read({ pool, schema, nowMs, state, resources, catalogDays = [], checkpoint = () => {}, readConcurrency = 1,
       loadConcurrency = 1 }) {
       const context = Object.freeze({ pool, schema, nowMs });
+      if (!Array.isArray(catalogDays) || !catalogDays.every(isDay)
+          || new Set(catalogDays).size !== catalogDays.length) fail("ANALYTICS_V2_REFRESH_QUEUE_CAPACITY_EXCEEDED");
       const readChunk = resources?.readChunkOccurrences
         ?? ANALYTICS_REFRESH_DEFAULT_READ_CHUNK_OCCURRENCES;
       if (!Number.isSafeInteger(readChunk) || readChunk < 1 || readChunk > ANALYTICS_REFRESH_MAX_READ_CANDIDATES) {
@@ -963,7 +965,7 @@ export function createAnalyticsV2Pipeline({ owners, occurrences, devices, queued
         .map((owner) => exclusions.activeByParticipant.get(owner.participantId)));
       const exclusionsChanged = exclusions.sha256 !== state.appliedExclusionsSha256;
       const journal = await readJournal(context, state.cursor);
-      const queuedDays = analyticsRefreshPublicationDays(journal.days, state, { exclusionsChanged });
+      const queuedDays = analyticsRefreshPublicationDays([...journal.days, ...catalogDays], state, { exclusionsChanged });
       if (queuedDays.length > ANALYTICS_REFRESH_MAX_QUEUED_DAYS) fail("ANALYTICS_V2_REFRESH_QUEUE_CAPACITY_EXCEEDED");
       const today = utcDay(nowMs);
       // FIX-FUTURE-V12: only days through today are planned, read, computed

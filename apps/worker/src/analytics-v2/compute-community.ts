@@ -46,6 +46,7 @@
  */
 import { canonicalJson } from "../canonical-json";
 import { sha256Hex } from "../crypto";
+import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "../admin-community-allowance";
 import {
   buildCommunityDailyPayload,
   publicInputs,
@@ -447,6 +448,7 @@ export async function buildAnalyticsV2Community(input: AnalyticsV2CommunityInput
   });
   const built = days.every((day, index) => day === base.days[index]) ? base
     : Object.freeze({ ...base, days: Object.freeze(days) });
-  const preview = validCachedAdminCommunityAllowancePreview(built, built.generatedAt, input.nowMs) ? built : null;
+  const preview = validCachedAdminCommunityAllowancePreview(built, built.generatedAt, input.nowMs)
+    && new TextEncoder().encode(JSON.stringify(built)).byteLength <= PREVIEW_CACHE_JSON_LIMIT_BYTES ? built : null;
   return { dailyCandidates, blockedDays: allBlockedDays, preview, ownerSets };
 }

@@ -14,6 +14,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   ensureSchema,
+  CATALOG_MIGRATION_HISTORY_TABLE,
+  CATALOG_RUNTIME_LOCK_TABLES,
+  CATALOG_RUNTIME_READONLY_TABLES,
   functionSignature,
   grantAndVerifyRuntimePrivileges,
   isRuntimeGrantError,
@@ -33,7 +36,15 @@ const SCHEMA = "w2_opsdb_synthetic_primary";
 const RUNTIME = "w2-opsdb-runtime@w2-opsdb-synthetic.iam";
 const PREFIX = "POSTGRES_SYNTHETIC_";
 const EMPTY = Object.freeze({ rows: [], rowCount: 0 });
-const POLICY_DIGEST = "327c3bdd0c2ab66b91c4323d44af0746149f0c3cf680c1ec21a953a7f6b084e5";
+const POLICY_DIGEST = "5f18e24ad5a0df41f575b7097f3b14d5713b105211ff47254fed23003e8550d5";
+const CONTROL_ROWS = Object.freeze([
+  { name: "catalog_card_retractions", kind: "r", sequence_name: null, sequence_schema: null },
+  { name: "catalog_cards", kind: "r", sequence_name: "catalog_cards_card_no_seq", sequence_schema: SCHEMA },
+  { name: "catalog_manifests", kind: "r", sequence_name: null, sequence_schema: null },
+  { name: "catalog_pin_events", kind: "r", sequence_name: "catalog_pin_events_event_no_seq", sequence_schema: SCHEMA },
+  { name: "catalog_public_disclosures", kind: "r", sequence_name: null, sequence_schema: null },
+  { name: "catalog_recompute_days", kind: "r", sequence_name: null, sequence_schema: null },
+]);
 const RUNTIME_SIGNATURES = RUNTIME_PRIMARY_FUNCTIONS.map(functionSignature);
 const OPERATOR_SIGNATURES = OPERATOR_ONLY_PRIMARY_FUNCTIONS.map(functionSignature);
 
@@ -46,6 +57,9 @@ const OK_READ_BACK = Object.freeze({
   history_insert: false,
   history_update: false,
   history_delete: false,
+  catalog_history_readonly: true,
+  catalog_controls_readonly: true,
+  catalog_sequences_closed: true,
   default_tables_dml: true,
   default_sequences_access: true,
   no_global_table_defaults: true,
@@ -66,6 +80,8 @@ function fakePool({
   releaseFails = false,
   owner = null,
   history = [],
+  catalogHistoryPresent = true,
+  controls = CONTROL_ROWS,
 } = {}) {
   const statements = [];
   const releases = [];
@@ -87,6 +103,10 @@ function fakePool({
         return EMPTY;
       }
       if (/^(?:GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)/u.test(sql)) return EMPTY;
+      if (sql.includes("seq.relname AS sequence_name")) return { rows: controls, rowCount: controls.length };
+      if (sql === "SELECT to_regclass($1)::text AS history") {
+        return { rows: [{ history: catalogHistoryPresent ? SCHEMA + "." + CATALOG_MIGRATION_HISTORY_TABLE : null }], rowCount: 1 };
+      }
       if (sql.includes("has_schema_privilege($1, $2, 'USAGE')")) {
         const restricted = role === "primary"
           ? [...RUNTIME_SIGNATURES, ...OPERATOR_SIGNATURES]
@@ -120,7 +140,11 @@ test("the policy is exactly three runtime functions and three closed operator en
     "storage_journal_append(text, text, text, text, text)", "storage_owner_link_ensure(text, text)"]);
   assert.deepEqual(OPERATOR_SIGNATURES, ["storage_v11_bridge_backfill(integer)",
     "storage_v12_bridge_backfill(integer)", "typed_telemetry_restart_identities()"]);
-  for (const list of [RUNTIME_PRIMARY_FUNCTIONS, OPERATOR_ONLY_PRIMARY_FUNCTIONS, RUNTIME_GRANT_ROLES]) {
+  assert.deepEqual(CATALOG_RUNTIME_READONLY_TABLES, ["catalog_manifests", "catalog_cards", "catalog_card_retractions",
+    "catalog_pin_events", "catalog_recompute_days", "catalog_public_disclosures"]);
+  assert.deepEqual(CATALOG_RUNTIME_LOCK_TABLES, ["catalog_manifests", "catalog_pin_events"]);
+  for (const list of [RUNTIME_PRIMARY_FUNCTIONS, OPERATOR_ONLY_PRIMARY_FUNCTIONS, RUNTIME_GRANT_ROLES,
+    CATALOG_RUNTIME_READONLY_TABLES, CATALOG_RUNTIME_LOCK_TABLES]) {
     assert.equal(Object.isFrozen(list), true);
   }
   assert.equal(runtimeGrantPolicyDigest(), POLICY_DIGEST,
@@ -152,7 +176,13 @@ test("grant-and-verify resets, then grants exactly the policy to the given runti
     `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${quoted} TO ${role}`,
     `REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${quoted} FROM ${role}`,
     `GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ${quoted} TO ${role}`,
+    ...CONTROL_ROWS.flatMap(({ name, sequence_name }) => [
+      `REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN ON TABLE ${quoted}."${name}" FROM ${role}`,
+      ...(CATALOG_RUNTIME_LOCK_TABLES.includes(name) ? [`GRANT MAINTAIN ON TABLE ${quoted}."${name}" TO ${role}`] : []),
+      ...(sequence_name === null ? [] : [`REVOKE ALL PRIVILEGES ON SEQUENCE ${quoted}."${sequence_name}" FROM ${role}`]),
+    ]),
     `REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER\n         ON ${quoted}."${MIGRATION_HISTORY_TABLE}" FROM ${role}`,
+    `REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER\n         ON ${quoted}."${CATALOG_MIGRATION_HISTORY_TABLE}" FROM ${role}`,
     `ALTER DEFAULT PRIVILEGES IN SCHEMA ${quoted}\n         REVOKE ALL ON TABLES FROM ${role}`,
     `ALTER DEFAULT PRIVILEGES IN SCHEMA ${quoted}\n         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${role}`,
     `ALTER DEFAULT PRIVILEGES IN SCHEMA ${quoted}\n         REVOKE ALL ON SEQUENCES FROM ${role}`,
@@ -161,7 +191,10 @@ test("grant-and-verify resets, then grants exactly the policy to the given runti
     ...RUNTIME_PRIMARY_FUNCTIONS.map(({ name, args }) => `GRANT EXECUTE ON FUNCTION ${quoted}."${name}"(${args}) TO ${role}`),
   ]);
   const readBack = statements.find(({ sql: text }) => text.includes("has_schema_privilege($1, $2, 'USAGE')"));
-  assert.deepEqual(readBack.params, [RUNTIME, SCHEMA, `${SCHEMA}.${MIGRATION_HISTORY_TABLE}`, MIGRATION_HISTORY_TABLE],
+  const probe = statements.find(({ sql: text }) => text === "SELECT to_regclass($1)::text AS history");
+  assert.deepEqual(probe.params, [SCHEMA + "." + CATALOG_MIGRATION_HISTORY_TABLE]);
+  assert.deepEqual(readBack.params, [RUNTIME, SCHEMA, `${SCHEMA}.${MIGRATION_HISTORY_TABLE}`, MIGRATION_HISTORY_TABLE, CATALOG_MIGRATION_HISTORY_TABLE, CATALOG_RUNTIME_READONLY_TABLES,
+    ["catalog_cards_card_no_seq", "catalog_pin_events_event_no_seq"], 6, CATALOG_RUNTIME_LOCK_TABLES],
     "the read-back is scoped to the exact runtime role and schema");
   assert.equal(sql.at(-1), "COMMIT");
   assert.deepEqual(releases, [false]);
@@ -175,6 +208,34 @@ test("grant-and-verify resets, then grants exactly the policy to the given runti
     codePrefix: PREFIX }), `${PREFIX}ROLE_INVALID`);
   assert.deepEqual(ledger.statements, []);
   assert.deepEqual(RUNTIME_GRANT_ROLES, ["primary"]);
+});
+
+test("a legacy schema without catalog history still applies the primary grants", async () => {
+  const { pool, statements } = fakePool({ catalogHistoryPresent: false, controls: [] });
+  await grantAndVerifyRuntimePrivileges(pool, options());
+  assert.equal(statements.some(({ sql }) => sql.startsWith("REVOKE INSERT") && sql.includes(CATALOG_MIGRATION_HISTORY_TABLE)), false);
+  assert.equal(statements.at(-1).sql, "COMMIT");
+  const orphan = fakePool({ catalogHistoryPresent: false });
+  await rejectsCode(grantAndVerifyRuntimePrivileges(orphan.pool, options()), `${PREFIX}PRIMARY_RUNTIME_PRIVILEGES_INVALID`);
+  assert.equal(orphan.statements.at(-1).sql, "ROLLBACK");
+});
+
+test("catalog controls require valid owned identity sequences and exact table types", async () => {
+  for (const controls of [
+    [],
+    CONTROL_ROWS.slice(1),
+    [CONTROL_ROWS[0], CONTROL_ROWS[0]],
+    [{ ...CONTROL_ROWS[0], kind: "v" }],
+    [{ ...CONTROL_ROWS[1], sequence_name: null }],
+    [{ ...CONTROL_ROWS[1], sequence_schema: "other" }],
+    [{ ...CONTROL_ROWS[1], sequence_name: 'unsafe"name' }],
+    [{ ...CONTROL_ROWS[0], sequence_name: "unexpected" }],
+    [{ ...CONTROL_ROWS[0], name: "unreviewed" }],
+  ]) {
+    const { pool, statements } = fakePool({ controls });
+    await rejectsCode(grantAndVerifyRuntimePrivileges(pool, options()), `${PREFIX}PRIMARY_RUNTIME_PRIVILEGES_INVALID`);
+    assert.equal(statements.at(-1).sql, "ROLLBACK");
+  }
 });
 
 test("the read-back refuses every posture the policy does not allow, and rolls back", async () => {

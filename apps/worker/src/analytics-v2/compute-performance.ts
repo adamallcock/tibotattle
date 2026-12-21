@@ -21,7 +21,7 @@
  * The fold mirrors the desktop Model performance view
  * (src/reporting/model-performance.js on the client line):
  * - Every record is validated under its own field dictionary with
- *   adaptTelemetryPerformanceRecord and read in the latest vocabulary; its
+ *   the catalog reader and read in the latest vocabulary; its
  *   day must be its report's day. Any invalid record withholds the whole
  *   publication (ANALYTICS_V2_PERFORMANCE_RECORD_INVALID): never a partial
  *   fold that silently drops evidence.
@@ -59,7 +59,7 @@
  * (the canonical payload without revision and generatedAt), following
  * compute-community.ts analyticsV2DailyContentSha256, so an unchanged slot
  * keeps its digest. Every candidate is checked with
- * parseCommunityModelPerformance before it leaves the fold.
+ * the bound catalog reader before it leaves the fold.
  *
  * Withholding: candidates [] plus one closed code, in this precedence:
  * RECORD_INVALID (an invalid stored record), CAPACITY (more than 4096 held
@@ -90,11 +90,8 @@ import {
   MAX_COMMUNITY_MODEL_PERFORMANCE_MODELS,
   MAX_COMMUNITY_MODEL_PERFORMANCE_POINTS,
   PERFORMANCE_FIELD_DICTIONARIES,
-  REVIEWED_MODEL_CATALOG,
-  adaptTelemetryPerformanceRecord,
   buildCommunityModelPerformancePoint,
   isTelemetryContractError,
-  parseCommunityModelPerformance,
   poolPerformanceHistograms,
   type CommunityModelPerformanceModel,
   type CommunityModelPerformancePoint,
@@ -105,6 +102,7 @@ import {
 import { canonicalJson } from "../canonical-json";
 import { sha256Hex } from "../crypto";
 import { analyticsV2OutputRowBytes } from "./resources";
+import { analyticsV2PerformanceCatalog } from "./performance-catalog-reader";
 
 // Type-only, erased by esbuild: the contract module is store-side plumbing and
 // no closure input (the kernel registry check asserts it).
@@ -321,7 +319,7 @@ function countSince(map: Map<string, number> | undefined, startEpochDay: number)
 }
 
 const PUBLISHED_MODES = new Set<string>(ANALYTICS_V2_PERFORMANCE_SPEED_MODES);
-const CATALOG_INDEX = new Map(REVIEWED_MODEL_CATALOG.map(({ provider, id }, index) => [`${provider}\u0000${id}`, index]));
+
 
 function validLimits(limits: AnalyticsV2PerformanceInput["limits"]): AnalyticsV2PerformanceLimits {
   if (limits === undefined) return ANALYTICS_V2_PERFORMANCE_LIMITS;
@@ -352,6 +350,8 @@ export async function computeAnalyticsV2Performance(input: AnalyticsV2Performanc
   if (input.account !== undefined && (input.account === null || typeof input.account.charge !== "function")) invalid("account");
   const checkpoint = input.checkpoint ?? ((): void => {});
   const limits = validLimits(input.limits);
+  const { catalog, reader: performanceReader } = analyticsV2PerformanceCatalog();
+  const catalogIndex = new Map(catalog.map(({ provider, id }, index) => [`${provider}\u0000${id}`, index]));
 
   const endEpochDay = Math.floor(nowMs / DAY_MS) - 1;
   const end = dayOfEpochDay(endEpochDay);
@@ -418,7 +418,7 @@ export async function computeAnalyticsV2Performance(input: AnalyticsV2Performanc
     }
     let record;
     try {
-      record = adaptTelemetryPerformanceRecord(item.record, dictionary as PerformanceFieldDictionaryVersion).record;
+      record = performanceReader.adaptRecord(item.record, dictionary as PerformanceFieldDictionaryVersion).record;
     } catch (error) {
       if (!isTelemetryContractError(error)) throw error;
       recordInvalid = true;
@@ -446,9 +446,9 @@ export async function computeAnalyticsV2Performance(input: AnalyticsV2Performanc
         unknownTurnsByDay.set(epochDay, addCount(unknownTurnsByDay.get(epochDay) ?? 0, record.turns));
         continue;
       }
-      const modelIndex = CATALOG_INDEX.get(`${record.provider}\u0000${record.modelId}`);
+      const modelIndex = catalogIndex.get(`${record.provider}\u0000${record.modelId}`);
       if (modelIndex === undefined) {
-        // adaptTelemetryPerformanceRecord accepts reviewed pairs only.
+        // The catalog reader accepts reviewed pairs only.
         recordInvalid = true;
         continue;
       }
@@ -566,7 +566,7 @@ export async function computeAnalyticsV2Performance(input: AnalyticsV2Performanc
             });
             return points;
           };
-          const { provider, id } = REVIEWED_MODEL_CATALOG[modelIndex] as (typeof REVIEWED_MODEL_CATALOG)[number];
+          const { provider, id } = catalog[modelIndex] as (typeof catalog)[number];
           models.push({
             provider,
             modelId: id,
@@ -613,7 +613,7 @@ export async function computeAnalyticsV2Performance(input: AnalyticsV2Performanc
   }
   for (const { period, speedMode, payload } of built) {
     // A refusal here is a fold defect, not a withhold: it fails the run.
-    parseCommunityModelPerformance(payload);
+    performanceReader.parsePublication(payload);
     const candidate: AnalyticsV2PerformanceCandidate = Object.freeze({ period, speedMode, payload: Object.freeze(payload),
       payloadSha256: await analyticsV2PerformanceContentSha256(payload) });
     input.account?.charge(analyticsV2OutputRowBytes(candidate));

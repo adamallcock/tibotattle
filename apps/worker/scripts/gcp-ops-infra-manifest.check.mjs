@@ -73,6 +73,8 @@ function stagingNames(value) {
   value.service.name = "synthetic-staging-origin";
   value.jobs["production-migrate"].name = "synthetic-staging-migrate";
   value.jobs["analytics-refresh"].name = "synthetic-staging-refresh";
+  value.jobs["catalog-operator"].name = "synthetic-staging-catalog-operator";
+  value.serviceAccounts.catalogOperator.accountId = "synthetic-staging-catalog-ops";
   value.jobs.maintenance.name = "synthetic-staging-maintenance";
   value.jobs["analytics-reprice"].name = "synthetic-staging-reprice";
   value.scheduler["analytics-refresh"].name = "synthetic-staging-trigger";
@@ -151,9 +153,9 @@ test("the synthetic fixture validates closed, frozen and marked synthetic", () =
 });
 
 test("the fast path renders exactly four jobs: one owner-cadenced trigger, one pinned to the Worker cron, two manual", () => {
-  assert.deepEqual([...manifest.JOB_NAMES], ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice"]);
+  assert.deepEqual([...manifest.JOB_NAMES], ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice", "catalog-operator"]);
   assert.deepEqual([...manifest.SCHEDULED_JOB_NAMES], ["analytics-refresh", "maintenance"]);
-  assert.deepEqual(Object.keys(manifest.JOB_DEFINITIONS), [...manifest.JOB_NAMES]);
+  assert.deepEqual(Object.keys(manifest.JOB_DEFINITIONS).sort(), [...manifest.JOB_NAMES].sort());
   // The OPS-4 probe jobs (cloud-run/ops-probe-contract.mjs OPS_PROBE_JOBS) are
   // a contract, not yet an estate: the backup audit needs an account of its
   // own, an owner decision. Nothing else renders either.
@@ -267,11 +269,57 @@ test("the trigger state is closed: PAUSED until OPS-3 resumes it, and never ENAB
     fixture((value) => { value.scheduler["analytics-refresh"].schedule = "15 3 * * *"; }))));
 });
 
+test("manual catalog operator uses a fixed entrypoint and its own closed IAM target", async () => {
+  const { parseCatalogManifestOpsArguments } = await import("../cloud-run/catalog-manifest-ops.mjs");
+  for (const value of [unmarked(), unmarked(stagingNames)]) {
+    const desired = manifest.validateDesiredState(value);
+    const job = manifest.renderJob(desired, "catalog-operator", IMAGE);
+    const task = job.spec.template.spec.template.spec;
+    const container = task.containers[0];
+    assert.equal(job.spec.template.spec.taskCount, 1);
+    assert.equal(job.spec.template.spec.parallelism, 1);
+    assert.equal(task.maxRetries, 0);
+    assert.equal(task.serviceAccountName, desired.serviceAccounts.catalogOperator.email);
+    assert.notEqual(task.serviceAccountName, desired.serviceAccounts.runtime.email);
+    assert.deepEqual(container.command, ["node", "dist/catalog-manifest-ops.mjs"]);
+    assert.deepEqual(container.args, ["status"]);
+    assert.deepEqual(container.resources.limits, {
+      cpu: manifest.ANALYTICS_REFRESH_TASK_PROFILE.cpu,
+      memory: manifest.ANALYTICS_REFRESH_TASK_PROFILE.memory,
+    });
+    const env = Object.fromEntries(container.env.map(entry => [entry.name, entry.value]));
+    assert.deepEqual(env, {
+      ANALYTICS_REFRESH_TARGET: desired.environment,
+      PRIMARY_INSTANCE_CONNECTION_NAME: desired.cloudSql.connectionName,
+      PRIMARY_DATABASE: desired.cloudSql.database,
+      PRIMARY_SCHEMA: desired.cloudSql.schema,
+      POSTGRES_IAM_USER: desired.cloudSql.catalogOperatorIamUser,
+      ANALYTICS_V2_MEMORY_BUDGET_MIB: "10752",
+      DEPLOYMENT_SOURCE_COMMIT: IMAGE.sourceCommit,
+    });
+    const targetEnv = { ...env, CLOUD_RUN_JOB: job.metadata.name, CLOUD_RUN_TASK_INDEX: "0",
+      CLOUD_RUN_TASK_COUNT: "1", CLOUD_RUN_EXECUTION: job.metadata.name + "-x1", NODE_VERSION: "22.16.0" };
+    const target = await readAnalyticsRefreshProductionTarget(targetEnv);
+    assert.equal(target.iamUser, desired.cloudSql.catalogOperatorIamUser);
+    assert.equal(parseCatalogManifestOpsArguments(container.args, targetEnv).command, "status");
+    assert.throws(() => parseCatalogManifestOpsArguments(["status", "--now=2026-01-01"], targetEnv));
+  }
+  assert.equal(manifest.catalogOperatorPoolMax(), 2);
+  assert.throws(() => manifest.catalogOperatorPoolMax({ readSource: () => "" }),
+    { code: "CATALOG_OPERATOR_POOL_MAX_UNRESOLVED" });
+  refused(value => { value.jobs["catalog-operator"].maxConnections = 1; },
+    "JOB_POOL_MAX_UNDERDECLARED:catalog-operator");
+  refused(value => { value.serviceAccounts.catalogOperator.projectRoles.push("roles/editor"); },
+    "IAM_PRIMITIVE_ROLE_FORBIDDEN:catalogOperator");
+  refused(value => { value.scheduler["catalog-operator"] = { name: "synthetic-trigger", schedule: null, state: "PAUSED" }; },
+    "SCHEDULER_JOBS_MISMATCH");
+});
+
 test("the analytics-refresh job renders the production refresh-job contract in the dense-workers profile", async () => {
   // The deferral is lifted: every job deploys, and OPS-10 moves each of them.
   assert.deepEqual({ ...manifest.DEFERRED_JOBS }, {});
   assert.deepEqual([...manifest.deployedJobNames()],
-    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice"]);
+    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice", "catalog-operator"]);
   assert.deepEqual({ ...manifest.ANALYTICS_REFRESH_TASK_PROFILE }, { name: "dense-workers", cpu: "4", memory: "16Gi",
     heapMiB: null, semiSpaceMiB: null, memoryBudgetMiB: 10_752, workers: 4, timeoutSeconds: 86_400 });
   // It is the dense-workers measurement profile, field for field, including
@@ -527,9 +575,9 @@ test("the maintenance job renders C-MAINT's job contract, and CR-3's maintenance
   assert.throws(() => manifest.renderJob(staging, "maintenance", IMAGE), { code: "STAGING_ORIGIN_UNASSIGNED" });
   assert.equal(manifest.jobRenderBlocker(staging, "analytics-refresh"), null, "the refresh reads no plane value");
   assert.deepEqual([...manifest.deployedJobNames(staging)],
-    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice"]);
+    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice", "catalog-operator"]);
   assert.deepEqual([...manifest.deployedJobNames(pinned)],
-    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice"]);
+    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice", "catalog-operator"]);
   // Production keeps its own definition: the staging one is never production's.
   assert.equal(manifest.jobDefinition(pinned, "maintenance"), manifest.JOB_DEFINITIONS.maintenance);
   assert.equal(manifest.jobDefinition(staging, "maintenance"), manifest.STAGING_JOB_DEFINITIONS.maintenance);
@@ -630,17 +678,17 @@ test("the connection budget is for one instance with no ledger pool and refuses 
   // the manual reprice job (2) connects before it takes the refresh lock, so
   // it is budgeted beside them.
   assert.deepEqual({ ...desired.connectionBudget }, {
-    perInstance: 8, instances: 8, serviceConnections: 64, jobBudget: 6, migration: 1, reprice: 2,
-    superuserReserved: 3, headroom: 10, total: 86, maxConnections: 100, fits: true,
+    perInstance: 8, instances: 8, serviceConnections: 64, jobBudget: 8, migration: 1, reprice: 2,
+    superuserReserved: 3, headroom: 10, total: 88, maxConnections: 100, fits: true,
   });
-  assert.equal(manifest.validateDesiredState(fixture((value) => { value.cloudSql.maxConnections = 86; }))
+  assert.equal(manifest.validateDesiredState(fixture((value) => { value.cloudSql.maxConnections = 88; }))
     .connectionBudget.fits, true);
-  refused((value) => { value.cloudSql.maxConnections = 85; }, "CONNECTION_BUDGET_EXCEEDED");
-  refused((value) => { value.jobs.maintenance.maxConnections = 17; }, "CONNECTION_BUDGET_EXCEEDED");
-  assert.equal(manifest.validateDesiredState(fixture((value) => { value.jobs.maintenance.maxConnections = 16; }))
+  refused((value) => { value.cloudSql.maxConnections = 87; }, "CONNECTION_BUDGET_EXCEEDED");
+  refused((value) => { value.jobs.maintenance.maxConnections = 15; }, "CONNECTION_BUDGET_EXCEEDED");
+  assert.equal(manifest.validateDesiredState(fixture((value) => { value.jobs.maintenance.maxConnections = 14; }))
     .connectionBudget.fits, true);
-  refused((value) => { value.jobs["analytics-reprice"].maxConnections = 17; }, "CONNECTION_BUDGET_EXCEEDED");
-  assert.equal(manifest.validateDesiredState(fixture((value) => { value.jobs["analytics-reprice"].maxConnections = 16; }))
+  refused((value) => { value.jobs["analytics-reprice"].maxConnections = 15; }, "CONNECTION_BUDGET_EXCEEDED");
+  assert.equal(manifest.validateDesiredState(fixture((value) => { value.jobs["analytics-reprice"].maxConnections = 14; }))
     .connectionBudget.fits, true);
   refused((value) => { value.service.maxInstances = 6; value.service.rolloutOverlapInstances = 6; },
     "CONNECTION_BUDGET_EXCEEDED");
@@ -945,7 +993,7 @@ test("Secret Manager containers are exactly CR-3's secret names, never an edge-o
 test("service accounts hold exactly their reviewed project roles: no primitive role, none for the edge", () => {
   const desired = manifest.validateDesiredState(fixture());
   assert.deepEqual([...manifest.SERVICE_ACCOUNT_ROLES],
-    ["runtime", "migrator", "scheduler", "builder", "edgeInvoker", "verifier"]);
+    ["runtime", "migrator", "scheduler", "builder", "edgeInvoker", "verifier", "catalogOperator"]);
   assert.deepEqual(desired.serviceAccounts.edgeInvoker.projectRoles, []);
   assert.deepEqual(desired.serviceAccounts.verifier.projectRoles, []);
   for (const role of manifest.PRIMITIVE_ROLES) {
@@ -1279,7 +1327,7 @@ test("rolloutTarget gives OPS-10 its closed target from the environment's commit
     // pass and the manual reprice job included (the reprice must run the
     // rolled kernel).
     jobNames: ["synthetic-production-migrate", "synthetic-analytics-refresh", "synthetic-maintenance",
-      "synthetic-analytics-reprice"],
+      "synthetic-analytics-reprice", "synthetic-catalog-operator"],
     primaryInstance: "synthetic-primary",
     imageRepository: `us-east1-docker.pkg.dev/${UNMARKED_PROJECT}/synthetic-images/synthetic-host`,
     builderServiceAccount: `synthetic-builder@${UNMARKED_PROJECT}.iam.gserviceaccount.com`,
@@ -1289,6 +1337,7 @@ test("rolloutTarget gives OPS-10 its closed target from the environment's commit
     // The deployed maintenance Job (D-OPS4): OPS-10 runs one lifecycle pass
     // after the roll and before it verifies (D-CRB).
     maintenanceJob: "synthetic-maintenance",
+    catalogOperatorJob: "synthetic-catalog-operator",
   });
   assert.equal(manifest.MAINTENANCE_JOB_KEY, "maintenance");
   assert.equal(manifest.JOB_NAMES.includes(manifest.MAINTENANCE_JOB_KEY), true);
@@ -1302,7 +1351,7 @@ test("rolloutTarget gives OPS-10 its closed target from the environment's commit
   assert.equal(staging.service, "synthetic-staging-origin");
   assert.deepEqual([...staging.jobNames],
     ["synthetic-staging-migrate", "synthetic-staging-refresh", "synthetic-staging-maintenance",
-      "synthetic-staging-reprice"]);
+      "synthetic-staging-reprice", "synthetic-staging-catalog-operator"]);
   assert.equal(staging.maintenanceJob, "synthetic-staging-maintenance");
   assert.deepEqual(rollout.validateRolloutTarget(staging, "staging"), staging);
   // Every validated desired state carries the maintenance entry (the job
@@ -1526,7 +1575,7 @@ test("the committed staging desired state loads: a new plane in the shared GCP t
     assert.equal(manifest.renderJob(desired, job, IMAGE).kind, "Job");
   }
   assert.deepEqual([...manifest.deployedJobNames(desired)],
-    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice"]);
+    ["production-migrate", "analytics-refresh", "maintenance", "analytics-reprice", "catalog-operator"]);
   assert.deepEqual(desired.scheduler.maintenance, {
     name: "tibotattle-staging-maintenance-trigger", schedule: "* * * * *", state: "PAUSED" });
   // Its refresh job is the entry's production job, and the entry accepts its staging names.

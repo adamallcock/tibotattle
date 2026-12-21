@@ -27,7 +27,7 @@
  *              pre-migration on-demand backup of the primary instance (with
  *              point-in-time recovery, the owner's 2026-10-02 decision), then
  *              the production migration Job moved to the digest and commit and
- *              executed, and its 'tibotattle-gcp-migration-v1' receipt read
+ *              executed, and its 'tibotattle-gcp-migration-v2' receipt read
  *              back from the execution's log and verified. Writes the migrate
  *              receipt that roll requires.
  *   capture-edge  read-only against Cloudflare: writes the live edge capture
@@ -182,7 +182,7 @@ export const BUILD_ARCHIVE_NAME = "source.tar.gz";
 export const INFRA_READBACK_ARGV = Object.freeze(["node", "scripts/gcp-infra.mjs", "readback", "--require-clean"]);
 export const ROLLOUT_TARGET_KEYS = Object.freeze([
   "environment", "project", "projectNumber", "region", "service", "migrationJob", "jobNames", "primaryInstance",
-  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob",
+  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob", "catalogOperatorJob",
 ]);
 /** The health body the public path and the EP-6 verifier path both read. */
 export const HEALTH_PATH = "/api/health";
@@ -368,6 +368,8 @@ export function validateRolloutTarget(target, environment) {
       || target.jobNames.some((name) => typeof name !== "string" || !CLOUD_RUN_NAME.test(name))
       || new Set(target.jobNames).size !== target.jobNames.length
       || !target.jobNames.includes(target.migrationJob)
+      || typeof target.catalogOperatorJob !== "string" || !target.jobNames.includes(target.catalogOperatorJob)
+      || target.catalogOperatorJob === target.migrationJob || target.catalogOperatorJob === target.maintenanceJob
       || !INSTANCE_ID.test(target.primaryInstance ?? "")
       || !SERVICE_ACCOUNT.test(target.builderServiceAccount ?? "")
       || !isEdgeServiceAccountEmail(target.verifierServiceAccount)
@@ -586,6 +588,9 @@ function readScheduledJobs(context, target) {
   for (const entry of schedulers) {
     const job = scheduledRunJob(entry);
     if (job === null) continue;
+    // The catalog operator can change hosted selection. It is manual-only,
+    // including when an accidental scheduler trigger is currently paused.
+    if (job === target.catalogOperatorJob) fail("ROLLOUT_CATALOG_OPERATOR_SCHEDULED");
     const name = typeof entry?.name === "string" ? entry.name.split("/").at(-1) : "";
     if (!SCHEDULER_NAME.test(name)) fail("ROLLOUT_SCHEDULED_JOBS_READBACK_FAILED");
     triggers.push(Object.freeze({ name, job, state: typeof entry.state === "string" ? entry.state : "UNKNOWN" }));

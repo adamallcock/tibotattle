@@ -20,7 +20,7 @@ import {
   validateTelemetryV12Envelope,
 } from "@app-usagemonitor/telemetry-contract";
 import { createServer } from "vite";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { CLOUD_RUN_IAM_TEST_TARGET } from "./cloud-run-iam-test-target.mjs";
 import {
   createPostgresTestCommunityDailyDispatch,
@@ -55,8 +55,16 @@ const PG_TEST_DATABASE = process.env.PG_TEST_DATABASE ?? "postgres";
 const PG_TEST_PASSWORD = process.env.PG_TEST_PASSWORD;
 const WORKER_ROOT = resolve(ROOT, "..");
 
+const runtimeSchemaBundle = await build({
+  entryPoints: [resolve(WORKER_ROOT, "src/postgres-runtime-schema.ts")],
+  bundle: true, platform: "node", format: "esm", write: false, logLevel: "silent",
+});
+const { POSTGRES_RUNTIME_MIGRATIONS: RUNTIME_MIGRATIONS } = await import(
+  `data:text/javascript;base64,${Buffer.from(runtimeSchemaBundle.outputFiles[0].contents).toString("base64")}`
+);
 const ONE_MIGRATION = Object.freeze({
   primary: [{ version: 1, name: "0001_schema_metadata.sql", sha256: "a".repeat(64) }],
+  catalog: RUNTIME_MIGRATIONS.catalog,
 });
 
 function quotedTable(schema, name) {
@@ -189,6 +197,9 @@ function receiptPool({ major = 17, primaryExists = true, primaryHistory, onConne
         onConnect(role);
         return {
           async query(sql) {
+            if (sql.startsWith("SELECT to_regclass")) {
+              return { rows: [{ history: "_tibotattle_catalog_migration_history" }] };
+            }
             if (sql.startsWith("SELECT current_setting")) {
               // The one shared reader's probe (src/postgres-schema-receipt.ts):
               // the history table's regclass, null when it is absent.
@@ -196,7 +207,8 @@ function receiptPool({ major = 17, primaryExists = true, primaryHistory, onConne
                 history: existsFor(role) ? "_tibotattle_migration_history" : null }] };
             }
             if (sql.startsWith("SELECT version, name, checksum_sha256")) {
-              const source = expectedFor(role) ?? ONE_MIGRATION[role];
+              const source = sql.includes("_tibotattle_catalog_migration_history")
+                ? ONE_MIGRATION.catalog : expectedFor(role) ?? ONE_MIGRATION[role];
               return {
                 rows: source.map((receipt) => ({
                   version: receipt.version,
@@ -1614,7 +1626,7 @@ test("private health dispatch validates the current primary PostgreSQL 17 receip
       "the real integration check requires PostgreSQL 17");
     await primaryPool.query(`CREATE SCHEMA "${primarySchema}"`);
     createdSchemas.push(primarySchema);
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
 
     temporary = await mkdtemp(join(ROOT, ".tmp-postgres-health-manifest-"));
     const manifestBundle = await build({
@@ -1631,7 +1643,7 @@ test("private health dispatch validates the current primary PostgreSQL 17 receip
     const { POSTGRES_RUNTIME_MIGRATIONS, POSTGRES_RUNTIME_SCHEMA_VERSION } =
       await import(pathToFileURL(manifestPath).href);
     assert.equal(POSTGRES_RUNTIME_SCHEMA_VERSION, "tibotattle-postgres-migration-manifest-v2");
-    assert.deepEqual(Object.keys(POSTGRES_RUNTIME_MIGRATIONS), ["primary"]);
+    assert.deepEqual(Object.keys(POSTGRES_RUNTIME_MIGRATIONS), ["primary", "catalog"]);
 
     const dispatch = createPostgresTestHealthDispatch({
       primaryPool,
@@ -1695,7 +1707,7 @@ test("private PostgreSQL 17 participant-device routes preserve revocation effect
       "the personal-device HTTP integration check requires PostgreSQL 17");
     await primaryPool.query(`CREATE SCHEMA "${primarySchema}"`);
     createdSchemas.push(primarySchema);
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
 
     vite = await createServer({
       root: WORKER_ROOT,
@@ -2306,7 +2318,7 @@ test("loopback device sync dispatch uses real PostgreSQL authority and never rea
       "the real dispatch check requires PostgreSQL 17");
     await primaryPool.query(`CREATE SCHEMA "${primarySchema}"`);
     createdSchemas.push(primarySchema);
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: primaryPool });
 
     temporary = await mkdtemp(join(ROOT, ".tmp-postgres-v12-host-"));
     const runtimeBundle = await build({

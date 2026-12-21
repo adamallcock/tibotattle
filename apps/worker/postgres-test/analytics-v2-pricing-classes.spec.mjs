@@ -48,7 +48,7 @@ import {
   applyStockAndStagedMigrations,
   postgresTestEndpoint,
 } from "./staged-migrations-harness.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import {
   analyticsKernelDefines,
   computeAnalyticsKernelIdentity,
@@ -57,7 +57,8 @@ import {
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
 import * as seedFixture from "./fixtures/analytics-v2/direct-seed.mjs";
 
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { catalogBindingProductionDefines } from "../cloud-run/analytics-catalog-binding.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUD_RUN_ROOT = join(WORKER_ROOT, "cloud-run");
@@ -95,6 +96,7 @@ let contract;
 let kernelModule;
 let registry;
 let bundleCards;
+let catalogFacts;
 let classFile;
 let seedModules;
 
@@ -111,6 +113,7 @@ before(async () => {
   kernelModule = await load("/src/analytics-v2/kernel.ts");
   registry = store.analyticsV2KernelRegistry();
   bundleCards = await prices.analyticsV2KernelPriceCards();
+  catalogFacts = await (await load("/src/analytics-v2/price-identity.ts")).analyticsV2CompiledCatalogIdentity();
   seedModules = {
     codec: await load("/src/typed-telemetry-codec.ts"),
     v12codec: await load("/src/telemetry-v12-typed-codec.ts"),
@@ -145,6 +148,7 @@ async function withSchema(label, callback, { prefixBelow = null } = {}) {
     if (prefixBelow === null) {
       await applyStockAndStagedMigrations({ role: "primary", schema, pool,
         stagedFiles: classFile.staged ? [classFile.name] : [] });
+      await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     } else {
       prefixRoot = await mkdtemp(join(tmpdir(), "analytics-v2-pricing-classes-"));
       await mkdir(join(prefixRoot, "primary"));
@@ -164,7 +168,7 @@ async function withSchema(label, callback, { prefixBelow = null } = {}) {
 
 /** A run stamp for kernel `kernelId` (a synthetic code identity) stating compute class `computeSha256`. */
 function stamp(kernelId, computeSha256 = CLASS_X) {
-  const kernel = { ...registry[0], kernelId, computeClosureSha256: digest(`closure-${kernelId}`) };
+  const kernel = { ...registry.at(-1), kernelId, computeClosureSha256: digest(`closure-${kernelId}`) };
   return { kernel, manifestVersion: 1, computeSha256 };
 }
 
@@ -198,6 +202,10 @@ async function seedOlderKernel(pool, schema, { kernelId, days }) {
   await pool.query(`INSERT INTO ${t("analytics_v2_kernel_prices")} (kernel_id, compute_sha256, cards_sha256, cards,
       projection_version, registered_at) VALUES ($1, $2, $3, $4, $5, $6)`,
   [kernelId, CLASS_X, bundleCards.cardsSha256, bundleCards.cards.length, prices.ANALYTICS_V2_PRICE_PROJECTION_VERSION, NOW]);
+  await pool.query(`INSERT INTO ${t("analytics_v2_price_identity_catalogs")}
+      (kernel_id, manifest_version, catalog_delta, catalog_version, catalog_core_sha256, derivation_version, registered_at)
+      VALUES ($1, 1, 'none', $2, $3, $4, $5)`,
+  [kernelId, catalogFacts.catalogVersion, catalogFacts.catalogCoreSha256, catalogFacts.derivationVersion, NOW]);
   const top = (await pool.query(`SELECT coalesce(max(card_ref), 0)::integer AS top FROM ${t("analytics_v2_price_cards")}`))
     .rows[0].top;
   const refs = new Map();
@@ -213,6 +221,10 @@ async function seedOlderKernel(pool, schema, { kernelId, days }) {
   await pool.query(`INSERT INTO ${t("analytics_v2_kernel_cards")} (kernel_id, card_ref, card_id)
     SELECT $1::smallint, card_ref, card_id FROM ${t("analytics_v2_price_cards")}`, [kernelId]);
   const bases = new Map();
+  await pool.query(`INSERT INTO ${t("analytics_v2_runs")} (run_id, started_at, finished_at, mode, state,
+      owners, owner_days, refusals, publication, timings, kernel_id, manifest_version, exclusions_sha256)
+      VALUES ($1, $2, $2, 'full', 'complete', 0, 0, '[]', '{"published":[],"unchanged":[],"blocked":[]}', '{}', $3, 1, $4)`,
+  [runId, NOW, kernelId, NO_ANALYTICS_V2_EXCLUSIONS_SHA256]);
   const ownerDays = [];
   const priceRows = [];
   for (const [ownerDigest, day, events] of days) {
@@ -499,14 +511,14 @@ test("PG17: a kernel bump in one pricing class is proven by identity with a samp
       assert.deepEqual(withoutEstablishment(other.transitions[0]), withoutEstablishment(proof));
       assert.equal(unknown.transitions[0].establishment, undefined, "a bundle without a pricer records no method");
       assert.deepEqual({ ...other.transitions[0].establishment }, { method: 1, pricingClassId: null, sampleDivisor: null,
-        repricedOwnerDays: pricedDays, repricedEvents: events });
+        repricedOwnerDays: days.length, repricedEvents: events });
       if (label === "identity") {
         const classSha256 = (await kernelModule.analyticsV2PricingClass({ pricer: PRICER_A,
           projectionVersion: prices.ANALYTICS_V2_PRICE_PROJECTION_VERSION, cardsSha256: bundleCards.cardsSha256 })).classSha256;
         let sampled = 0, first = true;
         for (const [ownerDigest, day, dayEvents] of [...days].sort((left, right) => (left[0] + left[1] < right[0] + right[1] ? -1 : 1))) {
           if (!Array.isArray(dayEvents)) continue;
-          if (first || await storePrice.analyticsV2PricingClassSampled({ classSha256, fromKernel: 1, toKernel: 2,
+          if (first || await storePrice.analyticsV2PricingClassSampled({ classSha256, fromKernel: 1, fromManifest: 1, toKernel: 2, toManifest: 1,
             ownerDigest, day })) sampled += 1;
           first = false;
         }
@@ -519,20 +531,21 @@ test("PG17: a kernel bump in one pricing class is proven by identity with a samp
       // The run records the proven transition; only how it was established differs.
       await write(pool, schema, stamp(2), { runId, priceTransitions: bundled });
       outcomes[label] = {
-        derived: await snapshot(pool, schema, Object.values(contract.ANALYTICS_V2_TABLES)),
-        method: (await pool.query(`SELECT method, pricing_class_id, sample_divisor, repriced_owner_days,
+        derived: await snapshot(pool, schema, Object.values(contract.ANALYTICS_V2_TABLES)
+          .filter((table) => table !== contract.ANALYTICS_V2_TABLES.priceTransitions)),
+        method: (await pool.query(`SELECT proof_method AS method, pricing_class_id, sample_divisor, repriced_owner_days,
           repriced_events::integer AS repriced_events
-          FROM ${quoted(schema, storePrice.ANALYTICS_V2_PRICING_CLASS_TABLES.transitionProofs)}`)).rows,
+          FROM ${quoted(schema, contract.ANALYTICS_V2_TABLES.priceTransitions)}`)).rows,
         linked: (await pool.query(`SELECT kernel_id, pricing_class_id
           FROM ${quoted(schema, storePrice.ANALYTICS_V2_PRICING_CLASS_TABLES.kernelPricingClasses)} ORDER BY 1`)).rows,
       };
     });
   }
-  assert.deepEqual(outcomes.identity.derived, outcomes.unknown.derived, "every analytics_v2 table is byte-identical");
+  assert.deepEqual(outcomes.identity.derived, outcomes.unknown.derived, "all analytics_v2 tables except the separately checked proof method are byte-identical");
   assert.equal(outcomes.identity.method.length, 1);
   assert.equal(outcomes.identity.method[0].method, 2);
   assert.deepEqual(outcomes.unknown.method, [{ method: 1, pricing_class_id: null, sample_divisor: null,
-    repriced_owner_days: pricedDays, repriced_events: events }]);
+    repriced_owner_days: days.length, repriced_events: events }]);
   assert.deepEqual(outcomes.identity.linked, [{ kernel_id: 1, pricing_class_id: 1 }, { kernel_id: 2, pricing_class_id: 1 }]);
   assert.deepEqual(outcomes.unknown.linked, [{ kernel_id: 2, pricing_class_id: 1 }]);
 });
@@ -586,7 +599,7 @@ test("PG17: an identity proof recorded where the kernels are not in one class is
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await assert.rejects(storePrice.recordAnalyticsV2PriceTransitions(client, `"${schema}"`, bad, stamp(2),
+      await assert.rejects(storePrice.recordAnalyticsV2PriceTransitions(client, `"${schema}"`, bad, { kernelId: 2, manifestVersion: 1 }, bundleCards.cardsSha256,
         randomUUID(), NOW), { code: "ANALYTICS_V2_PRICING_CLASS_STATE_INVALID" });
     } finally {
       await client.query("ROLLBACK");
@@ -604,7 +617,7 @@ async function proofOrder(days) {
   const order = [];
   for (const [index, key] of ordered.entries()) {
     order.push({ ...key, sampled: index === 0
-      || await storePrice.analyticsV2PricingClassSampled({ classSha256, fromKernel: 1, toKernel: 2, ...key }) });
+      || await storePrice.analyticsV2PricingClassSampled({ classSha256, fromKernel: 1, fromManifest: 1, toKernel: 2, toManifest: 1, ...key }) });
   }
   return order;
 }
@@ -714,7 +727,7 @@ async function buildRefreshJob({ outdir, edits = new Map(), next = false, pricer
     const edit = all.get(path);
     return edit === undefined ? bytes : Buffer.from(edit(Buffer.from(bytes).toString("utf8")), "utf8");
   };
-  const options = jobBuildOptions(outdir, [...cloudRunBuildPlugins(WORKER_ROOT), plugin]);
+  const options = jobBuildOptions(outdir, [...analyticsKernelBuildPlugins(WORKER_ROOT), plugin]);
   const identityOf = () => computeAnalyticsKernelIdentity({ build: esbuild.build, options, vendorRoot: VENDOR_ROOT,
     cwd: CLOUD_RUN_ROOT, read });
   const identity = await identityOf();
@@ -733,7 +746,7 @@ async function buildRefreshJob({ outdir, edits = new Map(), next = false, pricer
   const { kernelId } = await resolveAnalyticsKernelRegistryEntry({ build: esbuild.build, options, identity,
     cwd: CLOUD_RUN_ROOT });
   await esbuild.build({ ...options, absWorkingDir: CLOUD_RUN_ROOT,
-    define: analyticsKernelDefines(pricer === null ? identity : { ...identity, ...pricer }) });
+    define: { ...catalogBindingProductionDefines(), ...analyticsKernelDefines(pricer === null ? identity : { ...identity, ...pricer }) } });
   return { identity, kernelId, job: join(outdir, "analytics-refresh.mjs") };
 }
 
@@ -806,14 +819,16 @@ test("PG17 built bundles: a kernel bump within one pricing class writes every an
         outcomes[label] = {
           lost: lost[0],
           stored,
-          tables: await stableSnapshot(pool, schema, Object.values(contract.ANALYTICS_V2_TABLES)),
-          proofs: (await pool.query(`SELECT method, pricing_class_id, sample_divisor, repriced_owner_days,
-            repriced_events::integer AS repriced_events FROM ${t(classTables.transitionProofs)}`)).rows,
+          tables: await stableSnapshot(pool, schema, Object.values(contract.ANALYTICS_V2_TABLES)
+            .filter((table) => table !== contract.ANALYTICS_V2_TABLES.priceTransitions)),
+          allDays: await count(pool, schema, "analytics_v2_owner_day"),
+          proofs: (await pool.query(`SELECT proof_method AS method, pricing_class_id, sample_divisor, repriced_owner_days,
+            repriced_events::integer AS repriced_events FROM ${t("analytics_v2_price_transitions")}`)).rows,
           linked: (await pool.query(`SELECT kernel_id, pricing_class_id FROM ${t(classTables.kernelPricingClasses)}
             ORDER BY kernel_id`)).rows,
           pricers: (await pool.query(`SELECT pricer_sha256 FROM ${t(classTables.pricingClasses)}
             ORDER BY pricing_class_id`)).rows.map((row) => row.pricer_sha256),
-          stale: (await pool.query(`SELECT owner_digest, day::text AS day, cause FROM ${t("analytics_v2_transition_stale")}`)).rows,
+          stale: (await pool.query(`SELECT owner_digest, day::text AS day, cause FROM ${t("analytics_v2_price_transition_stale")}`)).rows,
         };
       });
     }
@@ -834,9 +849,9 @@ test("PG17 built bundles: a kernel bump within one pricing class writes every an
     assert.equal(identity.proofs[0].method, 2);
     assert.equal(identity.proofs[0].pricing_class_id, 1);
     assert.ok(identity.proofs[0].repriced_owner_days >= 1
-      && identity.proofs[0].repriced_owner_days <= identity.stored.days);
+      && identity.proofs[0].repriced_owner_days <= identity.allDays);
     assert.deepEqual(reprice.proofs, [{ method: 1, pricing_class_id: null, sample_divisor: null,
-      repriced_owner_days: reprice.stored.days, repriced_events: reprice.stored.events }]);
+      repriced_owner_days: reprice.allDays, repriced_events: reprice.stored.events }]);
     context.diagnostic(JSON.stringify({ kernels: [current.kernelId, next.kernelId], storedOwnerDays: identity.stored.days,
       storedEvents: identity.stored.events, stale: identity.stale.length, identity: identity.proofs[0],
       tables: Object.keys(identity.tables).length }));

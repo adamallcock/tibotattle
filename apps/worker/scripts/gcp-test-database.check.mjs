@@ -92,7 +92,7 @@ const RUNTIME_SIGNATURES = RUNTIME_PRIMARY_FUNCTIONS.map(functionSignature);
 const OPERATOR_SIGNATURES = OPERATOR_ONLY_PRIMARY_FUNCTIONS.map(functionSignature);
 const POSTURE = Object.freeze({
   schema_usage: true, schema_create: false, application_tables_dml: true, sequences_access: true,
-  history_select: true, history_insert: false, history_update: false, history_delete: false,
+  history_select: true, history_insert: false, history_update: false, history_delete: false, catalog_history_readonly: true, catalog_controls_readonly: true, catalog_sequences_closed: true,
   default_tables_dml: true, default_sequences_access: true,
   no_global_table_defaults: true, no_global_sequence_defaults: true,
 });
@@ -116,6 +116,8 @@ function injectedClient({ role = "primary", posture = {}, extra = [], failOn = (
         granted.add(`${grant[1]}(${grant[2]})`);
         return EMPTY;
       }
+      if (sql.includes("seq.relname AS sequence_name")) return { rows: [], rowCount: 0 };
+      if (sql === "SELECT to_regclass($1)::text AS history") return { rows: [{ history: null }], rowCount: 1 };
       if (/^(?:GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)/u.test(sql)) return EMPTY;
       if (sql.includes("has_schema_privilege($1, $2, 'USAGE')")) {
         const restricted = role === "primary"

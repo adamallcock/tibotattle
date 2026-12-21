@@ -45,8 +45,8 @@
  */
 
 import frozenBaselineManifest from "../catalog/manifest-0001.json" with { type: "json" };
-import { lstat, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstat, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   APP_OFFICIAL_PRICE_CARDS,
@@ -69,6 +69,7 @@ import {
   CatalogManifestError,
   assertCatalogCompiledAssertions,
   assertCatalogManifestSuccessor,
+  assertHostedCatalogAnchor,
   canonicalCatalogPayloadText,
   decodeBase64,
   parseCanonicalCatalogPayload,
@@ -137,6 +138,40 @@ async function readRegularFile(path, detail) {
     throw new CatalogToolError("CATALOG_TOOL_FILE_UNSAFE", detail);
   }
   return readFile(path, "utf8");
+}
+
+/** The signed output belongs outside the checkout in an owner-controlled directory. */
+async function assertSigningPaths(payloadPath, outPath, version) {
+  const repository = await realpath(resolve(WORKER_ROOT, "../.."));
+  const expected = join(repository, "config", "catalog", "published", `manifest-${String(version).padStart(4, "0")}.payload.json`);
+  const unsafe = (detail) => { throw new CatalogToolError("CATALOG_TOOL_FILE_UNSAFE", detail); };
+  let payloadInfo;
+  let parent;
+  let parentInfo;
+  try {
+    payloadInfo = await lstat(payloadPath);
+    if (payloadPath !== expected || await realpath(payloadPath) !== expected || !payloadInfo.isFile() || payloadInfo.nlink !== 1) {
+      unsafe("payload");
+    }
+    if (!isAbsolute(outPath) || resolve(outPath) !== outPath) unsafe("out");
+    parent = dirname(outPath);
+    if (await realpath(parent) !== parent) unsafe("out");
+    parentInfo = await stat(parent);
+  } catch (error) {
+    if (error instanceof CatalogToolError) throw error;
+    return unsafe("out");
+  }
+  const rel = relative(repository, parent);
+  if ((rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel)))
+      || !parentInfo.isDirectory() || (parentInfo.mode & 0o022) !== 0
+      || (typeof process.getuid === "function" && parentInfo.uid !== process.getuid())) unsafe("out");
+}
+
+async function writeNewEnvelope(path, envelope) {
+  let handle;
+  try { handle = await open(path, "wx", 0o600); }
+  catch { throw new CatalogToolError("CATALOG_TOOL_FILE_UNSAFE", "out"); }
+  try { await handle.writeFile(envelope, "utf8"); } finally { await handle.close(); }
 }
 
 async function readDataFile(path) {
@@ -244,7 +279,7 @@ function parseArguments(argv) {
     check: ["data"],
     write: [],
     build: ["data", "out", "previous"],
-    sign: ["payload", "channel", "out", "slot", "key-env"],
+    sign: ["payload", "channel", "out", "slot", "key-env", "review-digest"],
     verify: ["envelope", "channel", "key-id", "public-key"],
   }[mode];
   for (const name of Object.keys(options)) if (!allowed.includes(name)) usage(name);
@@ -262,6 +297,10 @@ function channelOf(value) {
  */
 export async function runCatalogManifestTool(argv, {
   env = process.env, cwd = process.cwd(), trustedKeysFor = catalogTrustedKeys,
+  reviewForVersion = async (version) => {
+    const { runCatalogPublication } = await import("../../../scripts/catalog-publication.mjs");
+    return runCatalogPublication(["review", "--version", String(version)]);
+  },
 } = {}) {
   const { mode, options } = parseArguments(argv);
   const path = (name) => resolve(cwd, options[name]);
@@ -305,8 +344,20 @@ export async function runCatalogManifestTool(argv, {
     if (reference === null) throw new CatalogToolError("CATALOG_TOOL_SIGNING_KEY_NOT_PINNED", "slot");
     const environmentVariable = options["key-env"] ?? reference.environmentVariable;
     if (!ENVIRONMENT_NAME.test(environmentVariable)) usage("key-env");
-    const payloadText = await readRegularFile(path("payload"), "payload");
+    const payloadPath = path("payload");
+    const payloadText = await readRegularFile(payloadPath, "payload");
     const checked = await checkCatalogData(parseCanonicalCatalogPayload(payloadText));
+    assertHostedCatalogAnchor({ version: checked.manifest.version, digest: checked.digest });
+    if (checked.manifest.version >= 3) {
+      if (!/^[0-9a-f]{64}$/u.test(options["review-digest"] ?? "")) usage("review-digest");
+      await assertSigningPaths(payloadPath, options.out, checked.manifest.version);
+      const review = await reviewForVersion(checked.manifest.version);
+      if (review.candidateDigest !== checked.digest || review.reviewDigest !== options["review-digest"]) {
+        throw new CatalogToolError("CATALOG_TOOL_REVIEW_MISMATCH", "review-digest");
+      }
+    } else if (options["review-digest"] !== undefined) {
+      usage("review-digest");
+    }
     const signed = await signCatalogPayload({
       payloadText,
       keyId: reference.keyId,
@@ -318,7 +369,8 @@ export async function runCatalogManifestTool(argv, {
     }
     // Verify the envelope exactly as the server loader will before writing it.
     await verifyCatalogEnvelope(signed.envelopeText, { trustedKeys: trustedKeysFor(channel) });
-    await writeFile(path("out"), signed.envelopeText, { mode: 0o644 });
+    if (checked.manifest.version >= 3) await writeNewEnvelope(options.out, signed.envelopeText);
+    else await writeFile(path("out"), signed.envelopeText, { mode: 0o644 });
     return {
       status: "ok", mode, channel, slot, keyId: reference.keyId, secretHelperName: reference.secretHelperName,
       publicKey: signed.publicKey, pinned: true, ...receiptOf(checked),

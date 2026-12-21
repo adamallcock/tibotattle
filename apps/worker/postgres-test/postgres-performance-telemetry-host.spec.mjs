@@ -312,6 +312,7 @@ async function withProductionHost(run) {
     await base.query(`CREATE SCHEMA "${primarySchema}"`);
     created = true;
     await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema: primarySchema, pool: base });
     const t = (name) => `"${primarySchema}"."${name}"`;
     await base.query(`UPDATE ${t("collection_controls")}
         SET revision=2, control_state='operational', enrollment_enabled=true, upload_registration_enabled=true,
@@ -1227,9 +1228,13 @@ test("hot counter row: concurrent refused capability polls against unrefused rea
   assertCleanLogs(fixture, devices.flatMap(deviceSecrets));
 }));
 
+const compiledCatalogSelection = Object.freeze({ source: "compiled", manifestVersion: 1, manifestDigest: null,
+  verified: null, compiledReason: "no_active_manifest", pinEventNo: null,
+  pin: Object.freeze({ mode: "latest_verified", version: null }) });
+
 /**
  * The analytics-refresh Job's modules as the analytics-v2 gate loads them
- * (the vendored-kernel resolution), and registry entry 1's kernel identity:
+ * (the vendored-kernel resolution), and the current compiled kernel identity:
  * the sources run unbundled, as in the refresh and model-performance specs.
  */
 async function loadAnalyticsModules() {
@@ -1245,7 +1250,7 @@ async function loadAnalyticsModules() {
   });
   const load = (path) => analyticsVite.ssrLoadModule(path);
   const store = await load("/src/analytics-v2/store.ts");
-  const kernel = store.analyticsV2KernelRegistry()[0];
+  const kernel = store.analyticsV2KernelRegistry().at(-1);
   analyticsModules = Object.freeze({
     store,
     pipeline: refreshJob.createAnalyticsV2Pipeline({
@@ -1259,6 +1264,13 @@ async function loadAnalyticsModules() {
         source: await load("/src/analytics-v2/performance-source.ts"),
         compute: await load("/src/analytics-v2/compute-performance.ts"),
       },
+    }),
+    catalogModules: Object.freeze({
+      async readCatalogSelectionFromPool() { return compiledCatalogSelection; },
+      async readCatalogSelectionIdentity() { return compiledCatalogSelection; },
+      catalogKeyChannelForTarget: () => "staging", catalogTrustedKeys: () => [],
+      catalogPinGuardRefusal: () => null, CatalogPinGuardError: Error, CatalogStoreError: Error,
+      resolveBundledCatalogKernel: (identity) => store.resolveAnalyticsV2Kernel(identity),
     }),
     kernelIdentity: Object.freeze({ vendorManifestSha256: kernel.vendorManifestSha256,
       computeClosureSha256: kernel.computeClosureSha256, methodVersion: kernel.methodVersion }),
@@ -1309,7 +1321,7 @@ test("admin intake reads a real refresh's performance block: host-admitted repor
     argv: ["--mode=full", `--schema=${fixture.primarySchema}`, `--now=${nowIso}`],
     env: refreshEnvironment(),
     dependencies: { modules: { store: analytics.store, pipeline: analytics.pipeline }, createPool: refreshPool,
-      kernelIdentity: analytics.kernelIdentity },
+      kernelIdentity: analytics.kernelIdentity, catalogModules: analytics.catalogModules },
   });
   assert.equal(run.state, "complete", JSON.stringify(run.state));
   const slots = ["1", "7", "30", "all"].flatMap((period) =>

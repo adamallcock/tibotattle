@@ -45,8 +45,10 @@
  *      another server_ identifier, so a new receipt column cannot appear
  *      unclassified.
  *   5. Bundle proof. build.mjs's entry points are bundled in memory with its own
- *      options, and the modules whose shipped text names a column are listed
- *      per entry (SHIPPED_ALLOWANCE). The analytics-refresh job and every other
+ *      options, in its two builds (S-BIND: the analytics entries with the
+ *      catalog binding plugin, every other entry without it), and the modules
+ *      whose shipped text names a column are listed per entry
+ *      (SHIPPED_ALLOWANCE). The analytics-refresh job and every other
  *      entry ship none, so the vendored d43c8f92 reader, which cannot be edited,
  *      is proven absent from the GCP compute path rather than only listed.
  *   6. Reach proof. The origin ships the Worker's D1 readers, so a new route
@@ -77,7 +79,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { catalogBindingProductionDefines } from "../cloud-run/analytics-catalog-binding.mjs";
+import { ANALYTICS_KERNEL_ENTRY_NAMES, analyticsKernelBuildPlugins, cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
 
 export const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -207,25 +210,45 @@ export const D1_READER_FILES = Object.freeze(ALLOWED.filter(({ role }) => role =
  * preview validator, the public graph projection) from admin-community-
  * allowance.ts and community-allowance.ts, never a reader; the bundle proof
  * shows the origin ships no column-naming text from either D1 reader.
+ * Reviewed again for the origin catalog binding (S-ORIGIN Phase A,
+ * 2026-10-11): the host composes the binding (origin-catalog-binding.ts), and
+ * the route and its cache composition read the origin view (origin-catalog.ts).
+ * The view imports only the compiled preview validator's model config from
+ * admin-community-allowance.ts and the compiled current roster from
+ * public-model-metadata-current.ts; it reads no store besides the catalog
+ * selection and never a D1 reader. No edge reaches a reader that the route
+ * did not already reach.
  * Re-reviewed for the deployed B' v1.5 wrapper on 2026-10-12: its imports
  * from the same two facades are only COMMUNITY_ALLOWANCE_BASIS,
  * COMMUNITY_ALLOWANCE_NORMALIZATION, ADMIN_COMMUNITY_ALLOWANCE_MODELS_BASIS
  * and ADMIN_COMMUNITY_ALLOWANCE_MODELS_GATE. It validates metadata and never
  * calls a reader. The allowance and metadata callers also reach this wrapper;
  * the source scan and shipped-reader proof remain mandatory and unchanged.
+ * The two reviews compose (catalog unification, 2026-10-13): the graph below
+ * is the union of their edges, and neither adds an edge to the other's.
  * A new edge into this graph is a decision, not a fix: route the new code
  * through stored quantities and the current registry instead.
+ * The two public/admin preview readers also import the existing byte limit
+ * from admin-community-allowance.ts. These reviewed edges use that constant
+ * only. The shipped-reader proof continues to reject D1 reader code.
  */
 export const D1_REACH = Object.freeze({
   "server.mjs": Object.freeze(Object.fromEntries(Object.entries({
     "cloud-run/postgres-production-host.mjs": ["cloud-run/routes/admin-console.mjs", "src/analytics-v2/community-daily-route.ts",
-      "src/postgres-community-daily.ts", "src/postgres-legacy-contribution-admission.ts"],
+      "src/analytics-v2/origin-catalog-binding.ts", "src/postgres-community-daily.ts",
+      "src/postgres-legacy-contribution-admission.ts"],
     "cloud-run/routes/admin-console.mjs": ["src/postgres-admin-allowance-preview.ts"],
     "cloud-run/server.mjs": ["cloud-run/postgres-production-host.mjs", "src/analytics-v2/community-daily-route.ts"],
     "src/admin-community-allowance.ts": ["src/community-allowance.ts", "src/community-publication.ts"],
     "src/analytics-v2/allowance-projection.ts": ["src/admin-community-allowance.ts", "src/analytics-v2/public-allowance-breakdowns-v14.ts",
       "src/analytics-v2/public-allowance-breakdowns-v15.ts", "src/public-allowance-breakdowns.ts"],
-    "src/analytics-v2/community-daily-route.ts": ["src/analytics-v2/allowance-projection.ts", "src/analytics-v2/public-model-metadata-current.ts"],
+    "src/analytics-v2/cache-windows-sql.ts": ["src/analytics-v2/origin-catalog.ts"],
+    "src/analytics-v2/community-daily-route.ts": ["src/admin-community-allowance.ts", "src/analytics-v2/allowance-projection.ts", "src/analytics-v2/cache-windows-sql.ts",
+      "src/analytics-v2/origin-catalog.ts", "src/analytics-v2/origin-published-catalog-pricing.ts",
+      "src/analytics-v2/public-model-metadata-current.ts"],
+    "src/analytics-v2/origin-catalog-binding.ts": ["src/analytics-v2/origin-catalog.ts"],
+    "src/analytics-v2/origin-catalog.ts": ["src/admin-community-allowance.ts", "src/analytics-v2/public-model-metadata-current.ts"],
+  "src/analytics-v2/origin-published-catalog-pricing.ts": ["src/analytics-v2/origin-catalog.ts"],
     "src/analytics-v2/public-allowance-breakdowns-v14.ts": ["src/admin-community-allowance.ts", "src/community-allowance.ts"],
     "src/analytics-v2/public-allowance-breakdowns-v15.ts": ["src/admin-community-allowance.ts", "src/community-allowance.ts"],
     "src/analytics-v2/public-model-metadata-current.ts": ["src/admin-community-allowance.ts", "src/analytics-v2/public-allowance-breakdowns-v14.ts",
@@ -234,7 +257,7 @@ export const D1_REACH = Object.freeze({
     "src/community-daily-aggregates.ts": ["src/admin-community-allowance.ts", "src/community-allowance.ts", "src/community-publication.ts", "src/community-refresh-lanes.ts"],
     "src/community-publication.ts": ["src/community-allowance.ts"],
     "src/community-refresh-lanes.ts": ["src/community-allowance.ts"],
-    "src/postgres-admin-allowance-preview.ts": ["src/analytics-v2/allowance-projection.ts"],
+    "src/postgres-admin-allowance-preview.ts": ["src/admin-community-allowance.ts", "src/analytics-v2/allowance-projection.ts", "src/analytics-v2/origin-catalog.ts"],
     "src/postgres-community-daily.ts": ["src/community-allowance.ts", "src/community-daily-aggregates.ts"],
     "src/postgres-legacy-contribution-admission.ts": ["src/telemetry-repository.ts"],
     "src/public-allowance-breakdowns.ts": ["src/admin-community-allowance.ts", "src/community-allowance.ts"],
@@ -581,7 +604,10 @@ export function serverIdentifiers(source) {
  * "<file>")`; K-PAR's compute Worker entry is named once, in
  * analytics-kernel-closure.mjs, so the kernel closure and the build cannot
  * disagree). A whole-line `//` comment in the entry block declares nothing and
- * is skipped; any other line must be a recognised entry.
+ * is skipped; any other line must be a recognised entry. build.mjs holds
+ * exactly one entryPoints block (S-BIND: its builds are derived from that one
+ * block by partitionCloudRunBuildOptions), so a second block is refused
+ * rather than left unscanned.
  */
 export function parseBuildEntries(buildSource, imported = {}) {
   const unparseable = () => {
@@ -602,6 +628,7 @@ export function parseBuildEntries(buildSource, imported = {}) {
       constants.set(name, exported[1]);
     }
   }
+  if ([...buildSource.matchAll(/entryPoints\s*:\s*\{/gu)].length !== 1) unparseable();
   const block = /entryPoints:\s*\{([^}]*)\}/u.exec(buildSource)?.[1] ?? "";
   const lines = block.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("//"));
   const declared = lines.map((line) => /^(?:"([^"]+)"|([A-Za-z0-9_]+)):\s*([A-Z0-9_]+),?$/u.exec(line))
@@ -667,42 +694,55 @@ export function loadEsbuild(root = WORKER_ROOT) {
 
 /**
  * Bundle build.mjs's entry points in memory, with its options and plugins, and list per
- * output (`<entry name>.mjs`) the shipped modules naming a column (`byFile`) and
- * the import edges that lead to a D1 reader (`reachByFile`).
+ * output (`<entry name>.mjs`) the shipped modules naming a column (`byFile`),
+ * the import edges that lead to a D1 reader (`reachByFile`) and the build that
+ * produced it (`passByFile`). As build.mjs does, the entries are bundled in
+ * two passes partitioned by ANALYTICS_KERNEL_ENTRY_NAMES: the analytics
+ * entries with analyticsKernelBuildPlugins (the catalog binding rewires their
+ * data-module edges), every other entry with cloudRunBuildPlugins. Each
+ * output's reach is read from its own pass's import graph, so the scan sees
+ * exactly the graph each bundle ships.
  */
 export async function shippedReaders(root = WORKER_ROOT, esbuild = loadEsbuild(root), readerFiles = D1_READER_FILES) {
   const cloudRun = join(root, "cloud-run");
   const { entries, external } = await readBuildEntries(cloudRun);
-  const result = await esbuild.build({
-    absWorkingDir: cloudRun,
-    entryPoints: Object.fromEntries(entries.map(({ name, file }) => [name, join(cloudRun, file)])),
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    target: "node22",
-    outdir: join(cloudRun, "dist"),
-    entryNames: "[name]",
-    outExtension: { ".js": ".mjs" },
-    sourcemap: false,
-    external,
-    logLevel: "silent",
-    metafile: true,
-    write: false,
-    // build.mjs's plugins (the Node host alias), so the scan sees the shipped import graph.
-    plugins: cloudRunBuildPlugins(root),
-  });
   const toWorkerPath = (path) => relative(root, resolve(cloudRun, path)).split(sep).join("/");
-  const metaByName = new Map(Object.entries(result.metafile.outputs).map(([path, meta]) => [path.split("/").pop(), meta]));
-  const graph = importGraph(result.metafile, toWorkerPath);
   const byFile = new Map();
   const reachByFile = new Map();
-  for (const output of result.outputFiles) {
-    const name = output.path.split(sep).pop();
-    const meta = metaByName.get(name);
-    byFile.set(name, bundleReaders(output.text, new Set(Object.keys(meta?.inputs ?? {})), toWorkerPath));
-    reachByFile.set(name, reachEdges(graph, meta?.entryPoint === undefined ? undefined : toWorkerPath(meta.entryPoint), readerFiles));
+  const passByFile = new Map();
+  for (const [pass, plugins] of [["analytics", analyticsKernelBuildPlugins], ["service", cloudRunBuildPlugins]]) {
+    const selected = entries.filter(({ name }) => ANALYTICS_KERNEL_ENTRY_NAMES.includes(name) === (pass === "analytics"));
+    if (selected.length === 0) continue;
+    const result = await esbuild.build({
+      absWorkingDir: cloudRun,
+      entryPoints: Object.fromEntries(selected.map(({ name, file }) => [name, join(cloudRun, file)])),
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      outdir: join(cloudRun, "dist"),
+      entryNames: "[name]",
+      outExtension: { ".js": ".mjs" },
+      sourcemap: false,
+      external,
+      logLevel: "silent",
+      metafile: true,
+      write: false,
+      // build.mjs's plugins for this pass (the Node host alias; the catalog binding in the analytics pass).
+      plugins: plugins(root),
+      ...(pass === "analytics" ? { define: { ...catalogBindingProductionDefines() } } : {}),
+    });
+    const metaByName = new Map(Object.entries(result.metafile.outputs).map(([path, meta]) => [path.split("/").pop(), meta]));
+    const graph = importGraph(result.metafile, toWorkerPath);
+    for (const output of result.outputFiles) {
+      const name = output.path.split(sep).pop();
+      const meta = metaByName.get(name);
+      byFile.set(name, bundleReaders(output.text, new Set(Object.keys(meta?.inputs ?? {})), toWorkerPath));
+      reachByFile.set(name, reachEdges(graph, meta?.entryPoint === undefined ? undefined : toWorkerPath(meta.entryPoint), readerFiles));
+      passByFile.set(name, pass);
+    }
   }
-  return { entries, byFile, reachByFile, esbuildVersion: esbuild.version };
+  return { entries, byFile, reachByFile, passByFile, esbuildVersion: esbuild.version };
 }
 
 /** The bundle's static and dynamic import graph, without externals, as Map(module -> Set(imported modules)) of Worker-relative paths. */

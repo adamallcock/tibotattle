@@ -59,6 +59,10 @@ test("routing refuses changed main or analytics commands, ambiguous commands and
     (copy) => { copy.test += " --exclude test/one.spec.ts"; },
     (copy) => { copy["analytics-v2:check"] = "vitest run --config vitest.analytics-v2.config.mjs"; },
     (copy) => { copy["analytics-v2:check"] += " --passWithNoTests"; },
+    (copy) => {
+      copy["analytics-v2:check"] = copy["analytics-v2:check"].split(" && ")
+        .filter(command => !command.includes("catalog-e2e.check.mjs")).join(" && ");
+    },
     (copy) => { copy.check = copy.check.replace("npm test", "npm run test"); },
     (copy) => { copy.check = copy.check.replace("npm test", "npm test -- --shard=1/2"); },
     (copy) => { copy.check += " && npm run missing:check"; },

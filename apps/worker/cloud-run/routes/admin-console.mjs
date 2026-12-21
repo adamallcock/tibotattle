@@ -165,6 +165,10 @@ export function createAdminConsoleAdapters(deps) {
   if (typeof schema !== "string" || !closedKeys(deps.schemaOptions, SCHEMA_OPTION_KEYS)) {
     throw adminRouteConfigurationError("admin_console", "schemaOptions");
   }
+  if (deps.catalogBinding !== undefined && (deps.catalogBinding === null
+      || typeof deps.catalogBinding.snapshot !== "function")) {
+    throw adminRouteConfigurationError("admin_console", "catalogBinding");
+  }
   const env = deps.env;
   if (env === null || typeof env !== "object" || !Object.isFrozen(env)) {
     throw adminRouteConfigurationError("admin_console", "env");
@@ -187,7 +191,9 @@ export function createAdminConsoleAdapters(deps) {
     readOverview: ({ nowEpoch, diagnosticReference }) => readPostgresAdminOverview({
       pool: pools.primary, schema, env, nowEpoch, diagnosticReference, sources: overviewSources,
     }),
-    readAllowancePreview: ({ nowEpoch }) => readPostgresAdminAllowancePreview(pools.primary, schema, nowEpoch),
+    readAllowancePreview: ({ nowEpoch }) => readPostgresAdminAllowancePreview(
+      pools.primary, schema, nowEpoch, deps.catalogBinding?.snapshot(),
+    ),
     readDatabaseHealth: () => readPostgresAdminDatabaseHealth({
       env, clock, pools: { primary: pools.primary, analytics: analyticsPool },
     }),

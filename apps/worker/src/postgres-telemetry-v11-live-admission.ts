@@ -1,4 +1,6 @@
-import { preparePostgresClassificationActivation } from "./postgres-classification-activation";
+import {
+  postgresClassificationCatalogOption, preparePostgresClassificationActivation, type PostgresClassificationCatalog,
+} from "./postgres-classification-activation";
 import { postgresClassificationLinkPredicate } from "./postgres-classification-links";
 import { PostgresClassificationCorrectionError } from "./postgres-classification-correction";
 /**
@@ -112,6 +114,11 @@ export interface PostgresTelemetryV11Options {
    * (D1 TELEMETRY_STORAGE_NAMESPACE). Required by chunk admission and replay.
    */
   readonly sourceNamespace?: string;
+  /**
+   * S-ORIGIN F4: the pinned catalog's Codex ids for correction-v2 intake.
+   * Read only by createPostgresTelemetryV11Domain; absent means v1 only.
+   */
+  readonly classificationCatalog?: PostgresClassificationCatalog;
 }
 
 export interface PostgresTelemetryV11ChunkMetadata {
@@ -1676,6 +1683,7 @@ export function createPostgresTelemetryV11Domain(
     uploadedEvidenceOnly?: boolean): Promise<TelemetryV11DomainActivation>;
 } {
   const { quoted: s, config } = schemaOf(options);
+  const classificationCatalog = postgresClassificationCatalogOption(options.classificationCatalog);
 
   async function createPredecessor(principal: PostgresTelemetryV11Principal, nowEpoch = Date.now(),
     recovery?: { fromDay: string; throughDay: string; previousGenerationId: string; inputRevision: number }) {
@@ -1906,6 +1914,7 @@ export function createPostgresTelemetryV11Domain(
               previousGenerationId:predecessor.previous_generation_id,generationId,
               predecessorTokenHash:tokenHash,inputRevision:count(predecessor.input_revision),
               manifestDigest:manifest.manifestDigest,days:manifest.days,
+              catalogedCodexModelIds:classificationCatalog?.catalogedCodexModelIds(),
             });
           } catch(error) {
             if(error instanceof PostgresClassificationCorrectionError) throw new DomainRefusal("compatibility_unproven");

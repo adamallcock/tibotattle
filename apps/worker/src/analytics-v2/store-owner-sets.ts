@@ -119,7 +119,8 @@ export async function writeAnalyticsV2OwnerSets(client: PostgresClient, schema: 
   candidates: readonly PreparedDailyCandidate[], publication: {
     readonly revisions: ReadonlyMap<AnalyticsV2Day, number>;
     readonly priorRevisions: ReadonlyMap<AnalyticsV2Day, number>;
-  }, fold: AnalyticsV2OwnerSetSummary, runId: string, stamp: AnalyticsV2RunStamp): Promise<AnalyticsV2OwnerSetWriteSummary> {
+  }, fold: AnalyticsV2OwnerSetSummary, runId: string, stamp: AnalyticsV2RunStamp,
+  changedOwners?: ReadonlyMap<string, ReadonlySet<string>>): Promise<AnalyticsV2OwnerSetWriteSummary> {
   const tables = ANALYTICS_V2_TABLES;
   const { revisions, priorRevisions } = publication;
   // Published days, and unchanged days whose set is first recorded (adopted).
@@ -196,7 +197,9 @@ export async function writeAnalyticsV2OwnerSets(client: PostgresClient, schema: 
         continue;
       }
       const digests = await analyticsV2ContributionDigests(member.values);
-      if (current !== undefined && current.valuesSha256 === digests.valuesSha256 && current.devices === member.devices) {
+      const sourceChanged = changedOwners?.get(day)?.has(member.ownerDigest) === true;
+      if (sourceChanged && !revisions.has(day)) changed("dailyCandidates.revision");
+      if (!sourceChanged && current !== undefined && current.valuesSha256 === digests.valuesSha256 && current.devices === member.devices) {
         continue;
       }
       if (current === undefined) {

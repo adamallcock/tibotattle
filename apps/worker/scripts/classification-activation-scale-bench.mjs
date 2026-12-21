@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations } from "./postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "./postgres-migrations.mjs";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
 import {
   enableScaleV12, grantScaleV11, initializeScaleV11, prepareScaleSchema, scaleDays, scaleSession, scaleUsage,
@@ -50,7 +50,7 @@ const schema = `classification_scale_${randomBytes(5).toString("hex")}`;
 const report = { format, days: dayCount, perDay, steps: [] };
 try {
   await pool.query(`CREATE SCHEMA "${schema}"`);
-  await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
   await prepareScaleSchema(pool, schema);
   const options = { schema: { primarySchema: schema }, sourceNamespace: SCALE_NAMESPACE };
   if (values["link-index"]) {

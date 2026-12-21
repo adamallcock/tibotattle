@@ -73,7 +73,7 @@ import pg from "pg";
 
 import { fastpathRehearsalSchemas } from "../gcp-fastpath-rehearsal.mjs";
 import { REFRESH_JOB_PROFILES } from "../gcp-fastpath-test-deploy.mjs";
-import { applyPostgresMigrations, readPostgresMigrations } from "../postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations, readPostgresMigrations } from "../postgres-migrations.mjs";
 import { importProdShapeCorpus, readProdShapeCorpus } from "./import-corpus.mjs";
 import { collectOutputDigestEvidence, OUTPUT_DIGEST_POLICY } from "./output-digest-policy.mjs";
 import { capturePgStat, pgStatDelta, refreshPgStatLifecycle } from "./refresh-pgstat-lifecycle.mjs";
@@ -573,7 +573,7 @@ async function main() {
     if (options.reuseDatabase === null && options.cloneFrom === null) {
       const migrateStarted = performance.now();
       for (const name of [schema, controlSchema]) await pool.query(`CREATE SCHEMA "${name}"`);
-      const primary = await applyPostgresMigrations({ role: "primary", schema, pool });
+      const primary = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
       const expected = await readPostgresMigrations({ role: "primary" });
       if (primary.applied !== expected.length) fail("MEAS_SYNTH_MIGRATION_INCOMPLETE");
       report.steps.migrate = { applied: primary.applied, tail: primary.migrations.at(-1)?.name ?? null,

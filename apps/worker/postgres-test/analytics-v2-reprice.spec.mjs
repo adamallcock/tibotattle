@@ -9,7 +9,7 @@ import { after, before, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
 import config from "../vitest.analytics-v2.config.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import { grantAndVerifyRuntimePrivileges } from "../cloud-run/postgres-runtime-grants.mjs";
 import { applyStockAndStagedMigrations, postgresTestEndpoint,
   NO_ANALYTICS_V2_EXCLUSIONS_SHA256 } from "./staged-migrations-harness.mjs";
@@ -70,6 +70,7 @@ async function withSchema(work, { beforeReprice = false, beforeVersion = beforeR
     }
     await applyStockAndStagedMigrations({ role: "primary", schema, pool, stagedFiles: [],
       ...(prefix ? { rootDirectory: prefix } : {}) });
+    if (beforeVersion === null) await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     return await work(schema);
   } finally {
     await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -345,7 +346,7 @@ test("PG: refresh refuses an unsupported archive projection without losing mutab
       const prior = (await client.query(`SELECT * FROM ${q(schema, "analytics_v2_owner_day_price")}`)).rows[0];
       await client.query(`DELETE FROM ${q(schema, "analytics_v2_owner_day_price")}`);
       await insert(client, schema, "analytics_v2_owner_day_price",
-        { ...prior, projection_version: "analytics-v2-price-input-v2" });
+        { ...prior, projection_version: "analytics-v2-price-input-v3" });
     });
     const before = await snapshot(schema);
     await assert.rejects(replaceDerived(schema), { code: "23514", table: "analytics_v2_contribution_price_inputs" });
@@ -616,6 +617,7 @@ test("PG: an unattributed pre-0069 head retains its NULL kernel in the archive a
     await insert(pool, schema, "analytics_v2_published_daily", { day: DAY, revision: 4, released_at: RELEASED,
       payload: JSON.stringify(payload), payload_sha256: digest, run_id: runId });
     await applyStockAndStagedMigrations({ role: "primary", schema, pool, stagedFiles: [] });
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     assert.equal((await headRow(schema)).kernel_id, null);
     await transaction(async (client) => {
       await runStore.registerAnalyticsV2RunKernel(client, `"${schema}"`, target, NOW);
@@ -899,5 +901,97 @@ test("PG: an Astra 6.3 kernel serves completed kernel 28 spend without changing 
       effective_at: "2026-01-01T00:00:00.000Z", created_at: RELEASED, created_by_digest: hash("synthetic-admin"),
     });
     assert.ok((await read()).every(({ payload }) => payload.apiEquivalentSpend === undefined));
+  });
+});
+
+test("PG: equal public payloads retain changed owner inputs in a new revision and block unproven members", { skip: SKIP }, async () => {
+  await withSchema(async schema => {
+    await infrastructure(schema);
+    await seedDay(schema);
+    const replayMembers = await vite.ssrLoadModule("/src/analytics-v2/catalog-replay-members.ts");
+    const publication = await vite.ssrLoadModule("/src/analytics-v2/store-publication.ts");
+    const ownerStore = await vite.ssrLoadModule("/src/analytics-v2/store-owner-sets.ts");
+    const head = await headRow(schema);
+    const contribution = (await pool.query(`SELECT * FROM ${q(schema,"analytics_v2_daily_contributions")} WHERE day=$1`,[DAY])).rows[0];
+    const day = (await pool.query(`SELECT * FROM ${q(schema,"analytics_v2_owner_day")} WHERE day=$1`,[DAY])).rows[0];
+    const price = (await pool.query(`SELECT * FROM ${q(schema,"analytics_v2_owner_day_price")} WHERE day=$1`,[DAY])).rows[0];
+    const decoded = await prices.decodeAnalyticsV2PriceInputs({ projectionVersion: price.projection_version,
+      codec: price.codec, sha256: price.inputs_sha256, events: price.input_events, bytes: price.inputs });
+    const updated = await prices.encodeAnalyticsV2PriceInputs(decoded.events.map(event => ({
+      ...event, input: { ...event.input, eventTimeMs: event.input.eventTimeMs + 1 },
+    })));
+    assert.notEqual(updated.inputs.sha256, price.inputs_sha256);
+    const member = { ownerDigest: owner(1), origin: "computed", values: contribution.daily_values,
+      devices: contribution.devices, savedVersion: null };
+    const candidate = { day: DAY, payload: head.payload, payloadSha256: head.payload_sha256, members: [member], bootstrap: null };
+    const input = { schema, days: [DAY], candidates: [candidate], evidenceOwners: new Map([[DAY,[owner(1)]]]) };
+    const same = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool,
+      { ...input, prices: [{ day: DAY, ownerDigest: owner(1), inputs: { sha256: price.inputs_sha256 } }] });
+    assert.equal(same.changedOwners.size,0);
+    const stampOnlyValues = { ...contribution.daily_values, registrySha256: hash("synthetic-new-registry") };
+    const stampOnly = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool, { ...input,
+      candidates: [{ ...candidate, members: [{ ...member,values: stampOnlyValues }] }],
+      prices: [{ day: DAY,ownerDigest: owner(1),inputs: { sha256: price.inputs_sha256 } }] });
+    assert.equal(stampOnly.changedOwners.size,0,"a price-identity stamp alone does not force a revision");
+    const blocked = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool, { ...input, prices: [],
+      candidates: [{ ...candidate, members: [{ ...member, origin: "saved", values: null, devices: null, savedVersion: 1 }] }] });
+    assert.deepEqual([...blocked.blockedDays],[DAY]);
+    const uncovered = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool, { ...input,
+      evidenceOwners: new Map([[DAY,[owner(1),owner(2)]]]), prices: [{ day: DAY,ownerDigest: owner(1),inputs: price }] });
+    assert.deepEqual([...uncovered.blockedDays],[DAY]);
+    const absent = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool,
+      { ...input, candidates: [],prices: [] });
+    assert.deepEqual([...absent.blockedDays],[DAY]);
+    const missing = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(pool, { ...input, prices: [] });
+    assert.deepEqual([...missing.blockedDays],[DAY]);
+    await transaction(async client => {
+      const changes = await replayMembers.readAnalyticsV2CatalogReplayMemberChanges(client,
+        { ...input, prices: [{ day: DAY, ownerDigest: owner(1), inputs: updated.inputs }] });
+      assert.deepEqual([...changes.changedOwners.get(DAY)],[owner(1)]);
+      const runId = randomUUID();
+      await ownerStore.preserveAnalyticsV2ContributionPriceInputs(client,schema,[owner(1)],DAY);
+      await client.query(`DELETE FROM ${q(schema,"analytics_v2_owner_day")} WHERE day=$1`,[DAY]);
+      await insert(client,schema,"analytics_v2_owner_day",{ ...day, run_id: runId });
+      await insert(client,schema,"analytics_v2_owner_day_price",{ ...price, run_id: runId,
+        inputs: Buffer.from(updated.inputs.data,"base64"), inputs_sha256: updated.inputs.sha256 });
+      const published = await publication.writeAnalyticsV2PublishedDaily(client,schema,
+        { dailyCandidates: [candidate],revisionSeed: 0 },runId,NOW,old,{ changedOwners: changes.changedOwners });
+      assert.deepEqual(published.published,[DAY]);
+      const saved = await ownerStore.writeAnalyticsV2OwnerSets(client,schema,[candidate],published,
+        { contributionRetainedEvidenceAbsent: 0,savedMembersFolded: 0,memberContributionUnavailableDays: [],
+          memberLinkUnavailableDays: [] },runId,old,changes.changedOwners);
+      assert.equal(saved.contributionVersions,1);
+      await insert(client,schema,"analytics_v2_runs",{ run_id: runId, started_at: NOW,finished_at: NOW,mode: "full",
+        state: "complete",owners: 1,owner_days: 1,refusals: "[]",
+        publication: JSON.stringify({ published: [DAY],unchanged: [],blocked: [] }), timings: "{}",
+        kernel_id: old.kernel.kernelId,manifest_version: 1,compatibility_sha256: hash("synthetic-compatibility"),
+        exclusions_sha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
+    });
+    const current = await headRow(schema);
+    assert.equal(current.revision,head.revision+1);
+    assert.equal(current.payload_sha256,head.payload_sha256);
+    const archives = (await pool.query(`SELECT version,inputs_sha256::text FROM ${q(schema,"analytics_v2_contribution_price_inputs")}
+      WHERE day=$1 ORDER BY version`,[DAY])).rows;
+    assert.deepEqual(archives,[{ version: 1,inputs_sha256: price.inputs_sha256 },{ version: 2,inputs_sha256: updated.inputs.sha256 }]);
+  });
+});
+
+test("PG: saved-input repricing refuses a pending catalog source replay", { skip: SKIP }, async () => {
+  await withSchema(async schema => {
+    await infrastructure(schema);
+    await seedDay(schema);
+    const payload = await readFile(resolve(ROOT,"../../config/catalog/published/manifest-0003.payload.json"),"utf8");
+    const manifest = JSON.parse(payload);
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const envelope = JSON.stringify({ format: "catalog-envelope-v1",keyId: "test-key",
+      payload: Buffer.from(payload).toString("base64url"),signature: "synthetic" });
+    await pool.query(`INSERT INTO ${q(schema,"catalog_manifests")}
+      (version,previous_version,previous_digest,digest,key_id,envelope_text,published_at,activate_at)
+      VALUES (3,2,$1,$2,'test-key',$3,$4,$5)`,
+      [manifest.previousDigest,digest,envelope,manifest.publishedAt,manifest.activateAt]);
+    const event = (await pool.query(`INSERT INTO ${q(schema,"catalog_pin_events")}(mode,version,reason)
+      VALUES ('pinned',3,'advance') RETURNING event_no::text`)).rows[0].event_no;
+    await pool.query(`INSERT INTO ${q(schema,"catalog_recompute_days")} VALUES ($1,$2::date)`,[event,DAY]);
+    await expectCode(plan(schema),"ANALYTICS_V2_REPRICE_PLAN_CHANGED");
   });
 });

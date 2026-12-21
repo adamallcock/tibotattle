@@ -95,6 +95,8 @@ import {
   type AnalyticsV2SnapshotContext,
 } from "./owners";
 import { analyticsV2ExclusionsOn } from "./exclusions";
+import { compiledModelCatalog } from "./catalog-compiled-reference.js";
+import { catalogPublicUsageRecord } from "./catalog-observation";
 
 export type { EffectiveTelemetryOccurrence, EffectiveTelemetryStream };
 
@@ -1489,6 +1491,10 @@ function addCandidates(target: Map<number, Map<string, Candidate>>, rows: readon
   }
 }
 
+// The bundled catalog barrel is bound before this module evaluates. Keep the
+// compiled spellings' historical case handling, while requiring exact spelling
+// for additions so an unreviewed spelling cannot acquire a public identity.
+const compiledCodexModels: ReadonlySet<string> = new Set(compiledModelCatalog.REVIEWED_CODEX_MODEL_IDS);
 const reviewedCodexModels: ReadonlySet<string> = new Set(REVIEWED_CODEX_MODEL_IDS);
 
 // Apply catalog knowledge after reconciliation. Distinct raw observations
@@ -1496,18 +1502,8 @@ const reviewedCodexModels: ReadonlySet<string> = new Set(REVIEWED_CODEX_MODEL_ID
 // The private source bytes stay available for a later catalog replay.
 function publicUsageRecord(row: EffectiveUsageOccurrence): string | null {
   const json = row.analyticalRecordJson;
-  if (json === null || row.status !== "compatible" || !row.sourceFormats.includes("v12")
-      || !json.includes('"provider":"unknown"')) return json;
-  const record = JSON.parse(json) as Record<string, unknown>;
-  if (record.provider !== "unknown" || record.modelId === "unknown") return json;
-  const model = typeof record.modelId === "string" ? record.modelId.toLowerCase() : "";
-  if (reviewedCodexModels.has(model)) {
-    record.provider = "openai_codex";
-    record.modelId = model;
-  } else {
-    record.modelId = "unknown";
-  }
-  return canonicalTelemetryV11Json(record);
+  if (json === null || row.status !== "compatible" || !row.sourceFormats.includes("v12")) return json;
+  return catalogPublicUsageRecord(json, compiledCodexModels, reviewedCodexModels);
 }
 
 function usageRow(row: EffectiveUsageOccurrence): EffectiveTelemetryOccurrence {
@@ -1978,10 +1974,21 @@ export async function readOwnerDayFingerprints(
   context: AnalyticsV2SnapshotContext,
   options: Omit<ReadOwnerOccurrencesOptions, "stream">,
 ): Promise<Map<AnalyticsV2Day, string>> {
-  const s = quotedSchema(context.schema);
-  const now = nowTimestamp(context.nowMs);
+  normalizeOptions({ ...options, stream: "usage" } as ReadOwnerOccurrencesOptions);
+  return onReadSnapshot(context, (client) =>
+    readOwnerDayFingerprintsFromClient(client, context.schema, context.nowMs, options));
+}
+
+/**
+ * Compute F(o,d) in the supplied transaction. This reader issues SELECTs and
+ * local planning settings only. Callers holding a write transaction must
+ * arrange their own locks and transaction isolation before using the result.
+ */
+export async function readOwnerDayFingerprintsFromClient(client: PostgresClient, schema: string, nowMs: number,
+  options: Omit<ReadOwnerOccurrencesOptions, "stream">): Promise<Map<AnalyticsV2Day, string>> {
+  const s = quotedSchema(schema);
+  const now = nowTimestamp(nowMs);
   const base = normalizeOptions({ ...options, stream: "usage" } as ReadOwnerOccurrencesOptions);
-  return onReadSnapshot(context, async (client) => {
     const scope = await readOwnerScope(client, s, base.ownerDigest);
     const scopeKey = [scope.participantId, scope.v1Namespace, scope.v11Namespace, scope.correctionActive,
       scope.v12RuntimeActive, scope.v12HeadActive];
@@ -2039,7 +2046,6 @@ export async function readOwnerDayFingerprints(
         dayFromNumber(day), entry.usage, entry.quota, entry.session, covering])));
     }
     return output;
-  });
 }
 
 /** Owners one watermark statement reads (the roster is paged by this). */
@@ -2064,14 +2070,28 @@ export const MAX_ANALYTICS_V2_WATERMARK_OWNERS = 1_000;
  */
 export async function readOwnerWatermarks(context: AnalyticsV2SnapshotContext,
   ownerDigests: readonly string[]): Promise<Map<string, string>> {
+  validateOwnerWatermarkDigests(ownerDigests);
+  return onReadSnapshot(context, (client) =>
+    readOwnerWatermarksFromClient(client, context.schema, context.nowMs, ownerDigests));
+}
+
+function validateOwnerWatermarkDigests(ownerDigests: readonly string[]): void {
   if (!Array.isArray(ownerDigests) || ownerDigests.length > MAX_ANALYTICS_V2_WATERMARK_OWNERS
       || !ownerDigests.every((digest) => typeof digest === "string" && ANALYTICS_V2_OWNER_DIGEST_PATTERN.test(digest))
       || new Set(ownerDigests).size !== ownerDigests.length) {
     sourceFail("ANALYTICS_V2_SOURCE_INVALID");
   }
-  const s = quotedSchema(context.schema);
-  const now = nowTimestamp(context.nowMs);
-  return onReadSnapshot(context, async (client) => {
+}
+
+/**
+ * Read W(o) using an existing transaction. This SQL performs reads only.
+ * W(o) is advisory and does not prove equality of all retained source rows.
+ */
+export async function readOwnerWatermarksFromClient(client: PostgresClient, schema: string, nowMs: number,
+  ownerDigests: readonly string[]): Promise<Map<string, string>> {
+  validateOwnerWatermarkDigests(ownerDigests);
+  const s = quotedSchema(schema);
+  const now = nowTimestamp(nowMs);
     const output = new Map<string, string>();
     if (ownerDigests.length === 0) return output;
     const result = await client.query<Record<string, unknown>>(analyticsV2Statement("occurrences.watermark",
@@ -2117,5 +2137,4 @@ export async function readOwnerWatermarks(context: AnalyticsV2SnapshotContext,
     }
     if (output.size !== ownerDigests.length) sourceFail("ANALYTICS_V2_SOURCE_CONFLICT");
     return output;
-  });
 }

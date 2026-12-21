@@ -5,6 +5,11 @@
  *   cloud-run/ops-runtime-probe-job.mjs   runtime liveness probe (read only)
  *   cloud-run/ops-backup-audit-job.mjs    backup-audit probe (Cloud SQL Admin API)
  *
+ * A third job runs under the same environment contract and job definitions
+ * but writes no OPS_PROBES line: the K-DETECT unseen-token probe
+ * (cloud-run/unseen-token-probe-job.mjs, S-OPS C) writes its own line,
+ * schema tibotattle-unseen-token-probe-v1, so it has no signal here.
+ *
  * Runtime-neutral leaf: no process, filesystem, network or database access,
  * and no imports. Both jobs and their checks import this one module, so the
  * vocabulary, the line shape and the redaction rules live in one place.
@@ -45,7 +50,7 @@
 
 export const OPS_PROBE_SCHEMA = "tibotattle-ops-probe-v1";
 export const OPS_PROBE_STATES = Object.freeze(["ok", "unavailable"]);
-export const OPS_PROBE_JOB_NAMES = Object.freeze(["ops-runtime-probe", "ops-backup-audit"]);
+export const OPS_PROBE_JOB_NAMES = Object.freeze(["ops-runtime-probe", "ops-backup-audit", "unseen-token-probe"]);
 /** The environments a probe may report on; the target of the plane it runs in. */
 export const OPS_PROBE_TARGETS = Object.freeze(["production", "staging"]);
 
@@ -377,6 +382,13 @@ export function opsProbeFailureFromError(error) {
  * - ops-backup-audit: hourly at minute 17, 120 s task timeout, the opsBackupAudit
  *   account, no database connection. The account needs exactly
  *   cloudsql.instances.get and cloudsql.backupRuns.list on the instance.
+ * - unseen-token-probe (K-DETECT, S-OPS C): daily at 05:15 UTC, 300 s task
+ *   timeout, the runtime account, one read-only primary connection; the
+ *   catalog pin read keeps the store's own bounds, and the one token read is
+ *   bounded by a 120000 ms statement timeout and a 500 ms lock timeout, the
+ *   whole run by a 240 s deadline. It writes no OPS_PROBES signal (its line
+ *   is its own schema). The cadence is proposed. Deployment and scheduling
+ *   require separate authorization.
  */
 export const OPS_PROBE_JOBS = Object.freeze({
   "ops-runtime-probe": Object.freeze({
@@ -407,6 +419,21 @@ export const OPS_PROBE_JOBS = Object.freeze({
     maxPages: 20,
     permissions: Object.freeze(["cloudsql.backupRuns.list", "cloudsql.instances.get"]),
     env: Object.freeze(["OPS_PROBE_TARGET", "PRIMARY_INSTANCE_CONNECTION_NAME", "DEPLOYMENT_SOURCE_COMMIT"]),
+  }),
+  "unseen-token-probe": Object.freeze({
+    entry: "unseen-token-probe-job",
+    schedule: "15 5 * * *",
+    timeoutSeconds: 300,
+    deadlineSeconds: 240,
+    account: "runtime",
+    pools: Object.freeze({ primary: 1 }),
+    access: "read-only",
+    applicationName: "tibotattle-ops-probe",
+    statementTimeoutMilliseconds: 120_000,
+    lockTimeoutMilliseconds: 500,
+    permissions: Object.freeze([]),
+    env: Object.freeze(["OPS_PROBE_TARGET", "PRIMARY_INSTANCE_CONNECTION_NAME", "PRIMARY_DATABASE",
+      "PRIMARY_SCHEMA", "POSTGRES_IAM_USER", "DEPLOYMENT_SOURCE_COMMIT"]),
   }),
 });
 

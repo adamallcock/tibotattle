@@ -19,6 +19,7 @@ import {
   analyticsRefreshWorkerPoolMinimumBytes,
   createAnalyticsRefreshOwnerPool,
 } from "./analytics-refresh-pool.mjs";
+import { ANALYTICS_COMPILED_CATALOG_TRANSFER } from "./analytics-refresh-catalog.mjs";
 
 const MIB = 1_048_576;
 const MODEL = ANALYTICS_REFRESH_WORKER_HEAP_MODEL;
@@ -57,7 +58,8 @@ const io = (events = []) => ({
 });
 const result = (worker, index, gcCallbackHeapPeakBytes = null) => worker.emit("message", { type: "result",
   emissions: [{ kind: "refusal", index }], computation: { index }, timings: { prepare: 1 }, gcCallbackHeapPeakBytes });
-const options = (extra) => ({ workerUrl: new URL("file:///unused.mjs"), ...extra });
+// S-BIND: every pool takes the run's catalog transfer (the compiled one here; its Workers bind it).
+const options = (extra) => ({ workerUrl: new URL("file:///unused.mjs"), catalog: ANALYTICS_COMPILED_CATALOG_TRANSFER, ...extra });
 
 test("bounds, the heap model and its limits", () => {
   assert.deepEqual({ ...ANALYTICS_REFRESH_WORKER_BOUNDS }, { minimum: 1, maximum: 16 });
@@ -76,8 +78,11 @@ test("bounds, the heap model and its limits", () => {
     { memoryBudgetBytes: 0 }, { poolBytes: 1 }, { poolBytes: undefined }, { loadConcurrency: 0 },
     { loadConcurrency: 9 }]) {
     assert.throws(() => createAnalyticsRefreshOwnerPool({ workers: 2, memoryBudgetBytes: MIB, poolBytes: 8_192 * MIB,
-      ...bad }), { code: "ANALYTICS_V2_REFRESH_WORKERS_INVALID" }, JSON.stringify(bad));
+      catalog: ANALYTICS_COMPILED_CATALOG_TRANSFER, ...bad }), { code: "ANALYTICS_V2_REFRESH_WORKERS_INVALID" }, JSON.stringify(bad));
   }
+  // The same base is valid: each refusal above is its own field's.
+  assert.equal(typeof createAnalyticsRefreshOwnerPool({ workers: 2, memoryBudgetBytes: MIB, poolBytes: 8_192 * MIB,
+    catalog: ANALYTICS_COMPILED_CATALOG_TRANSFER }).compute, "function");
 });
 
 test("largest estimate first, at most `workers` at once, charges within the pool, each Worker at its limit", async () => {
@@ -656,4 +661,48 @@ test("optional capture grants identify owner and block without changing admissio
   const disabled = scriptedWorkers((w, data) => { assert.equal(Object.hasOwn(data, "profileCapture"), false); result(w, data.task.index); });
   const plain = createAnalyticsRefreshOwnerPool(options({ workers: 2, memoryBudgetBytes: 100 * MIB, poolBytes: 4096 * MIB, createWorker: disabled.createWorker }));
   await plain.compute(task(0, 10), {}, io()); await plain.abort();
+});
+
+test("S-BIND: the pool requires the run's catalog transfer and hands it to every owner and block Worker", async () => {
+  const base = { workers: 2, memoryBudgetBytes: MIB, poolBytes: 8_192 * MIB };
+  const transfer = { ...ANALYTICS_COMPILED_CATALOG_TRANSFER };
+  for (const catalog of [undefined, null, [], "compiled", {}, { ...transfer, schema: "analytics-v2-catalog-transfer-v1" },
+    { ...transfer, key: "" }, { ...transfer, key: 1 }, { ...transfer, extra: true },
+    (({ payloadText: _omitted, ...rest }) => rest)(transfer),
+    { ...(({ payloadText: _omitted, ...rest }) => rest)(transfer), projectionText: null, projectionSha256: null }]) {
+    assert.throws(() => createAnalyticsRefreshOwnerPool({ ...base, ...(catalog === undefined ? {} : { catalog }) }),
+      { code: "ANALYTICS_V2_REFRESH_WORKERS_INVALID" }, JSON.stringify(catalog) ?? "absent");
+  }
+  // A manifest transfer passes the pool's shape check; the Worker binds and checks it (its key, its payload).
+  const manifest = { ...transfer, mode: "manifest", manifestVersion: 2, manifestDigest: "4".repeat(64),
+    payloadText: "{}", key: "synthetic-main-thread-key" };
+  for (const catalog of [transfer, manifest]) {
+    const { spawned, createWorker } = scriptedWorkers((worker, data) => {
+      worker.terminate = async () => { data.port?.close(); worker.emit("exit", 0); return 0; };
+      if (data.block) {
+        worker.emit("message", { type: "blockDone", serializedBytes: 100, cloneMs: 1, evaluationMs: 2, heapPeakBytes: 1000 });
+        return;
+      }
+      worker.on("_posted", (message) => {
+        if (message.type === "blockGrants") { message.grants[0].port.close(); worker.emit("message", { type: "blockConsumed", id: 0 }); }
+        else if (message.type === "blockReleased") result(worker, data.task.index);
+      });
+      requestBlocks(worker);
+    });
+    const pool = createAnalyticsRefreshOwnerPool(options({ workers: 2, memoryBudgetBytes: 100 * MIB,
+      poolBytes: 4096 * MIB, createWorker, catalog }));
+    const value = await pool.compute(task(0, 10), {}, io());
+    await pool.abort();
+    assert.equal(value.computation.index, 0);
+    assert.deepEqual(spawned.map((worker) => Boolean(worker.options.workerData.block)), [false, true], "an owner, then its block");
+    for (const worker of spawned) assert.deepEqual(worker.options.workerData.catalog, catalog);
+  }
+  // A Worker's catalog refusal is a closed code that fails the run.
+  const { createWorker } = scriptedWorkers((worker) => {
+    worker.emit("message", { type: "failed", code: "ANALYTICS_V2_CATALOG_WORKER_MISMATCH" });
+  });
+  const pool = createAnalyticsRefreshOwnerPool(options({ workers: 1, memoryBudgetBytes: 100 * MIB, poolBytes: 4096 * MIB,
+    createWorker }));
+  await assert.rejects(pool.compute(task(0, 10), {}, io()), { code: "ANALYTICS_V2_CATALOG_WORKER_MISMATCH" });
+  await pool.abort();
 });

@@ -8,9 +8,18 @@
  *     for the Job's session that already holds it; any other session is
  *     refused) and re-reads the journal cursor FOR UPDATE, refusing a cursor
  *     that moved since the Job's read snapshot;
- *  1a. it registers the run kernel's price cards and records the kernel
- *     transitions from older stored kernels with their stale owner-days
- *     (K-PERCARD, store-price.ts);
+ *  1a. it proves the run writes under this process's price identity
+ *     (S-PRICE, store-price.ts assertAnalyticsV2WriteIdentity): the identity
+ *     tables exist, the catalog write guard still resolves the pin to the
+ *     version the process bound (catalogGuard; its SHARE locks on the catalog
+ *     tables are held to commit, so a pin or load waits for this write), and
+ *     the cards it prices with are the kernel's compiled ones (version 1) or
+ *     the stored manifest's (version >= 2). The transaction is a plain BEGIN,
+ *     READ COMMITTED: the guard refuses any other isolation;
+ *  1b. it registers the identity's price cards and records the identity
+ *     transitions from every other stored identity whose runs no transition
+ *     covers yet, with the runs they proved and their stale owner-days
+ *     (K-PERCARD and S-PRICE, store-price.ts);
  *  2. it replaces the owner-scoped families (owner_day with its price rows, cache_bands,
  *     owner_fits, owner_model_dates) of the owners this run computed (source
  *     'effective'), and only inside the run's horizon: owner_day rows from
@@ -26,7 +35,9 @@
  *     revisionSeed) + 1 (store-publication.ts nextPublishedRevision; REV-SEED)
  *     and releasedAt = nowMs. An unchanged digest keeps the row untouched, and a
  *     blocked day is never written, so it keeps its prior row (or stays
- *     absent). Each published day records its saved owner set and member
+ *     absent). A recorded-set day whose candidate differs from its head only
+ *     in the two spend identity stamps also keeps it (S-DELTA D-Δ9), counted
+ *     in the publication summary as stampOnlyKept. Each published day records its saved owner set and member
  *     contributions at that revision (store-owner-sets.ts, E-OWNERSET), after
  *     checking that the set the fold used is still the stored one; an
  *     unchanged head whose set was never recorded is adopted at its own
@@ -77,13 +88,24 @@ import { AnalyticsV2PriceError, analyticsV2KernelPriceCards } from "./price-attr
 import { AnalyticsV2TransitionError } from "./price-transition";
 import {
   AnalyticsV2PricingClassError,
+  assertAnalyticsV2WriteIdentity,
   proveAnalyticsV2PriceTransitions,
   recordAnalyticsV2PriceTransitions,
-  registerAnalyticsV2KernelPrices,
+  registerAnalyticsV2PriceIdentity,
   writeAnalyticsV2OwnerDayPrices,
 } from "./store-price";
 import { writeAnalyticsV2OwnerSets } from "./store-owner-sets";
+import { readAnalyticsV2CatalogReplayMemberChanges } from "./catalog-replay-members";
 import { writeAnalyticsV2Preview, writeAnalyticsV2PublishedDaily, writeAnalyticsV2PublishedPerformance } from "./store-publication";
+import { recordAnalyticsV2CatalogRecompute, type AnalyticsV2CatalogReplayEquivalence } from "./catalog-recompute-store";
+import { readAnalyticsV2CatalogReplayProof } from "./catalog-replay-source";
+import { lockCatalogShadowSources } from "./catalog-shadow-state";
+export { readAnalyticsV2CatalogReplaySource } from "./catalog-replay-source";
+import { analyticsV2RepriceTarget, readAnalyticsV2RepriceMetadata } from "./reprice-read";
+import { ANALYTICS_V2_REPRICE_LIMITS } from "./reprice";
+export { ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT, readAnalyticsV2CatalogRecomputeDays,
+  readAnalyticsV2CatalogPublicDisclosures } from "./catalog-recompute-store";
+export type { AnalyticsV2CatalogRecomputeDays, AnalyticsV2CatalogPublicDisclosure } from "./catalog-recompute-store";
 // REV-SEED: the one published-revision computation, for every publishing path.
 export { nextPublishedRevision } from "./store-publication";
 import {
@@ -95,6 +117,7 @@ import {
   insertAnalyticsV2RunRow,
   lockAnalyticsV2Run,
   registerAnalyticsV2RunKernel,
+  validCatalogGuard,
   validRunStamp,
   prepareOutputs,
   quoteSchema,
@@ -116,6 +139,7 @@ export {
   ANALYTICS_V2_MANIFEST_BASELINE_VERSION,
   ANALYTICS_V2_METHOD_VERSION,
   analyticsV2BaselineRunStamp,
+  analyticsV2RunStamp,
   analyticsV2BundledKernelIdentity,
   analyticsV2BundledPricer,
   analyticsV2PricingClass,
@@ -123,12 +147,18 @@ export {
   resolveAnalyticsV2Kernel,
 } from "./kernel";
 export type { AnalyticsV2KernelEntry, AnalyticsV2KernelIdentity, AnalyticsV2RunStamp, AnalyticsV2Pricer, AnalyticsV2PricingClass } from "./kernel";
-// K-PERCARD: the transition proof the Job runs in its read snapshot, and the
+// K-PERCARD and S-PRICE: the transition proof the Job runs in its read
+// snapshot (scope "all" for the shadow), the identity schema check, and the
 // derived-regime dirtiness an incremental planner reads.
 export { ANALYTICS_V2_PRICING_CLASS_TABLES, ANALYTICS_V2_PRICING_CLASS_COLUMNS,
   ANALYTICS_V2_PRICING_CLASS_PRIMARY_KEYS, AnalyticsV2PricingClassError, analyticsV2PricingClassSampled,
-  proveAnalyticsV2PriceTransitions, readAnalyticsV2PriceDirtyOwnerDays } from "./store-price";
-export type { AnalyticsV2PriceTransitions, AnalyticsV2PriceWriteSummary } from "./store-run";
+  assertAnalyticsV2PriceIdentitySchema, proveAnalyticsV2PriceTransitions,
+  readAnalyticsV2PriceDirtyOwnerDays, readAnalyticsV2UncoveredPriceIdentities } from "./store-price";
+export type { AnalyticsV2UncoveredPriceIdentity } from "./store-price";
+export type { AnalyticsV2CatalogGuard, AnalyticsV2PriceTransitions, AnalyticsV2PriceWriteSummary } from "./store-run";
+// S-PRICE: the price identity this process writes under; S-DELTA: the model catalog it names.
+export { analyticsV2CompiledCatalogIdentity, analyticsV2ProcessCatalogIdentity,
+  analyticsV2ProcessPriceRegistry } from "./price-identity";
 // E-OWNERSET: the contribution digests (the published revision is nextPublishedRevision above).
 export { analyticsV2ContributionDigests } from "./owner-sets";
 export { ANALYTICS_V2_REPRICE_AUDIT_TABLES,ANALYTICS_V2_REPRICE_AUDIT_COLUMNS,
@@ -142,6 +172,7 @@ export {
   ANALYTICS_V2_REVISION_FLOOR_COLUMNS,
   ANALYTICS_V2_REVISION_FLOOR_PRIMARY_KEYS,
   ANALYTICS_V2_REVISION_FLOOR_TABLES,
+  ANALYTICS_V2_WRITE_IDENTITY_CODES,
   AnalyticsV2StoreError,
   analyticsV2DailyContentSha256,
   analyticsV2UtcDay,
@@ -210,6 +241,7 @@ export async function writeRunOutputs(
   const callerTimings = options.timings === undefined ? {} : validTimings(options.timings, "options.timings");
   const horizon = validHorizon(options.horizon);
   const stamp = validRunStamp(options.stamp);
+  const catalogGuard = validCatalogGuard(options.catalogGuard, stamp);
   const wallClock = options.wallClock ?? Date.now;
   const prepared = await prepareOutputs(outputs, horizon);
   const priceCards = await analyticsV2KernelPriceCards();
@@ -230,20 +262,47 @@ export async function writeRunOutputs(
 
     const storedCursor = await lockAnalyticsV2Run(client, schema, options.expectedCursor, prepared.lastSequence);
     await registerAnalyticsV2RunKernel(client, schema, stamp, releasedAt);
-    // K-PERCARD: the kernel's cards, then the transitions from older stored
-    // kernels (over their rows, before the derived rows are replaced).
-    const kernelPrices = await registerAnalyticsV2KernelPrices(client, schema, stamp, releasedAt, priceCards);
+    // S-PRICE: the write identity (catalog guard included, at the run's clock),
+    // the identity's cards, then the transitions from every other stored
+    // identity (over their rows, before the derived rows are replaced).
+    const identity = await assertAnalyticsV2WriteIdentity(client, schema, { stamp, guard: catalogGuard,
+      nowMs: prepared.nowMs });
+    let replayEvidenceOwners: ReadonlyMap<string, readonly string[]> = new Map();
+    if (options.catalogRecomputeDays !== undefined && options.catalogRecomputeDays.days.length > 0) {
+      if (typeof options.catalogReplaySourceSha256 !== "string"
+        || !/^[0-9a-f]{64}$/u.test(options.catalogReplaySourceSha256)) {
+        fail("ANALYTICS_V2_RUN_INVALID", "catalogReplaySource");
+      }
+      // Pin operations take the same advisory lock, then catalog locks,
+      // retained-source locks and publication locks in that order.
+      await lockCatalogShadowSources(client, options.schema);
+      const current = await readAnalyticsV2CatalogReplayProof(client, {
+        schema: options.schema, nowMs: prepared.nowMs, days: options.catalogRecomputeDays.days,
+      });
+      if (current.digest !== options.catalogReplaySourceSha256) fail("ANALYTICS_V2_CATALOG_REPLAY_SOURCE_CHANGED");
+      replayEvidenceOwners = current.evidenceOwners;
+    }
+    const identityPrices = await registerAnalyticsV2PriceIdentity(client, schema, { stamp, identity,
+      registeredAt: releasedAt });
     const transitions = await recordAnalyticsV2PriceTransitions(client, schema,
       options.priceTransitions ?? await proveAnalyticsV2PriceTransitions(client, { schema, stamp, cards: priceCards }),
-      stamp, runId, releasedAt);
+      identity, identityPrices.cardsSha256, runId, releasedAt);
+    // Compare before mutable owner-day inputs are replaced. A public aggregate
+    // can stay identical while individual owners' contributions or inputs change.
+    const replayMembers = options.catalogRecomputeDays === undefined
+      ? { blockedDays: new Set<string>(), changedOwners: new Map<string, ReadonlySet<string>>() }
+      : await readAnalyticsV2CatalogReplayMemberChanges(client, { schema: options.schema, days: options.catalogRecomputeDays.days,
+        candidates: prepared.dailyCandidates, prices: outputs.ownerDayPrices, evidenceOwners: replayEvidenceOwners });
+    const replayCandidates = prepared.dailyCandidates.filter((candidate) => !replayMembers.blockedDays.has(candidate.day));
     const retainedOwners = await writeAnalyticsV2DerivedFamilies(client, schema, outputs,
       prepared.computedOwnerDigests, horizon, runId, stamp);
     const basesRegistered = await writeAnalyticsV2OwnerDayPrices(client, schema, outputs.ownerDayPrices,
-      kernelPrices.refs, runId, stamp);
-    const { published, unchanged, revisions, priorRevisions } = await writeAnalyticsV2PublishedDaily(client, schema,
-      prepared, runId, releasedAt, stamp);
-    const ownerSets = await writeAnalyticsV2OwnerSets(client, schema, prepared.dailyCandidates,
-      { revisions, priorRevisions }, prepared.ownerSets, runId, stamp);
+      identityPrices.refs, runId, stamp);
+    const { published, unchanged, stampOnlyKept, revisions, priorRevisions } = await writeAnalyticsV2PublishedDaily(client,
+      schema, { ...prepared, dailyCandidates: replayCandidates }, runId, releasedAt, stamp,
+      { changedOwners: replayMembers.changedOwners });
+    const ownerSets = await writeAnalyticsV2OwnerSets(client, schema, replayCandidates,
+      { revisions, priorRevisions }, prepared.ownerSets, runId, stamp, replayMembers.changedOwners);
     await writeAnalyticsV2Preview(client, schema, outputs.preview, releasedAt, runId, stamp);
     // The performance heads (after the preview, before the cursor): only
     // when the run carries performance outputs, and only when the fold did
@@ -264,7 +323,8 @@ export async function writeRunOutputs(
     const publication: AnalyticsV2RunPublicationSummary = {
       published: sortedDays(published),
       unchanged: sortedDays(unchanged),
-      blocked: prepared.blockedDays,
+      stampOnlyKept: stampOnlyKept.length,
+      blocked: sortedDays([...prepared.blockedDays, ...replayMembers.blockedDays]),
       ownerSets,
       ...(performance === undefined ? {} : { performance }),
     };
@@ -289,6 +349,43 @@ export async function writeRunOutputs(
       mode: prepared.mode, owners: ownerDigests.length, ownerDays: outputs.ownerDays.length,
       refusals: prepared.refusals, publication, timings: recorded, stamp, compatibilitySha256,
       exclusionsSha256: options.exclusionsSha256 });
+    if (options.catalogRecomputeDays !== undefined) {
+      const requested = new Set(options.catalogRecomputeDays.days);
+      const completed = published.filter((day) => requested.has(day));
+      const proofs: AnalyticsV2CatalogReplayEquivalence[] = [];
+      const target = analyticsV2RepriceTarget(stamp);
+      // An unchanged public head is retained only with a proof bound to its
+      // revision, current saved sources and this run's target identity.
+      const prove = async (days: readonly string[]): Promise<void> => {
+        if (days.length === 0) return;
+        if (days.length > ANALYTICS_V2_REPRICE_LIMITS.days) {
+          await prove(days.slice(0, ANALYTICS_V2_REPRICE_LIMITS.days));
+          await prove(days.slice(ANALYTICS_V2_REPRICE_LIMITS.days));
+          return;
+        }
+        const metadata = await readAnalyticsV2RepriceMetadata(client, { schema: options.schema, stamp,
+          headDays: days, bounds: { fromDay: days[0]!, throughDay: days[days.length - 1]!, maxDays: days.length,
+            maxMembers: ANALYTICS_V2_REPRICE_LIMITS.members, maxInputBytes: ANALYTICS_V2_REPRICE_LIMITS.inputBytes } });
+        if (Object.values(metadata.caps).some(Boolean)) {
+          if (days.length > 1) {
+            const middle = Math.floor(days.length / 2);
+            await prove(days.slice(0, middle));
+            await prove(days.slice(middle));
+          }
+          return;
+        }
+        for (const head of metadata.headRows) {
+          const day = String(head.day), sourceSha256 = metadata.sourceSha256.get(day);
+          if (head.recorded !== true || !sourceSha256) continue;
+          proofs.push({ day, revision: Number(head.revision), payloadSha256: String(head.payload_sha256),
+            sourceSha256, exclusionsSha256: metadata.exclusionsSha256, registrySha256: target.registrySha256,
+            pricingMethodVersion: target.pricingMethodVersion });
+          completed.push(day);
+        }
+      };
+      await prove(unchanged.filter((day) => requested.has(day)).sort());
+      await recordAnalyticsV2CatalogRecompute(client, options.schema, options.catalogRecomputeDays, runId, completed, proofs);
+    }
     await client.query("COMMIT");
     transactionStarted = false;
     return Object.freeze({
@@ -302,8 +399,9 @@ export async function writeRunOutputs(
       publication,
       cursor,
       timings,
-      prices: Object.freeze({ kernelCards: priceCards.cards.length, cardsRegistered: kernelPrices.cardsRegistered,
-        basesRegistered, ownerDays: outputs.ownerDayPrices.length, transitions }),
+      prices: Object.freeze({ kernelCards: priceCards.cards.length, cardsRegistered: identityPrices.cardsRegistered,
+        basesRegistered, ownerDays: outputs.ownerDayPrices.length, manifestCards: identityPrices.manifestCards,
+        transitions }),
     });
   } catch (error) {
     if (transactionStarted) {

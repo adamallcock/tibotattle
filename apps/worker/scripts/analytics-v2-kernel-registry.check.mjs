@@ -38,14 +38,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   ANALYTICS_KERNEL_CLOSURE_PLUMBING,
+  ANALYTICS_KERNEL_CLOSURE_ROOTS,
   ANALYTICS_KERNEL_FACADE_COMMIT_MASK,
   analyticsKernelFacadeComputeText,
   computeAnalyticsKernelIdentity,
   resolveAnalyticsKernelRegistryEntry,
 } from "../cloud-run/analytics-kernel-closure.mjs";
+import { CATALOG_BINDING_POLICY } from "../cloud-run/analytics-catalog-binding.mjs";
 
 const execFileAsync = promisify(execFile);
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { analyticsKernelBuildPlugins, cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REGISTRY_PATH = join(WORKER_ROOT, "src", "analytics-v2", "kernel-registry.json");
@@ -154,11 +156,17 @@ const REGISTRY_PINS = Object.freeze([
   "c55ebaabcdf2659f0c49d4547388d8c28f04fcf2c3369c64cbc8b2e826c8d27c",
   // Kernel 34: reviewed model recovery and Persistent proofs on the production source line.
   "5c892f3b856af9d338b5df677594cfc4544b674d6cb64edd5424e719074c736a",
+  // Kernel 35: reviewed model recovery and Persistent proofs on the desktop source line.
+  "ca389574220fcbc7a1aaf009d62070b15fd49605d0e73f46bd21a498613682da",
+  // Kernel 36: signed catalog binding and dated price transitions.
+  "27e38db2b6d8c116c3646091e1ebbf9a1cd5900dea7fb0779a9f51ae01d4ea00",
+  // Kernel 37: signed catalog binding on the hosted performance source line.
+  "27ad615a31692ba2d0ab7bc1aacf2588abca77c42c5b16c6095c053c3fc275e1",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];
-/** cloud-run/build.mjs's options, as far as they decide the refresh bundles' import graph. */
-const BUILD_OPTIONS = Object.freeze({ plugins: cloudRunBuildPlugins(WORKER_ROOT), bundle: true, platform: "node", format: "esm", target: "node22",
+/** cloud-run/build.mjs's analytics-build options, as far as they decide the refresh bundles' import graph. */
+const BUILD_OPTIONS = Object.freeze({ plugins: analyticsKernelBuildPlugins(WORKER_ROOT), bundle: true, platform: "node", format: "esm", target: "node22",
   external: ["@google-cloud/cloud-sql-connector", "google-auth-library", "jsonc-parser", "pg"], logLevel: "silent" });
 
 const canonical = (entry) => JSON.stringify(Object.fromEntries(ENTRY_KEYS.map((key) => [key, entry[key]])));
@@ -270,6 +278,10 @@ test("the closure holds every module that decides a stored value and no I/O plum
     // contract.ts names the optional run field they fill.
     "apps/worker/src/analytics-v2/performance-source.ts", "apps/worker/src/analytics-v2/compute-performance.ts",
     "apps/worker/src/analytics-v2/contract.ts",
+    // S-PRICE: the price identity decides the registry a reprice targets and records (reached from reprice-read.ts).
+    "apps/worker/src/analytics-v2/price-identity.ts",
+    // S-DELTA: the catalog core decides the identity catalog every write records (reached from price-identity.ts).
+    "apps/worker/src/analytics-v2/catalog-core.ts",
   ]) {
     assert.ok(names.has(decides), `${decides} decides stored values and is in the closure`);
   }
@@ -287,9 +299,12 @@ test("the closure holds every module that decides a stored value and no I/O plum
   assert.equal(report.names.some((name) => name.includes("node_modules")), false);
 });
 
-test("saved-cohort repricing decisions change the compute class without changing the pricing class", async () => {
+test("saved-cohort repricing and price-identity decisions change the compute class without changing the pricing class", async () => {
   const identity = await identityWith();
-  for (const module of ["reprice.ts", "reprice-read.ts", "reprice-store.ts", "store-owner-sets.ts"]) {
+  // S-PRICE D-S10: price-identity.ts is outside the pricer pass, so it alone keeps the pricing class; so does
+  // S-DELTA's catalog-core.ts, which the pricer pass never reaches (the identity catalog, not a price, §6.4).
+  for (const module of ["reprice.ts", "reprice-read.ts", "reprice-store.ts", "store-owner-sets.ts", "price-identity.ts",
+    "catalog-core.ts"]) {
     const target = join(WORKER_ROOT, "src", "analytics-v2", module);
     assert.ok(identity.names.includes(`apps/worker/src/analytics-v2/${module}`), `${module} decides stored values`);
     const mutated = await identityWith(async (path, ...rest) => {
@@ -355,6 +370,63 @@ test("a change to the community fold, the occurrence reader or the owner-set rea
     const bytes = await readFile(path, ...rest);
     return path.endsWith(copy) ? Buffer.concat([Buffer.from(bytes), Buffer.from("\n")]) : bytes;
   }), { code: "ANALYTICS_KERNEL_CLOSURE_WORKSPACE_COPY_STALE" });
+});
+
+test("the catalog binder is a closure root and its policy is hashed; an identity without the binding is refused", async () => {
+  const identity = await identityWith();
+  const binder = "apps/worker/src/analytics-v2/catalog-binding.ts";
+  assert.ok(ANALYTICS_KERNEL_CLOSURE_ROOTS.includes(binder), "the binder is an explicit closure root");
+  for (const name of [binder, "apps/worker/src/analytics-v2/catalog-bound-price-registry.ts",
+    "apps/worker/src/analytics-v2/catalog-bound-model-catalog.ts", "apps/worker/src/analytics-v2/catalog-compiled-reference.js",
+    "apps/worker/cloud-run/analytics-catalog-binding.mjs"]) {
+    assert.ok(identity.names.includes(name), `${name} is a closure input`);
+  }
+  // The line copy of the price registry has no importer left (the substitute serves it); its bytes are
+  // still required equal to the vendored copy by the plugin.
+  assert.equal(identity.names.includes("packages/accounting/src/price-registry.js"), false);
+  // A comment in the policy is a new compute class, and (the pricer reaches a substitute) a new pricing class.
+  const mutated = await identityWith(async (path, ...rest) => {
+    const bytes = await readFile(path, ...rest);
+    return path === CATALOG_BINDING_POLICY ? Buffer.concat([Buffer.from(bytes), Buffer.from("\n// policy mutation\n")]) : bytes;
+  });
+  assert.notEqual(mutated.computeClosureSha256, identity.computeClosureSha256);
+  assert.notEqual(mutated.computeSha256, identity.computeSha256);
+  assert.notEqual(mutated.pricerSha256, identity.pricerSha256);
+  await assert.rejects(entryFor(mutated), { code: "CLOUD_RUN_BUILD_KERNEL_UNREGISTERED" });
+  // The identity of a bundle built without the catalog binding plugin is refused, not computed.
+  await assert.rejects(computeAnalyticsKernelIdentity({ build: esbuild().build,
+    options: { ...BUILD_OPTIONS, plugins: cloudRunBuildPlugins(WORKER_ROOT) }, vendorRoot: VENDOR_ROOT,
+    cwd: join(WORKER_ROOT, "cloud-run") }), { code: "CATALOG_BINDING_EDGE_UNREVIEWED" });
+});
+
+test("catalog-manifest.ts edits change no kernel identity: the manifest contract stays outside the closure", async () => {
+  const identity = await identityWith();
+  const manifest = join(WORKER_ROOT, "src", "catalog-manifest.ts");
+  assert.equal(identity.names.includes("apps/worker/src/catalog-manifest.ts"), false);
+  let read = 0;
+  const mutated = await identityWith(async (path, ...rest) => {
+    const bytes = await readFile(path, ...rest);
+    if (path !== manifest) return bytes;
+    read += 1;
+    return Buffer.concat([Buffer.from(bytes), Buffer.from("\n// manifest contract mutation\n")]);
+  });
+  assert.equal(read, 0, "the identity never reads the manifest contract");
+  assert.equal(mutated.computeClosureSha256, identity.computeClosureSha256);
+  assert.equal(mutated.computeSha256, identity.computeSha256);
+  assert.equal(mutated.pricerSha256, identity.pricerSha256);
+});
+
+test("the shared runtime catalog admission contract is part of the compute closure", async () => {
+  const identity = await identityWith();
+  const shared = join(WORKER_ROOT, "..", "..", "packages", "telemetry-contract", "src", "catalog-manifest.js");
+  assert.ok(identity.names.includes("packages/telemetry-contract/src/catalog-manifest.js"));
+  const mutated = await identityWith(async (path, ...rest) => {
+    const bytes = await readFile(path, ...rest);
+    return path === shared || path.endsWith("/@app-usagemonitor/telemetry-contract/src/catalog-manifest.js")
+      ? Buffer.concat([Buffer.from(bytes), Buffer.from("\n// admission mutation\n")]) : bytes;
+  });
+  assert.notEqual(mutated.computeClosureSha256, identity.computeClosureSha256);
+  await assert.rejects(entryFor(mutated), { code: "CLOUD_RUN_BUILD_KERNEL_UNREGISTERED" });
 });
 
 const MANIFEST_FILE = join(VENDOR_ROOT, "MANIFEST.json");
@@ -455,13 +527,13 @@ test("the facade's compute text masks only the vendored commit, only in line com
 });
 
 test("the closure refuses a kernel set without its price registry, or with an unreadable manifest or facade", async () => {
-  // esbuild's own graph, with one vendored module taken out of it.
-  const without = (target) => async (options) => {
+  // esbuild's own graph, with modules taken out of it.
+  const without = (...targets) => async (options) => {
     const result = await esbuild().build(options);
     const cwd = options.absWorkingDir;
     for (const [path, input] of Object.entries(result.metafile.inputs)) {
-      if (resolve(cwd, path) === target) delete result.metafile.inputs[path];
-      else input.imports = (input.imports ?? []).filter((imported) => imported.external || resolve(cwd, imported.path) !== target);
+      if (targets.includes(resolve(cwd, path))) delete result.metafile.inputs[path];
+      else input.imports = (input.imports ?? []).filter((imported) => imported.external || !targets.includes(resolve(cwd, imported.path)));
     }
     return result;
   };
@@ -469,10 +541,13 @@ test("the closure refuses a kernel set without its price registry, or with an un
     cwd: join(WORKER_ROOT, "cloud-run"), ...(read === undefined ? {} : { read }) });
   // The price registry outside the closure would put the cards into the compute class.
   await assert.rejects(identity(without(PRICE_REGISTRY_FILE)), { code: "ANALYTICS_KERNEL_CLOSURE_PRICE_REGISTRY_MISSING" });
-  // Every vendored module is reached through the facade, so a closure
-  // without it has no kernels at all (ANALYTICS_KERNEL_CLOSURE_FACADE_MISSING
-  // guards a graph that reaches them some other way).
-  await assert.rejects(identity(without(FACADE_FILE)), { code: "ANALYTICS_KERNEL_CLOSURE_KERNELS_MISSING" });
+  // Every vendored kernel is reached through the facade. The catalog binder's
+  // compiled reference (S-BIND, a closure root) still reaches the vendored
+  // data modules without it, which ANALYTICS_KERNEL_CLOSURE_FACADE_MISSING
+  // refuses; without the reference too, the closure has no kernels at all.
+  await assert.rejects(identity(without(FACADE_FILE)), { code: "ANALYTICS_KERNEL_CLOSURE_FACADE_MISSING" });
+  await assert.rejects(identity(without(FACADE_FILE, join(WORKER_ROOT, "src", "analytics-v2", "catalog-compiled-reference.js"))),
+    { code: "ANALYTICS_KERNEL_CLOSURE_KERNELS_MISSING" });
   // The facade's provenance commit comes from the manifest: no commit, no class.
   for (const manifest of ["{", JSON.stringify({ sourceCommit: NEXT_COMMIT.slice(0, 12) }), JSON.stringify({})]) {
     await assert.rejects(identity(esbuild().build, async (path, ...rest) => (path === MANIFEST_FILE

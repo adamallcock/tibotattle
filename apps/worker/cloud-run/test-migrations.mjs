@@ -7,6 +7,7 @@ import { Connector } from "@google-cloud/cloud-sql-connector";
 import {
   applyPostgresMigrations,
   buildPostgresMigrationManifest,
+  readPostgresMigrations,
 } from "./postgres-migrations.mjs";
 import {
   closeCloudSqlResources,
@@ -509,6 +510,14 @@ async function runConfiguredTestMigrations({ env, dependencies, profile }) {
         fail(code);
       }
       validateApplyResult(applied, role, target, expected);
+      // Catalog history is independent of the pinned primary benchmark count.
+      const catalog = await (dependencies.readCatalogMigrations ?? readPostgresMigrations)({
+        role, series: "catalog", rootDirectory: migrationRoot,
+      });
+      const catalogApplied = await (dependencies.applyCatalogMigrations ?? applyMigrations)({
+        role, series: "catalog", schema: target.schema, pool: pools[poolKey], rootDirectory: migrationRoot,
+      });
+      validateApplyResult(catalogApplied, role, target, catalog.map(({ version, name, sha256 }) => ({ version, name, sha256 })));
       await readBackReceipts(pools[poolKey], role, target, expected);
       await grantAndVerifyRuntimePrivileges(pools[poolKey], role, target);
       targetSummaries[name] = Object.freeze({ schema: target.schema, ...migrationSummary(role, manifest) });

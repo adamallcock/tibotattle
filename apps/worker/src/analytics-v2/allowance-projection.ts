@@ -1,3 +1,4 @@
+import { ADMIN_MODEL_HISTORY_CATALOG_VERSION } from "@app-usagemonitor/telemetry-contract";
 /** GCP cross-owner projection boundary.
  * Scalar and per-era model fits use the frozen vendored kernels. The authored
  * projection applies the current plan multipliers to those results: the
@@ -14,11 +15,16 @@ import {
   buildCommunityModelCompositionDayFromSummary,
   normalizeCommunityModelCompositionForDay,
   validCachedAdminCommunityAllowancePreview,
+  validBoundAdminCommunityAllowancePreview,
+  ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG,
+  ADMIN_COMMUNITY_ALLOWANCE_PREVIEW_SCHEMA_VERSION,
+  type BoundAllowanceCatalog,
   validRetainedPro10AdminCommunityAllowancePreview,
   type CommunityModelCompositionNormalization,
 } from "../admin-community-allowance";
 import {
   projectPublicAllowanceGraph,
+  projectBoundPublicAllowanceGraph,
   projectRetainedPro10PublicAllowanceGraph,
 } from "../public-allowance-breakdowns";
 import {
@@ -115,8 +121,20 @@ export {
 
 /** Current, retained and legacy schemas are each checked against their exact contract. */
 export function validReadableAdminCommunityAllowancePreview(
-  value: unknown, storedGeneratedAt: string, nowMs: number,
+  value: unknown, storedGeneratedAt: string, nowMs: number, catalog?: BoundAllowanceCatalog,
 ): boolean {
+  if (catalog !== undefined) {
+    if (validBoundAdminCommunityAllowancePreview(value, storedGeneratedAt, nowMs, catalog)) return true;
+    // Current previews must pass the bound validator even when the signed
+    // catalog equals the compiled catalog. The compiled reader permits
+    // historical label differences.
+    if (value !== null && typeof value === "object"
+      && (value as Record<string, unknown>).schemaVersion === ADMIN_COMMUNITY_ALLOWANCE_PREVIEW_SCHEMA_VERSION) return false;
+    // Old preview schemas are meaningful only with their original compiled
+    // roster. A changed catalog never relabels a retained preview.
+    if (catalog.version !== ADMIN_MODEL_HISTORY_CATALOG_VERSION
+      || JSON.stringify(catalog.models) !== JSON.stringify(ADMIN_COMMUNITY_ALLOWANCE_MODEL_CONFIG)) return false;
+  }
   return validCachedAdminCommunityAllowancePreview(value, storedGeneratedAt, nowMs)
     || validRetainedPro10AdminCommunityAllowancePreview(value, storedGeneratedAt, nowMs)
     || validLegacyPreview(value, storedGeneratedAt, nowMs);
@@ -126,8 +144,9 @@ export function projectPublicAllowanceGraphForGcp(
   row: PublicAllowanceBreakdownsCacheRow | null,
   options: { publishedDays: readonly string[]; nowMs: number },
   metadata: readonly PublicModelMetadataEntry[],
+  catalog?: BoundAllowanceCatalog,
 ) {
-  const current = projectPublicAllowanceGraph(row, options);
+  const current = catalog === undefined ? projectPublicAllowanceGraph(row, options) : projectBoundPublicAllowanceGraph(row, options, catalog);
   if (current !== null) return { breakdowns: wrapPublicAllowanceBreakdownsV15(current.breakdowns, metadata) };
   const retained = projectRetainedPro10PublicAllowanceGraph(row, options);
   if (retained !== null) return { breakdowns: wrapPublicAllowanceBreakdownsV14(retained.breakdowns, metadata) };

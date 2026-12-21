@@ -65,3 +65,35 @@ export async function applyMigrationsBefore({ role, schema, pool, name }) {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+/** Apply the complete primary history and only the catalog entries before name. */
+export async function applyCatalogMigrationsBefore({ role, schema, pool, name }) {
+  const [primary, catalog] = await Promise.all([
+    readPostgresMigrations({ role }),
+    readPostgresMigrations({ role, series: "catalog" }),
+  ]);
+  const target = catalog.find((entry) => entry.name === name);
+  if (target === undefined) fail("CATALOG_MIGRATION_NOT_FOUND");
+  const prefix = catalog.filter((entry) => entry.version < target.version);
+  const root = await mkdtemp(join(tmpdir(), "tibotattle-catalog-prefix-"));
+  try {
+    const primaryRoot = join(root, "migrations");
+    const catalogRoot = join(root, "catalog-migrations");
+    await mkdir(join(primaryRoot, role), { recursive: true, mode: 0o700 });
+    await mkdir(join(catalogRoot, role), { recursive: true, mode: 0o700 });
+    for (const entry of primary) {
+      await writeFile(join(primaryRoot, role, entry.name), entry.sql, { flag: "wx", mode: 0o600 });
+    }
+    for (const entry of prefix) {
+      await writeFile(join(catalogRoot, role, entry.name), entry.sql, { flag: "wx", mode: 0o600 });
+    }
+    await applyPostgresMigrations({ role, schema, pool, rootDirectory: primaryRoot });
+    const result = await applyPostgresMigrations({
+      role, series: "catalog", schema, pool, rootDirectory: primaryRoot,
+    });
+    if (result.applied !== prefix.length) fail("CATALOG_MIGRATION_PREFIX_NOT_APPLIED");
+    return Object.freeze({ ...result, prefix: Object.freeze([...prefix]), target });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}

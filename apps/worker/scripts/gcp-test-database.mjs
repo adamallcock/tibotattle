@@ -30,7 +30,7 @@ import {
   isRuntimeGrantError,
 } from "../cloud-run/postgres-runtime-grants.mjs";
 import {
-  applyPostgresMigrations,
+  applyCurrentPostgresMigrations,
   buildPostgresMigrationManifest,
 } from "./postgres-migrations.mjs";
 
@@ -559,7 +559,7 @@ async function run(command) {
     );
     pools.push(primaryMigratorPool);
     await ensureSchema(primaryMigratorPool, databases.primary, migratorRole);
-    const primaryResult = await applyPostgresMigrations({
+    const primaryResult = await applyCurrentPostgresMigrations({
       role: "primary",
       schema: databases.primary.schema,
       pool: primaryMigratorPool,

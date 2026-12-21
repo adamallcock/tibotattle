@@ -120,6 +120,7 @@ async function withSchema(run, correctionSourceState = "staged") {
   try {
     await pool.query(`CREATE SCHEMA "${schema}"`); created = true;
     await applyPostgresMigrations({ role: "primary", schema, pool });
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     const table = name => `"${schema}"."${name}"`;
     const now = new Date().toISOString();
     for (const name of ["telemetry_v12_runtime", "telemetry_v12_typed_runtime"]) {
@@ -1903,7 +1904,16 @@ async function deployedDomains() {
     plugins: [{ name: "classification-deployed-proof", enforce: "pre", resolveId(source, importer) {
       if (source !== "./postgres-classification-activation" || !importer?.startsWith(resolve(WORKER_ROOT, "src"))) return null;
       importers.push(importer.slice(WORKER_ROOT.length));
-      return oracle;
+      return "\0classification-deployed-proof";
+    }, load(id) {
+      if (id !== "\0classification-deployed-proof") return null;
+      // The frozen proof predates the optional catalog adapter. These tests
+      // use its default (absent) setting and must never silently accept one.
+      return `export * from ${JSON.stringify(oracle)};
+        export function postgresClassificationCatalogOption(value) {
+          if (value !== undefined) throw new TypeError("FROZEN_PROOF_CATALOG_UNAVAILABLE");
+          return undefined;
+        }`;
     } }, ...(analyticsV2Config.plugins ?? [])], resolve: analyticsV2Config.resolve,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null }, appType: "custom" });
   deployed = { server,
@@ -1911,6 +1921,10 @@ async function deployedDomains() {
     live: await server.ssrLoadModule("/src/postgres-telemetry-v11-live-admission.ts") };
   assert.deepEqual([...new Set(importers)].sort(), ["/src/postgres-telemetry-v11-live-admission.ts", "/src/postgres-typed-v12-domain.ts"],
     "both domains run the frozen proof");
+  assert.throws(() => deployed.v12.createPostgresTypedV12Domain(pool, { classificationCatalog: {} }),
+    /FROZEN_PROOF_CATALOG_UNAVAILABLE/u, "the frozen proof cannot accept a catalog adapter");
+  assert.throws(() => deployed.live.createPostgresTelemetryV11Domain(pool, { classificationCatalog: {} }),
+    /FROZEN_PROOF_CATALOG_UNAVAILABLE/u, "the frozen proof cannot accept a catalog adapter");
   return deployed;
 }
 after(async () => { await deployed?.server.close(); });
@@ -2557,11 +2571,15 @@ test("migration76 is a forward-only addition to the current75 ledger and fences 
       resolve(WORKER_ROOT,"postgres/migrations/primary",migration.name), resolve(prefixRoot,"primary",migration.name));
     await pool.query(`CREATE SCHEMA "${schema}"`);
     await applyPostgresMigrations({role:"primary",schema,pool,rootDirectory:prefixRoot});
-    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"current");
+    // This image also requires the independent catalog receipt. A historical
+    // primary prefix alone cannot admit the current reader.
+    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"receipt_mismatch");
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"receipt_mismatch");
     assert.equal((await pool.query("SELECT to_regclass($1)::text AS name", [`${schema}.telemetry_classification_correction_links`])).rows[0].name,null);
     const oldHistory=(await pool.query(`SELECT * FROM "${schema}"."_tibotattle_migration_history" ORDER BY version`)).rows;
     await applyPostgresMigrations({role:"primary",schema,pool});
+    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"receipt_mismatch");
+    await applyPostgresMigrations({role:"primary",series:"catalog",schema,pool});
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"current");
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"receipt_mismatch");
     assert.ok((await pool.query("SELECT to_regclass($1)::text AS name", [`${schema}.telemetry_classification_correction_links`])).rows[0].name);

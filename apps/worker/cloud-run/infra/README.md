@@ -68,14 +68,28 @@ committed `ENABLED`, matching the live schedules recorded before the
 pause policy. Use a reviewed narrow scheduler update for an existing live
 trigger rather than a whole-estate apply that can reconcile unrelated drift.
 
+## Catalog operator
+
+The manual job runs as the dedicated `catalogOperator` service account.
+It uses the fixed `node dist/catalog-manifest-ops.mjs` entrypoint with
+`status` as its default argument. Authorized execution overrides may select
+the supported catalog commands. The job has no scheduler or secret mounts.
+Its Cloud SQL identity is derived from the service account email and must
+receive the separate database grants described in the
+[hosted catalog runbook](../../../../docs/runbooks/2026-12-21-hosted-catalog-activation.md).
+The connection budget includes the larger of the operator and shadow pools
+as read from their source contracts. Limit concurrent executions when
+planning a review and pin.
+
 ## Maintenance job and its trigger (D-OPS4)
 
-The desired state names four Cloud Run Jobs, and two have a Cloud Scheduler
+The desired state names five Cloud Run Jobs, and two have a Cloud Scheduler
 trigger:
 
 | Job | Trigger |
 |---|---|
 | `production-migrate` (OPS-10, manual) | none |
+| `catalog-operator` (manual) | none; see [Catalog operator](#catalog-operator) |
 | `analytics-refresh` | `scheduler.analytics-refresh`: **03:00 UTC, `0 3 * * *`**, committed |
 | `maintenance` | `scheduler.maintenance`: **every minute, `* * * * *`**, pinned |
 | `analytics-reprice` (OPS-REPRICE, manual) | none; see [Reprice job](#reprice-job-ops-reprice) |

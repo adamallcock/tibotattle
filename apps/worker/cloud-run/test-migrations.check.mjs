@@ -185,6 +185,8 @@ function makeHarness(manifest, {
                 return { rows: [], rowCount: 0 };
               }
               const privileges = state[role].runtimePrivileges;
+              if (sql.includes("seq.relname AS sequence_name")) return { rows: [], rowCount: 0 };
+              if (sql === "SELECT to_regclass($1)::text AS history") return { rows: [{ history: null }], rowCount: 1 };
               if (sql.startsWith("REVOKE ALL ON SCHEMA ")) {
                 privileges.schemaUsage = false;
                 privileges.schemaCreate = false;
@@ -269,6 +271,7 @@ function makeHarness(manifest, {
                     history_insert: actual.historyWrite,
                     history_update: actual.historyWrite,
                     history_delete: actual.historyWrite,
+                    catalog_history_readonly: true, catalog_controls_readonly: true, catalog_sequences_closed: true,
                     default_tables_dml: actual.defaultTablesDml,
                     default_sequences_access: actual.defaultSequencesAccess,
                     no_global_table_defaults: true,
@@ -314,6 +317,10 @@ function makeHarness(manifest, {
       };
       pools[role] = pool;
       return pool;
+    },
+    async readCatalogMigrations() { return [{ version: 1, name: "0001_synthetic_catalog.sql", sha256: "a".repeat(64) }]; },
+    async applyCatalogMigrations({ role, schema }) {
+      return { role, schema, applied: 1, migrations: [{ version: 1, name: "0001_synthetic_catalog.sql", sha256: "a".repeat(64) }] };
     },
     async applyMigrations({ role, schema, pool, rootDirectory }) {
       applyCalls += 1;

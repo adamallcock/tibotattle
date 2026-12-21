@@ -223,13 +223,14 @@ function readFlags(argv) {
  * remote call. gcloud's --args list is comma-separated, so none may hold one.
  */
 export function repriceJobArguments({ mode, bounds, runId = null, expectedPlanSha256 = null,
-  inputSource, sourceKernelId }) {
+  inputSource, sourceKernelId, expectedCatalogSha256 = null }) {
   const cli = [
     `--mode=${mode}`, `--from-day=${bounds.fromDay}`, `--through-day=${bounds.throughDay}`,
     `--max-days=${bounds.maxDays}`, `--max-members=${bounds.maxMembers}`, `--max-input-bytes=${bounds.maxInputBytes}`,
     ...(inputSource === undefined && sourceKernelId === undefined ? []
       : [`--input-source=${inputSource}`, `--source-kernel=${sourceKernelId}`]),
     ...(mode === "execute" ? [`--run-id=${runId}`, `--expected-plan-sha256=${expectedPlanSha256}`] : []),
+    ...(expectedCatalogSha256 === null ? [] : [`--expected-catalog-sha256=${expectedCatalogSha256}`]),
   ];
   try {
     parseAnalyticsRepriceArguments(cli, { ANALYTICS_REFRESH_TARGET: "production", PRIMARY_SCHEMA: "primary" });
@@ -379,7 +380,7 @@ async function defaultReadKernelRegistry() {
  * reviewed plan hash. A failed receipt yields only its closed code and phase.
  */
 export function validateJobReceipt(receipt, { mode, environment, bounds, kernel, expectedPlanSha256 = null,
-  manifestVersion = null, inputSource, sourceKernelId }) {
+  manifestVersion = null, inputSource, sourceKernelId, expectedCatalog = null }) {
   const correction = inputSource !== undefined || sourceKernelId !== undefined;
   const sourceKeys = correction ? ["inputSource", "sourceKernelId"] : [];
   if (!isRecord(receipt) || receipt.schemaVersion !== (correction
@@ -395,7 +396,8 @@ export function validateJobReceipt(receipt, { mode, environment, bounds, kernel,
     }
     return deepFreeze({ status: "failed", code: receipt.code, phase: receipt.phase ?? null });
   }
-  if (!hasExactKeys(receipt, ["schemaVersion", "status", "mode", "target", "now", "clock", "kernel", "result", ...sourceKeys])
+  const hasCatalog = Object.hasOwn(receipt, "catalog");
+  if (!hasExactKeys(receipt, ["schemaVersion", "status", "mode", "target", "now", "clock", "kernel", "result", ...sourceKeys, ...(hasCatalog ? ["catalog"] : [])])
       || receipt.status !== "ok" || receipt.mode !== mode || receipt.target !== environment
       || receipt.clock !== "wall" || typeof receipt.now !== "string" || !ISO_INSTANT.test(receipt.now)
       || !Number.isFinite(Date.parse(receipt.now))
@@ -406,6 +408,11 @@ export function validateJobReceipt(receipt, { mode, environment, bounds, kernel,
   }
   if (receipt.kernel.kernelId !== kernel.kernelId) fail("REPRICE_KERNEL_UNEXPECTED");
   if (manifestVersion !== null && receipt.kernel.manifestVersion !== manifestVersion) fail("REPRICE_KERNEL_UNEXPECTED");
+  const catalog = hasCatalog ? receipt.catalog : null;
+  if (hasCatalog ? !validReceiptCatalog(catalog, receipt.kernel.manifestVersion, kernel)
+    : receipt.kernel.manifestVersion !== 1) fail("REPRICE_RECEIPT_INVALID");
+  if (expectedCatalog !== null && !sameCatalogIdentity(catalog, expectedCatalog, kernel)) fail("REPRICE_CATALOG_MISMATCH");
+  if (correction && catalog !== null && catalog.registrySha256 !== kernel.priceRegistrySha256) fail("REPRICE_SOURCE_CATALOG_MISMATCH");
   const pricingMethodVersion = mode === "plan" ? receipt.result?.target?.pricingMethodVersion : null;
   if (mode === "plan" && (typeof pricingMethodVersion !== "string" || !TOKEN.test(pricingMethodVersion))) {
     fail("REPRICE_RECEIPT_INVALID");
@@ -418,6 +425,7 @@ export function validateJobReceipt(receipt, { mode, environment, bounds, kernel,
       stamp: { kernel: { kernelId: kernel.kernelId, priceRegistrySha256: kernel.priceRegistrySha256 },
         manifestVersion: receipt.kernel.manifestVersion },
       pricingMethodVersion,
+      processRegistrySha256: catalog?.registrySha256 ?? kernel.priceRegistrySha256,
       expectedPlanSha256,
       ...(correction ? { inputSource, sourceKernelId } : {}),
     });
@@ -425,7 +433,33 @@ export function validateJobReceipt(receipt, { mode, environment, bounds, kernel,
     fail("REPRICE_RECEIPT_INVALID");
   }
   if (mode === "plan" && result.target.kernelId !== kernel.kernelId) fail("REPRICE_KERNEL_UNEXPECTED");
-  return deepFreeze({ status: "ok", now: receipt.now, kernel: { ...receipt.kernel }, result });
+  return deepFreeze({ status: "ok", now: receipt.now, kernel: { ...receipt.kernel }, catalog, result });
+}
+
+// Catalog facts are reported by the authenticated Job. The registry digest for
+// a signed manifest is trusted through that Job's verified binding and log
+// provenance. An offline receipt alone cannot verify the manifest signature.
+function validReceiptCatalog(catalog, version, kernel) {
+  if (!hasExactKeys(catalog, ["source", "manifestVersion", "manifestDigest", "pin", "pinEventNo", "compiledReason", "registrySha256"])
+      || catalog.manifestVersion !== version || typeof catalog.registrySha256 !== "string" || !SHA256.test(catalog.registrySha256)
+      || !hasExactKeys(catalog.pin, ["mode", "version"])
+      || !["latest_verified", "pinned", "frozen"].includes(catalog.pin.mode)
+      || (catalog.pin.mode === "latest_verified" ? catalog.pin.version !== null
+        : !Number.isSafeInteger(catalog.pin.version) || catalog.pin.version < 1 || catalog.pin.version > 2147483647)
+      || (catalog.pinEventNo !== null && (!Number.isSafeInteger(catalog.pinEventNo) || catalog.pinEventNo < 1))) return false;
+  return catalog.source === "compiled"
+    ? version === 1 && catalog.manifestDigest === null && catalog.registrySha256 === kernel.priceRegistrySha256
+      && ["no_store", "no_active_manifest", "manifest_1"].includes(catalog.compiledReason)
+    : catalog.source === "manifest" && Number.isSafeInteger(version) && version >= 2 && version <= 2147483647
+      && typeof catalog.manifestDigest === "string" && SHA256.test(catalog.manifestDigest) && catalog.compiledReason === null;
+}
+
+function sameCatalogIdentity(actual, expected, kernel) {
+  // Legacy sealed receipts bind only the compiled catalog at version 1.
+  if (expected === null) return actual === null || actual.source === "compiled";
+  if (actual === null) return expected.source === "compiled" && expected.registrySha256 === kernel.priceRegistrySha256;
+  return actual.source === expected.source && actual.manifestVersion === expected.manifestVersion
+    && actual.manifestDigest === expected.manifestDigest && actual.registrySha256 === expected.registrySha256;
 }
 
 function receiptBody(receipt) {
@@ -464,7 +498,9 @@ export function sealRepriceReceipt(body) {
  */
 export function verifyRepriceReceipt(receipt, { registry }) {
   const correction = receipt?.schema === CURRENT_CORRECTION_RECEIPT_SCHEMA;
-  const ok = hasExactKeys(receipt, correction ? CURRENT_CORRECTION_RECEIPT_KEYS : REPRICE_RECEIPT_KEYS)
+  const hasCatalog = isRecord(receipt) && Object.hasOwn(receipt, "catalog");
+  const baseKeys = correction ? CURRENT_CORRECTION_RECEIPT_KEYS : REPRICE_RECEIPT_KEYS;
+  const ok = hasExactKeys(receipt, [...baseKeys, ...(hasCatalog ? ["catalog"] : [])])
     && receipt.schema === (correction ? CURRENT_CORRECTION_RECEIPT_SCHEMA : REPRICE_RECEIPT_SCHEMA)
     && (!correction || validCorrectionSource(receipt))
     && REPRICE_MODES.includes(receipt.mode)
@@ -480,7 +516,7 @@ export function verifyRepriceReceipt(receipt, { registry }) {
   if (!ok) fail("REPRICE_RECEIPT_FILE_INVALID");
   if (correction) registeredKernel(registry, receipt.sourceKernelId);
   if (receipt.outcome === "failed") {
-    if (receipt.result !== null || receipt.kernel !== null
+    if ((hasCatalog && receipt.catalog !== null) || receipt.result !== null || receipt.kernel !== null
         || !hasExactKeys(receipt.failure, ["code", "phase"]) || !JOB_CODE.test(receipt.failure.code ?? "")
         || !(receipt.failure.phase === null || JOB_PHASES.includes(receipt.failure.phase))) {
       fail("REPRICE_RECEIPT_FILE_INVALID");
@@ -491,6 +527,10 @@ export function verifyRepriceReceipt(receipt, { registry }) {
     fail("REPRICE_RECEIPT_FILE_INVALID");
   }
   const kernel = registeredKernel(registry, receipt.kernel.kernelId);
+  const catalog = hasCatalog ? receipt.catalog : null;
+  if (hasCatalog ? !validReceiptCatalog(catalog, receipt.kernel.manifestVersion, kernel)
+    : receipt.kernel.manifestVersion !== 1) fail("REPRICE_RECEIPT_FILE_INVALID");
+  if (correction && catalog !== null && catalog.registrySha256 !== kernel.priceRegistrySha256) fail("REPRICE_SOURCE_CATALOG_MISMATCH");
   if (correction) assertCorrectionCatalog(registry, receipt.sourceKernelId, kernel);
   let result;
   try {
@@ -499,6 +539,7 @@ export function verifyRepriceReceipt(receipt, { registry }) {
       bounds: receipt.bounds,
       stamp: { kernel, manifestVersion: receipt.kernel.manifestVersion },
       pricingMethodVersion: receipt.mode === "plan" ? receipt.result?.target?.pricingMethodVersion : null,
+      processRegistrySha256: catalog?.registrySha256 ?? kernel.priceRegistrySha256,
       expectedPlanSha256: receipt.planSha256,
       ...correctionFields(receipt),
     });
@@ -741,7 +782,7 @@ export async function runAnalyticsRepriceVerb(argv, dependencies = {}) {
   const plan = args.mode === "execute" ? await readPlanReceipt(args.planReceipt, registry) : null;
   if (plan !== null) assertMatchingPlan(plan, { args, target, nowMs: context.now() });
   if ((await lstat(args.receiptOut).catch(() => null)) !== null) fail("REPRICE_RECEIPT_EXISTS");
-  const jobArgs = repriceJobArguments(args);
+  const jobArgs = repriceJobArguments({ ...args, expectedCatalogSha256: plan?.catalog?.manifestDigest ?? null });
   if (!args.execute) {
     return deepFreeze({
       status: "dry-run",
@@ -777,6 +818,7 @@ export async function runAnalyticsRepriceVerb(argv, dependencies = {}) {
     const receipt = validateJobReceipt(await readJobReceipt(context, target, execution, jobReceiptVersion(args)), {
       mode: args.mode, environment: args.environment, bounds: args.bounds, kernel,
       expectedPlanSha256: args.expectedPlanSha256, manifestVersion: plan?.kernel.manifestVersion ?? null,
+      expectedCatalog: plan?.catalog ?? null,
       ...correctionFields(args),
     });
     if ((outcome === "succeeded") !== (receipt.status === "ok")) fail("REPRICE_RECEIPT_INVALID");
@@ -793,6 +835,7 @@ export async function runAnalyticsRepriceVerb(argv, dependencies = {}) {
       commit: args.commit,
       imageDigest,
       kernel: receipt.status === "ok" ? receipt.kernel : null,
+      ...(receipt.catalog === null || receipt.catalog === undefined ? {} : { catalog: receipt.catalog }),
       bounds: args.bounds,
       planSha256: receipt.status === "ok" ? receipt.result.planSha256 : args.expectedPlanSha256,
       runId: args.runId,

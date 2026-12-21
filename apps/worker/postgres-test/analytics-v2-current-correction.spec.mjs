@@ -12,12 +12,12 @@ import { after, before, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
 import config from "../vitest.analytics-v2.config.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import { grantAndVerifyRuntimePrivileges } from "../cloud-run/postgres-runtime-grants.mjs";
 import { validateAnalyticsCurrentCorrectionResult } from "../cloud-run/analytics-reprice.mjs";
 import { analyticsRefreshRunStamp } from "../cloud-run/analytics-refresh.mjs";
 import { computeAnalyticsKernelIdentity } from "../cloud-run/analytics-kernel-closure.mjs";
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
 import { applyStockAndStagedMigrations, postgresTestEndpoint,
   NO_ANALYTICS_V2_EXCLUSIONS_SHA256 } from "./staged-migrations-harness.mjs";
 import { dayMs, syntheticOwner, usage } from "../analytics-v2-test/fixtures/synthetic-occurrences.mjs";
@@ -91,6 +91,7 @@ async function withSchema(work, { beforeReprice = false, beforeVersion = beforeR
     }
     await applyStockAndStagedMigrations({ role: "primary", schema, pool, stagedFiles: [],
       ...(prefix ? { rootDirectory: prefix } : {}) });
+    if (!prefix) await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     return await work(schema);
   } finally {
     await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -489,17 +490,49 @@ test("PG correction: the existing refresh advisory lock excludes a simultaneous 
 test("PG correction: migration79 to80 preserves legacy receipt/archive bytes and rejects legacy UUID reuse", { skip: SKIP }, async () => {
   await withSchema(async schema => {
     await sourceInfrastructure(schema); await seedDay(schema,{ changedCost: true });
-    const legacyPlan = await reprice.planAnalyticsV2Reprice(pool,options(schema)), runId = randomUUID();
-    const legacy = await reprice.executeAnalyticsV2Reprice(pool,{ ...options(schema),runId,expectedPlanSha256: legacyPlan.planSha256,nowMs: Date.parse(NOW) });
+    // Seed an immutable receipt from the preceding release. The current
+    // writer requires the catalog series, which follows the primary chain.
+    // The catalog migration verifies every attributed owner-day against a
+    // completed run. The legacy fixture uses a synthetic run ID for this day.
+    await pool.query(`INSERT INTO ${q(schema,"analytics_v2_runs")}
+      (run_id,started_at,finished_at,mode,state,owners,owner_days,refusals,publication,timings,
+       kernel_id,manifest_version,compatibility_sha256,exclusions_sha256)
+      SELECT DISTINCT d.run_id,r.started_at,r.finished_at,r.mode,r.state,r.owners,r.owner_days,r.refusals,
+        r.publication,r.timings,d.kernel_id,d.manifest_version,r.compatibility_sha256,r.exclusions_sha256
+      FROM ${q(schema,"analytics_v2_owner_day")} d CROSS JOIN ${q(schema,"analytics_v2_runs")} r
+      WHERE r.kernel_id=$1 AND NOT EXISTS (SELECT 1 FROM ${q(schema,"analytics_v2_runs")} x WHERE x.run_id=d.run_id)`,
+      [old.kernel.kernelId]);
+    const runId = randomUUID(), planSha256 = hash("synthetic-legacy-plan");
+    const legacy = { schema: "analytics-v2-reprice-execution-v1", status: "complete", planSha256, replayed: false,
+      counts: { planned: 1, changed: 0, equivalent: 0, unchanged: 1, refused: 0, contributionVersions: 0 },
+      refusals: { owner_set_unavailable: 0, member_link_unavailable: 0, price_inputs_unavailable: 0,
+        price_input_association_unproven: 0, price_inputs_corrupt: 0, contribution_invalid: 0,
+        reprice_membership_or_evidence_drift: 0 } };
+    const targetIdentity = readReprice.analyticsV2RepriceTarget(target);
+    await transaction(async client => {
+      await runStore.registerAnalyticsV2RunKernel(client,`"${schema}"`,target,NOW);
+      await insert(client,schema,"analytics_v2_reprice_runs", { run_id: runId,plan_sha256: planSha256,
+        kernel_id: targetIdentity.kernelId,manifest_version: 1,registry_sha256: targetIdentity.registrySha256,
+        pricing_method_version: targetIdentity.pricingMethodVersion,bounds: JSON.stringify(bounds()),receipt: JSON.stringify(legacy),
+        finished_at: NOW });
+      await client.query(`INSERT INTO ${q(schema,"analytics_v2_contribution_price_inputs")}
+        (day,owner_digest,version,values_sha256,projection_version,codec,inputs,inputs_sha256,
+         source_inputs_sha256,input_events,run_id,kernel_id)
+        SELECT c.day,c.owner_digest,c.version,c.values_sha256,p.projection_version,p.codec,p.inputs,p.inputs_sha256,
+          p.inputs_sha256,p.input_events,c.run_id,p.kernel_id
+        FROM ${q(schema,"analytics_v2_daily_contributions")} c
+        JOIN ${q(schema,"analytics_v2_owner_day_price")} p ON p.day=c.day AND p.owner_digest=c.owner_digest`);
+    });
     const originalLedger = (await pool.query(`SELECT to_jsonb(t) AS row FROM ${q(schema,"analytics_v2_reprice_runs")} t`)).rows;
     const originalArchive = (await pool.query(`SELECT to_jsonb(t) AS row FROM ${q(schema,"analytics_v2_contribution_price_inputs")} t`)).rows;
     await applyStockAndStagedMigrations({ role: "primary",schema,pool,stagedFiles: [] });
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     assert.deepEqual((await pool.query(`SELECT to_jsonb(t)-ARRAY['input_source','source_kernel_id'] AS row FROM ${q(schema,"analytics_v2_reprice_runs")} t`)).rows,originalLedger);
     assert.deepEqual((await pool.query(`SELECT to_jsonb(t)-'correction_provenance' AS row FROM ${q(schema,"analytics_v2_contribution_price_inputs")} t`)).rows,originalArchive);
     const stored = (await pool.query(`SELECT input_source,source_kernel_id,receipt FROM ${q(schema,"analytics_v2_reprice_runs")}`)).rows[0];
     assert.equal(stored.input_source,"saved-snapshot"); assert.equal(stored.source_kernel_id,null);
-    assert.equal(readReprice.validAnalyticsV2RepriceStoredReceipt(stored.receipt,legacyPlan.planSha256),true);
-    assert.deepEqual(await reprice.executeAnalyticsV2Reprice(pool,{ ...options(schema),runId,expectedPlanSha256: legacyPlan.planSha256,nowMs: Date.parse(NOW) }),{ ...legacy,replayed: true });
+    assert.equal(readReprice.validAnalyticsV2RepriceStoredReceipt(stored.receipt,planSha256),true);
+    assert.deepEqual(await reprice.executeAnalyticsV2Reprice(pool,{ ...options(schema),runId,expectedPlanSha256: planSha256,nowMs: Date.parse(NOW) }),{ ...legacy,replayed: true });
     await expectCode(execute(schema,await plan(schema),{ runId }),"ANALYTICS_V2_REPRICE_PLAN_CHANGED");
   },{ beforeVersion: 80 });
 });
@@ -540,7 +573,7 @@ test("PG correction: the latest saved version and its archive survive loss of mu
     const publication = await vite.ssrLoadModule("/src/analytics-v2/store-publication.ts");
     const payloadSha256 = await store.analyticsV2DailyContentSha256(payload);
     await transaction(client=>publication.writeAnalyticsV2PublishedDaily(client,`"${schema}"`,{ revisionSeed: 0,
-      dailyCandidates: [{ day: DAY,payload,payloadSha256,members: [],bootstrap: null }] },randomUUID(),NOW,target));
+      dailyCandidates: [{ day: DAY,payload,payloadSha256,members: [],bootstrap: null }] },randomUUID(),NOW,target, { publishStampOnly: true }));
     await pool.query(`DELETE FROM ${q(schema,"analytics_v2_owner_day")}`);
     const receipt = await execute(schema,await plan(schema));
     assert.equal(receipt.counts.changed,1); assert.equal(receipt.counts.contributionVersions,0);
@@ -573,7 +606,7 @@ test("PG correction: the real bundled CLI plans, executes and replays the same U
     vendorRoot: join(ROOT,"vendor/analytics-d43c8f92"),options: {
       bundle: true,platform: "node",format: "esm",target: "node22",outExtension: { ".js": ".mjs" },
       sourcemap: false,external: ["@google-cloud/cloud-sql-connector","google-auth-library","jsonc-parser","pg"],
-      logLevel: "silent",metafile: true,plugins: cloudRunBuildPlugins(ROOT),
+      logLevel: "silent",metafile: true,plugins: analyticsKernelBuildPlugins(ROOT),
     } });
   const runIdentity = { ...identity,methodVersion: store.ANALYTICS_V2_METHOD_VERSION };
   assert.deepEqual(store.resolveAnalyticsV2Kernel(runIdentity),BUNDLED);
@@ -597,10 +630,14 @@ test("PG correction: the real bundled CLI plans, executes and replays the same U
       const receipt = JSON.parse(lines[0]);
       assert.deepEqual(receipt,{ schemaVersion: "analytics-reprice-receipt-v2",inputSource,sourceKernelId,
         status: "ok",mode,target: null,now: NOW,clock: "test",
-        kernel: { kernelId: target.kernel.kernelId,manifestVersion: target.manifestVersion },result: receipt.result });
+        kernel: { kernelId: target.kernel.kernelId,manifestVersion: target.manifestVersion },
+        catalog: { source: "compiled",manifestVersion: 1,manifestDigest: null,pin: { mode: "pinned",version: 1 },
+          pinEventNo: null,compiledReason: "no_active_manifest",registrySha256: target.kernel.priceRegistrySha256 },
+        result: receipt.result });
       assert.deepEqual(validateAnalyticsCurrentCorrectionResult(receipt.result,{ mode,bounds: b,stamp: cliStamp,
         pricingMethodVersion: reviewedPlan.target.pricingMethodVersion,
-        expectedPlanSha256: reviewedPlan.planSha256,inputSource,sourceKernelId }),receipt.result);
+        expectedPlanSha256: reviewedPlan.planSha256,inputSource,sourceKernelId,
+        processRegistrySha256: target.kernel.priceRegistrySha256 }),receipt.result);
       return receipt;
     };
     const planned = await cli("plan");

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 
 const PG_TEST_HOST = process.env.PG_TEST_HOST;
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
@@ -110,7 +110,7 @@ test("PostgreSQL scheduled slice purges expired identity state, fences orphan cl
 
     await pool.query(`CREATE SCHEMA "${primarySchema}"`);
     primaryCreated = true;
-    assert.equal((await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool })).applied, 80);
+    assert.equal((await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool })).applied, 80);
 
     vite = await createServer({
       root: WORKER_ROOT,

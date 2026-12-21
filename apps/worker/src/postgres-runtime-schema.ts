@@ -29,6 +29,7 @@ function receipt(
 
 export const POSTGRES_RUNTIME_MIGRATIONS: Readonly<{
   readonly primary: readonly PostgresRuntimeMigrationReceipt[];
+  readonly catalog: readonly PostgresRuntimeMigrationReceipt[];
 }> = Object.freeze({
   primary: Object.freeze(([
     ["0001_schema_metadata.sql", "2bcf95c2954d3194696d24574d916391bf09525bf6951d7f6a825f5beb70efb2"],
@@ -111,5 +112,13 @@ export const POSTGRES_RUNTIME_MIGRATIONS: Readonly<{
     ["0078_classification_link_lookup_indexes.sql", "e42c24f99b027ef1f313a685a5212ec4b2a0243cc61204877d6de5a68f06054e"],
     ["0079_performance_telemetry.sql", "fd0f117c2bc92f922286c76b8aa3d6c64e9ce5d0e17745d363bde9c2ff1d5b9f"],
     ["0080_analytics_v2_current_correction.sql", "127665f492340ad44d36519eeedadec46d0fb76f3003d4099413845a2a7ece87"],
+  ] as readonly MigrationEntry[]).map((entry, index) => receipt(entry, index + 1))),
+  catalog: Object.freeze(([
+    ["0001_analytics_v2_manifest_prices.sql", "32ee07a079844ed5e8852fcb481a712d3f61a89bf5002639166d21e819751548"],
+    ["0002_analytics_v2_catalog_delta.sql", "eb74b728cb65f410c808edd2b14b8c7d60198ddb47d44ae491bb0876ffaaa1cc"],
+    ["0003_catalog_manifest_anchor.sql", "9bebc1b17679abc99066d2863cdc827cf92de80118188dc097cc02822f2cc251"],
+    ["0004_catalog_recompute_queue.sql", "9166a28d4dd76ac4e4feac638b26e10886e25aeb4e9b6f2fb337d055786d19f0"],
+    ["0005_catalog_daily_guard.sql", "d23a79824c167015eebf1f2aca3abb5aec76e7688f8780176f91db0c809b84b1"],
+    ["0006_performance_catalog_stamp.sql", "58fa5d92113d3b1bb45aa4e8a11301b5a81d7c56c108c8bb06f0aeab6d453e29"],
   ] as readonly MigrationEntry[]).map((entry, index) => receipt(entry, index + 1))),
 });

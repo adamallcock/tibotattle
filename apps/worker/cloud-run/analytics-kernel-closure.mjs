@@ -95,6 +95,20 @@
  *   reprice on a kernel bump: an edit of the facade, which REFRESH-OPT d1 and
  *   d5 both made, is a new pricing class even when no pricing export moves.
  *
+ * The catalog binding (S-BIND): the analytics bundles are built with the
+ * catalog binding plugin (node-host-build.mjs analyticsKernelBuildPlugins),
+ * which rewires the reviewed import edges into the vendored price registry
+ * and model catalog to the binder's substitutes. The identity is computed
+ * from those bundles only (assertAnalyticsCatalogBinding refuses a graph
+ * without the binding), the binder is a closure root, and the binding policy
+ * file is hashed into the closure beside the fast-pricer and telemetry-bounds
+ * policies. Whenever the pricer reaches a substitute, the policy, the binder,
+ * its compiled reference, its payload projection and its delta restrictions
+ * (ANALYTICS_PRICER_CATALOG_RULE_MODULES) are pricer inputs too. Runtime
+ * admission helpers reached by the binder are included in the closure.
+ * The plumbing binding request and catalog store or operations modules
+ * remain outside the closure.
+ *
  * The build refuses an identity no kernel-registry.json entry names
  * (resolveAnalyticsKernelRegistryEntry, CLOUD_RUN_BUILD_KERNEL_UNREGISTERED),
  * so an image built from unregistered code fails its build (the Dockerfile
@@ -108,6 +122,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
+import { assertAnalyticsCatalogBinding, CATALOG_BINDING_POLICY, catalogBindingPaths } from "./analytics-catalog-binding.mjs";
 import { assertAnalyticsFastPricerBinding, FAST_PRICER_BINDING_POLICY } from "./analytics-fast-pricer-binding.mjs";
 import { assertTelemetryByteBoundsBinding, TELEMETRY_BYTE_BOUNDS_POLICY, telemetryByteBoundsSource } from "./telemetry-byte-bounds-binding.mjs";
 
@@ -168,6 +183,9 @@ export const ANALYTICS_KERNEL_CLOSURE_ROOTS = Object.freeze([
   // erased type imports, so it is no input (the registry check asserts it).
   "apps/worker/src/analytics-v2/performance-source.ts",
   "apps/worker/src/analytics-v2/compute-performance.ts",
+  // S-BIND: the catalog binder decides which price registry and model catalog
+  // the kernels evaluate (the substitutes take their exports from it).
+  "apps/worker/src/analytics-v2/catalog-binding.ts",
 ]);
 /**
  * I/O plumbing (repository paths): never in the closure and never walked
@@ -212,6 +230,17 @@ export const ANALYTICS_PRICER_ENTRY = Object.freeze([
     exports: Object.freeze(["analyticsV2PriceInput", "priceAnalyticsV2Input", "sameAnalyticsV2Price"]) }),
   Object.freeze({ module: "vendor:apps/worker/src/quota-analysis-v1.ts",
     exports: Object.freeze(["priceChunkUsageRecord"]) }),
+]);
+/**
+ * S-DELTA §5.6: the binder's own projection of a manifest payload and its
+ * delta restrictions (repository paths). Under an admitted delta they decide
+ * which cards the substitutes export, so the catalog rule in pricerIdentity
+ * hashes them with the binding policy, the binder and its compiled reference
+ * whenever the pricer reaches a substitute.
+ */
+export const ANALYTICS_PRICER_CATALOG_RULE_MODULES = Object.freeze([
+  "apps/worker/src/analytics-v2/catalog-binding-projection.ts",
+  "apps/worker/src/analytics-v2/catalog-delta-rules.ts",
 ]);
 /** The vendored module declaring the pricing method version (relative to the vendored kernel root). */
 export const ANALYTICS_PRICER_METHOD_INPUT = "apps/worker/src/server-pricing.ts";
@@ -393,6 +422,25 @@ async function pricerIdentity({ build, options, vendorRoot, cwd, read, closure }
     if (!closure.has(policyName)) fail("ANALYTICS_PRICER_OUTSIDE_CLOSURE", { name: policyName });
     inputs.set(policyName, closure.get(policyName));
   }
+  // S-BIND: whenever the pricer reaches a catalog substitute, the binding
+  // policy (which edges are rebound), the binder (which objects the
+  // substitutes export) and its compiled reference (which vendored objects
+  // those are) decide its price inputs: hash all three, whether or not the
+  // pass happened to list their code (the reference only re-exports
+  // namespaces, which the pass's output does not list). S-DELTA §5.6: so do
+  // the binder's payload projection and its delta restrictions, which decide
+  // the bound cards under an admitted delta.
+  const catalog = catalogBindingPaths(WORKER_ROOT);
+  const substituteNames = await Promise.all(Object.values(catalog.substitutes)
+    .map(async (path) => (await closureEntry(path, read))[0]));
+  if (substituteNames.some((name) => inputs.has(name))) {
+    const ruleModules = ANALYTICS_PRICER_CATALOG_RULE_MODULES.map((name) => resolve(REPOSITORY_ROOT, ...name.split("/")));
+    for (const path of [CATALOG_BINDING_POLICY, ...catalog.core, ...ruleModules]) {
+      const [name] = await closureEntry(path, read);
+      if (!closure.has(name)) fail("ANALYTICS_PRICER_OUTSIDE_CLOSURE", { name });
+      inputs.set(name, closure.get(name));
+    }
+  }
   const methodInput = relative(REPOSITORY_ROOT, resolve(vendorRoot, ...ANALYTICS_PRICER_METHOD_INPUT.split("/")))
     .split(sep).join("/");
   if (!inputs.has(methodInput)) fail("ANALYTICS_PRICER_METHOD_VERSION_MISSING");
@@ -431,6 +479,11 @@ export async function computeAnalyticsKernelIdentity({ build, options, vendorRoo
   assertAnalyticsFastPricerBinding(result.metafile, cwd);
   assertTelemetryByteBoundsBinding(result.metafile, { workerRoot: WORKER_ROOT, cwd,
     requiredEntries: [ANALYTICS_REFRESH_JOB_ENTRY, ANALYTICS_REFRESH_WORKER_ENTRY] });
+  // S-BIND: the identity of an analytics bundle is the identity of its catalog
+  // binding, so an identity computed without the analytics plugins (node-host-build.mjs
+  // analyticsKernelBuildPlugins) is refused rather than registered.
+  assertAnalyticsCatalogBinding(result.metafile, { workerRoot: WORKER_ROOT, cwd,
+    requiredEntries: [ANALYTICS_REFRESH_JOB_ENTRY, ANALYTICS_REFRESH_WORKER_ENTRY, ANALYTICS_REPRICE_JOB_ENTRY] });
   const graph = new Map();
   for (const [path, input] of Object.entries(result.metafile.inputs)) {
     graph.set(resolve(cwd, path), (input.imports ?? []).filter((imported) => !imported.external)
@@ -472,6 +525,10 @@ export async function computeAnalyticsKernelIdentity({ build, options, vendorRoo
   byName.set(policyName, policyDigest);
   const [boundsPolicyName, boundsPolicyDigest] = await closureEntry(TELEMETRY_BYTE_BOUNDS_POLICY, read);
   byName.set(boundsPolicyName, boundsPolicyDigest);
+  // S-BIND: the catalog binding policy decides which data modules the kernels
+  // evaluate (vendored or the binder's substitutes): hash it like the others.
+  const [catalogPolicyName, catalogPolicyDigest] = await closureEntry(CATALOG_BINDING_POLICY, read);
+  byName.set(catalogPolicyName, catalogPolicyDigest);
   const inputs = [...byName].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   // The compute class: every input but the vendored price registry, which
   // must be one, with the facade (which must be one too) hashed with its

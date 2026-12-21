@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { POSTGRES_RUNTIME_MIGRATIONS } from "../src/postgres-runtime-schema";
 
 import {
   POSTGRES_SCHEMA_RECEIPT_MAJOR,
@@ -27,6 +28,8 @@ interface Script {
   readonly history?: unknown;
   readonly rows?: readonly unknown[];
   readonly fail?: Error;
+  readonly catalogHistory?: unknown;
+  readonly catalogRows?: readonly unknown[];
 }
 
 function historyRows(manifest: readonly PostgresSchemaReceiptMigration[]): unknown[] {
@@ -51,7 +54,13 @@ function scripted(script: Script = {}): {
           }],
         };
       }
+      if (text === "SELECT to_regclass($1)::text AS history") {
+        return { rows: [{ history: "catalogHistory" in script ? script.catalogHistory : "present" }] };
+      }
       if (text.startsWith("SELECT version, name, checksum_sha256")) {
+        if (text.includes("_tibotattle_catalog_migration_history")) {
+          return { rows: script.catalogRows ?? historyRows(POSTGRES_RUNTIME_MIGRATIONS.catalog) };
+        }
         return { rows: script.rows ?? historyRows(MANIFEST) };
       }
       throw new Error("unexpected statement");
@@ -81,9 +90,20 @@ describe("readSchemaReceipt", () => {
   it("is current only for the exact manifest, read in version order from the schema's history", async () => {
     const { client, queries } = scripted();
     await expect(readSchemaReceipt(client, { schema: SCHEMA, expected: MANIFEST })).resolves.toBe("current");
-    expect(queries).toHaveLength(2);
+    expect(queries).toHaveLength(4);
     expect(queries[0]?.values).toEqual([SCHEMA, HISTORY]);
     expect(queries[1]?.text).toBe(`SELECT version, name, checksum_sha256 FROM ${HISTORY} ORDER BY version`);
+  });
+
+  it("requires an exact independent catalog history", async () => {
+    for (const script of [
+      { catalogHistory: null }, { catalogRows: [] },
+      { catalogRows: historyRows(POSTGRES_RUNTIME_MIGRATIONS.catalog).slice(1) },
+      { catalogRows: [...historyRows(POSTGRES_RUNTIME_MIGRATIONS.catalog), {}] },
+    ]) {
+      expect(await readSchemaReceipt(scripted(script).client, { schema: SCHEMA, expected: MANIFEST }))
+        .toBe("receipt_mismatch");
+    }
   });
 
   it("refuses any major version but 17 before it reads the history", async () => {

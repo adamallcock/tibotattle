@@ -31,6 +31,9 @@ const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MIGRATION_FILE_PATTERN = /^(\d{4})_[A-Za-z0-9][A-Za-z0-9_.-]*\.sql$/u;
 const RUN_START_EXCEPTIONS = Object.freeze({ "legacy-migrations": 46 });
 const EXCLUDED_SQL_DIRECTORIES = Object.freeze(["postgres/proposals"]);
+// This owner-run privilege policy is applied separately from migrations.
+// Only this exact file is operational SQL. Adjacent files still require coverage.
+const OPERATIONAL_SQL_FILES = new Set(["postgres/catalog-operator-grants.sql"]);
 const SKIPPED_WALK_DIRECTORIES = new Set(["node_modules", "dist", ".git"]);
 
 function toPosix(path) {
@@ -56,6 +59,9 @@ export async function migrationDirectories(workerRoot) {
   for (const role of await subdirectories(join(workerRoot, "postgres", "migrations"))) {
     directories.push(`postgres/migrations/${role}`);
   }
+  for (const role of await subdirectories(join(workerRoot, "postgres", "catalog-migrations"))) {
+    directories.push(`postgres/catalog-migrations/${role}`);
+  }
   for (const role of await subdirectories(join(workerRoot, "postgres", "staged-migrations"))) {
     directories.push(`postgres/staged-migrations/${role}`);
   }
@@ -66,7 +72,8 @@ async function sqlDirectories(workerRoot) {
   const found = [];
   async function visit(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
-    if (entries.some((entry) => entry.isFile() && entry.name.endsWith(".sql"))) {
+    if (entries.some((entry) => entry.isFile() && entry.name.endsWith(".sql")
+        && !OPERATIONAL_SQL_FILES.has(toPosix(relative(workerRoot, join(directory, entry.name)))))) {
       found.push(toPosix(relative(workerRoot, directory)));
     }
     for (const entry of entries) {
@@ -297,6 +304,16 @@ test("a staged role with no promoted directory must start its run at 0001", asyn
     const result = await inspectMigrationNumbering(root);
     assert.deepEqual(result.failures.map(({ code, directory, expected, found }) => [code, directory, expected, found]), [
       ["MIGRATION_NUMBER_GAP", "postgres/staged-migrations/synthetic-role", "0001", "0002"],
+    ]);
+  });
+});
+
+test("the catalog grant policy is operational SQL while adjacent SQL remains covered", async () => {
+  await withWorkerCopy(["postgres/catalog-operator-grants.sql"], async (root) => {
+    assert.deepEqual((await inspectMigrationNumbering(root)).failures, []);
+    await writeFile(join(root, "postgres", "unexpected.sql"), "-- synthetic\n");
+    assert.deepEqual((await inspectMigrationNumbering(root)).failures, [
+      { code: "MIGRATION_DIRECTORY_UNCOVERED", directory: "postgres" },
     ]);
   });
 });

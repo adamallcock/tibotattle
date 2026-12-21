@@ -61,6 +61,7 @@ on:
   pull_request:
     paths:
       - "apps/worker/**"
+      - "apps/local/**"
       - "apps/web/public/**"
       - "apps/electron/**"
       - "config/**"
@@ -78,6 +79,7 @@ on:
       - main
     paths:
       - "apps/worker/**"
+      - "apps/local/**"
       - "apps/web/public/**"
       - "apps/electron/**"
       - "config/**"
@@ -391,6 +393,10 @@ jobs:
       # worker bundle, so build the Cloud Run bundles before the suite.
       - name: Build the Cloud Run bundles the suite runs
         run: node apps/worker/cloud-run/build.mjs
+
+      - name: Rehearse the signed catalog delivery chain
+        if: matrix.shard == 'edge-e2e'
+        run: GCP_FASTPATH_NODE22="$EDGE_E2E_NODE" npm --prefix apps/worker run catalog:e2e:bundled:check
 
       - name: Run the canonical PostgreSQL shard in its routed profiles with zero skips
         run: node apps/worker/scripts/ci-postgres-suite.mjs --shard "$PG_SUITE_SHARD"

@@ -87,7 +87,7 @@ before(async () => {
   });
   contract = await vite.ssrLoadModule("/src/analytics-v2/contract.ts");
   store = await vite.ssrLoadModule("/src/analytics-v2/store.ts");
-  specStamp = store.analyticsV2BaselineRunStamp(store.analyticsV2KernelRegistry()[0]);
+  specStamp = store.analyticsV2BaselineRunStamp(store.analyticsV2KernelRegistry().at(-2));
   if (ENDPOINT !== null) {
     pool = new pg.Pool({ ...ENDPOINT, ssl: false, max: 6, connectionTimeoutMillis: 5_000,
       application_name: "analytics-v2-performance-publication-spec", options: "-c search_path=pg_catalog" });
@@ -109,6 +109,7 @@ async function promotedSchema() {
   schemas.push(schema);
   await pool.query(`CREATE SCHEMA "${schema}"`);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
   assert.equal(applied.migrations.at(-2)?.name, PERFORMANCE_MIGRATION_NAME, "0079 remains in the promoted prefix");
   assert.equal(applied.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql", "the promoted chain ends at 0080");
   return schema;
@@ -459,7 +460,8 @@ test("PG17: a run without performance outputs writes no head and no performance 
   const receipt = await write(schema, outputs(undefined), { runId });
   assert.equal(Object.hasOwn(receipt.publication, "performance"), false);
   const row = await runRow(schema, runId);
-  assert.deepEqual(Object.keys(row.publication).sort(), ["blocked", "ownerSets", "published", "unchanged"]);
+  assert.deepEqual(Object.keys(row.publication).sort(), ["blocked", "ownerSets", "published", "stampOnlyKept", "unchanged"]);
+  assert.equal(row.publication.stampOnlyKept, 0);
   assert.equal(await headsSnapshot(schema), before);
 });
 
