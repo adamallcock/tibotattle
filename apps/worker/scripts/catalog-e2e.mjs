@@ -25,7 +25,17 @@ import * as seed from "../postgres-test/fixtures/analytics-v2/direct-seed.mjs";
 const execFileAsync = promisify(execFile);
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const NOW = Date.parse("2026-12-21T12:00:01.000Z");
+const FIXTURE_TIME = "2026-12-21T12:00:01.000Z";
+const NOW = Date.parse(FIXTURE_TIME);
+
+async function prepareCatalogFixture(pool, schema) {
+  await applyPostgresMigrations({ role: "primary", schema, pool });
+  await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
+  // Rollback verifies that a retained head was released at or after its pin.
+  // Only this disposable schema shares the jobs' fixed clock for pin inserts.
+  await pool.query(`ALTER TABLE "${schema}".catalog_pin_events ALTER COLUMN set_at
+    SET DEFAULT TIMESTAMPTZ '${FIXTURE_TIME}'`);
+}
 
 export async function runCatalogE2e() {
   const endpoint = await postgresTestEndpoint();
@@ -41,8 +51,7 @@ export async function runCatalogE2e() {
     assert.equal(Math.floor(version.rows[0].version / 10000), 17);
     await pool.query(`CREATE SCHEMA "${schema}"`);
     created = true;
-    await applyPostgresMigrations({ role: "primary", schema, pool });
-    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
+    await prepareCatalogFixture(pool, schema);
     const load = (path) => vite.ssrLoadModule(path);
     const ops = await load("/src/catalog-operations.ts");
     const request = await load("/src/analytics-v2/catalog-binding-request.ts");
@@ -110,7 +119,7 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
   const vite = await createServer({ root: ROOT, configFile: false, plugins: [...analyticsConfig.plugins, testRouteKeys],
     resolve: analyticsConfig.resolve, server: { middlewareMode: true, hmr: false, watch: null },
     appType: "custom", logLevel: "silent" });
-  const now = "2026-12-21T12:00:01.000Z";
+  const now = FIXTURE_TIME;
   const keyFile = resolve(scratch, "test-public-keys.json");
   const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "",
     ANALYTICS_V2_TEST_CLOCK: "1", ANALYTICS_V2_CATALOG_TEST_TRUSTED_KEYS_FILE: keyFile,
@@ -164,8 +173,7 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
     await writeFile(keyFile, JSON.stringify(trustedKeys), { mode: 0o600, flag: "wx" });
     await pool.query(`CREATE SCHEMA "${schema}"`);
     created = true;
-    await applyPostgresMigrations({ role: "primary", schema, pool });
-    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
+    await prepareCatalogFixture(pool, schema);
     const load = (path) => vite.ssrLoadModule(path);
     const codec = await load("/src/typed-telemetry-codec.ts");
     const v12codec = await load("/src/telemetry-v12-typed-codec.ts");
@@ -535,6 +543,15 @@ export async function runCatalogE2eReplay({ sequence, fetchImmutable, observeDai
             nowMs: Date.parse(now), trustedKeys, rollbackPinEventNo: pending.snapshot.pinEventNo };
           const retained = await prior.readPriorPreviewCatalog(client, options);
           assert.deepEqual(retained?.roster, signedPublic.snapshot.current.roster, "retained preview uses its signed roster");
+          assert.equal(await prior.readPriorPreviewCatalog(client, { ...options, generatedAtMs: NOW - 1 }), null,
+            "a preview generated even one millisecond before its pin cannot be retained");
+          const historical = (releasedAt) => prior.readPriorPublishedCatalogPricing(client, {
+            ...options, rows: priorHeads.map(row => ({ day: row.day, manifest_version: String(row.manifest_version),
+              payload_text: JSON.stringify(row.payload), released_at: releasedAt })),
+          });
+          assert.equal((await historical(now)).size, priorHeads.length, "publication at the pin is eligible");
+          assert.equal((await historical(new Date(NOW - 1).toISOString())).size, 0,
+            "publication one millisecond before the pin is ineligible");
           assert.equal(await prior.readPriorPreviewCatalog(client, { ...options, rollbackPinEventNo: null }), null,
             "a rollback without current pin proof cannot admit the prior preview");
         } finally { client.release(); }
