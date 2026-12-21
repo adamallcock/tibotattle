@@ -38,7 +38,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { verifyEdgeOriginBeforeGcp } from "../scripts/production-edge-mode.mjs";
 
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
@@ -212,7 +212,7 @@ async function withProductionHost(run) {
     assert.equal(Math.floor(server.rows[0].version / 10_000), 17, "the disposable socket must be PostgreSQL 17");
     await base.query(`CREATE SCHEMA "${primarySchema}"`);
     created = true;
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
     const t = (name) => `"${primarySchema}"."${name}"`;
     await base.query(`UPDATE ${t("collection_controls")}
         SET revision=2, control_state='operational', enrollment_enabled=true, upload_registration_enabled=true,

@@ -21,6 +21,12 @@ import {
   type AnalyticsV2PricedEvent,
 } from "../src/analytics-v2/price-attribution";
 import { analyticsV2DailyContentSha256 } from "../src/analytics-v2/store-run";
+import { analyticsV2RepriceTarget, readAnalyticsV2RepriceMetadata, readAnalyticsV2ServingEquivalences } from "../src/analytics-v2/reprice-read";
+import { analyticsV2BaselineRunStamp, analyticsV2KernelRegistry, analyticsV2RunStamp } from "../src/analytics-v2/kernel";
+import { analyticsV2ProcessPriceRegistry } from "../src/analytics-v2/price-identity";
+import { ANALYTICS_V2_NO_EXCLUSIONS_SHA256 } from "../src/analytics-v2/exclusions";
+import { sha256Hex } from "../src/crypto";
+import type { PostgresClient } from "../src/postgres-client";
 import {
   buildCommunityDailyPayload,
   createV11DailyProjectionValues,
@@ -317,5 +323,111 @@ describe("bounded historical saved-cohort repricing", () => {
       expect(() => validAnalyticsV2RepriceBounds({ ...valid, ...change }))
         .toThrow("ANALYTICS_V2_REPRICE_INVALID");
     }
+  });
+});
+
+describe("S-PRICE 14: the reprice target and plan digest", () => {
+  const declared = createV11DailyProjectionValues(DAY);
+  const registry = analyticsV2KernelRegistry();
+  const compiled = registry.find((kernel) => kernel.priceRegistrySha256 === declared.registrySha256)!;
+  const older = registry.find((kernel) => kernel.priceRegistrySha256 !== declared.registrySha256)!;
+  const bounds = { fromDay: DAY, throughDay: DAY, maxDays: 1, maxMembers: 1, maxInputBytes: 1024 };
+
+  /** A client whose every read is empty, recording the statements it saw; `compat` answers the manifest read. */
+  function emptyClient(compat: Record<string, unknown>[] = []) {
+    const statements: string[] = [];
+    const client = { query: async (text: string) => {
+      statements.push(text);
+      if (/to_regclass/u.test(text)) return { rows: [{ present: true }] };
+      if (/analytics_v2_catalog_manifest_compat/u.test(text)) return { rows: compat };
+      return { rows: [] };
+    } } as unknown as PostgresClient;
+    return { client, statements };
+  }
+
+  it("keeps the version-1 target byte-identical and refuses a kernel that is not the process's registry", () => {
+    expect(compiled && older).toBeTruthy();
+    const stamp = analyticsV2BaselineRunStamp(compiled);
+    expect(JSON.stringify(analyticsV2RepriceTarget(stamp))).toBe(JSON.stringify({ kernelId: compiled.kernelId,
+      manifestVersion: 1, registrySha256: declared.registrySha256, pricingMethodVersion: declared.pricingMethodVersion }));
+    expect(analyticsV2RunStamp(compiled, { manifestVersion: 1 })).toEqual(stamp);
+    expect(() => analyticsV2RepriceTarget(analyticsV2BaselineRunStamp(older))).toThrow("ANALYTICS_V2_REPRICE_INVALID");
+  });
+
+  it("targets the process registry for a manifest version, never the kernel entry's", async () => {
+    for (const kernel of [compiled, older]) {
+      expect(analyticsV2RepriceTarget(analyticsV2RunStamp(kernel, { manifestVersion: 2 }))).toEqual({
+        kernelId: kernel.kernelId, manifestVersion: 2, registrySha256: declared.registrySha256,
+        pricingMethodVersion: declared.pricingMethodVersion });
+    }
+    expect((await analyticsV2ProcessPriceRegistry()).registrySha256).toBe(declared.registrySha256);
+  });
+
+  it("digests a version-1 plan exactly as before S-PRICE, without reading the catalog", async () => {
+    const stamp = analyticsV2BaselineRunStamp(compiled);
+    const { client, statements } = emptyClient();
+    const metadata = await readAnalyticsV2RepriceMetadata(client, { schema: "synthetic_reprice", bounds, stamp });
+    const target = { kernelId: compiled.kernelId, manifestVersion: 1, registrySha256: declared.registrySha256,
+      pricingMethodVersion: declared.pricingMethodVersion };
+    const counts = { heads: 0, members: 0, inputBytes: 0 }, caps = { heads: false, members: false, inputBytes: false };
+    expect(metadata.planSha256).toBe(await sha256Hex(canonicalJson(["analytics-v2-reprice-plan-v1", bounds, target, stamp,
+      ANALYTICS_V2_NO_EXCLUSIONS_SHA256, [], caps, counts])));
+    expect(statements.some((text) => /catalog_manifest_compat|analytics_v2_manifest_prices/u.test(text))).toBe(false);
+  });
+
+  it("binds a manifest plan to the stored manifest's compat registry and version", async () => {
+    const own = await analyticsV2ProcessPriceRegistry();
+    const stamp = analyticsV2RunStamp(compiled, { manifestVersion: 2 });
+    const matching = { registry_sha256: own.registrySha256, registry_version: own.registryVersion };
+    const { client, statements } = emptyClient([matching]);
+    const metadata = await readAnalyticsV2RepriceMetadata(client, { schema: "synthetic_reprice", bounds, stamp });
+    expect(metadata.planSha256).toMatch(/^[0-9a-f]{64}$/u);
+    expect(statements.some((text) => /analytics_v2_catalog_manifest_compat/u.test(text))).toBe(true);
+    for (const compat of [[], [{ ...matching, registry_sha256: "0".repeat(64) }],
+      [{ ...matching, registry_version: "synthetic-other-version" }], [matching, matching]]) {
+      await expect(readAnalyticsV2RepriceMetadata(emptyClient(compat).client,
+        { schema: "synthetic_reprice", bounds, stamp })).rejects.toThrow("ANALYTICS_V2_REPRICE_INVALID");
+    }
+  });
+});
+
+describe("catalog replay serving proofs", () => {
+  it("requires the exact current head, saved source and exclusions", async () => {
+    const stamp = analyticsV2BaselineRunStamp(analyticsV2KernelRegistry().at(-1)!);
+    const target = analyticsV2RepriceTarget(stamp);
+    const head = { day: DAY, revision: 1, payload_sha256: "a".repeat(64), run_id: RUN, kernel_id: target.kernelId,
+      manifest_version: 1, recorded: true };
+    const member = { day: DAY, owner_digest: "b".repeat(64), version: 1, devices: 1, values_sha256: "c".repeat(64),
+      run_id: RUN, price_kernel_id: target.kernelId, participant_id: null, inputs_sha256: "d".repeat(64),
+      projection_version: "analytics-v2-price-input-v1", codec: "test", input_events: 1, input_bytes: 1,
+      values_bytes: 1, input_values_sha256: null };
+    let replay: Record<string, unknown>[] = [], exclusions: Record<string, unknown>[] = [];
+    const client = { query: async (text: string) => {
+      if (text.includes("to_regclass")) return { rows: [{ present: true }] };
+      if (text.includes("catalog_recompute_equivalences")) return { rows: replay };
+      if (text.includes("analytics_v2_price_equivalences")) return { rows: [] };
+      if (text.includes("community_aggregate_exclusions")) return { rows: exclusions };
+      if (text.includes("analytics_v2_daily_owner_sets")) return { rows: [member] };
+      if (text.includes("analytics_v2_published_daily")) return { rows: [head] };
+      return { rows: [] };
+    } } as unknown as PostgresClient;
+    const metadata = await readAnalyticsV2RepriceMetadata(client, { schema: "synthetic_reprice", stamp,
+      headDays: [DAY], bounds: { fromDay: DAY, throughDay: DAY, maxDays: 1, maxMembers: 10, maxInputBytes: 1024 } });
+    replay = [{ day: DAY, revision: 1, payload_sha256: head.payload_sha256,
+      source_sha256: metadata.sourceSha256.get(DAY), exclusions_sha256: metadata.exclusionsSha256 }];
+    const read = () => readAnalyticsV2ServingEquivalences(client, { schema: "synthetic_reprice",
+      heads: [{ day: DAY, revision: 1, payloadSha256: head.payload_sha256 }], kernelId: target.kernelId,
+      registrySha256: target.registrySha256, pricingMethodVersion: target.pricingMethodVersion,
+      catalogCoreSha256: "e".repeat(64) });
+    expect((await read()).has(DAY)).toBe(true);
+    member.values_sha256 = "f".repeat(64);
+    expect((await read()).has(DAY)).toBe(false);
+    member.values_sha256 = "c".repeat(64);
+    head.revision = 2;
+    expect((await read()).has(DAY)).toBe(false);
+    head.revision = 1;
+    exclusions = [{ exclusion_id: "synthetic", participant_id: "synthetic", scope: "community_weekly",
+      state: "active", effective_at_us: "1000", expires_at_us: null }];
+    expect((await read()).has(DAY)).toBe(false);
   });
 });

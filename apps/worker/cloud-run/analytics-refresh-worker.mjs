@@ -28,6 +28,16 @@
  *
  * The compute module is loaded through a literal dynamic import, so esbuild
  * bundles it into the dist entry; this source file is never run unbundled.
+ *
+ * Catalog (S-BIND §7.2): right after the heap message, and before any kernel
+ * module is evaluated, a Worker binds the main thread's catalog from
+ * workerData.catalog (the binder's transfer: a malformed one is
+ * ANALYTICS_V2_CATALOG_TRANSFER_INVALID, and the identity key the Worker
+ * derives must be the main thread's, else ANALYTICS_V2_CATALOG_WORKER_MISMATCH).
+ * There is no implicit latch: a Worker never computes unbound. After its
+ * kernel modules load it proves the bundled substitutes are what they
+ * evaluated (assertAnalyticsV2CatalogApplied). Each refusal is a closed code
+ * the pool turns into a failed run before any write.
  */
 
 import { constants as performanceConstants, PerformanceObserver } from "node:perf_hooks";
@@ -85,6 +95,17 @@ function closedCode(error) {
   return prefix ? prefix[1] : "ANALYTICS_V2_REFRESH_WORKER_FAILED";
 }
 
+/**
+ * Bind this isolate's catalog from the main thread's transfer, before any
+ * kernel module is imported (literal dynamic import: the binder evaluates no
+ * kernel data module).
+ */
+async function bindCatalogFromTransfer() {
+  const binding = await import("../src/analytics-v2/catalog-binding.ts");
+  await binding.bindAnalyticsV2CatalogFromTransfer(workerData?.catalog);
+  return binding;
+}
+
 /** A block receives one transferred serialized payload. Row identity survives within it. */
 async function runBlock() {
   const { port, task, context, payloadBoundBytes, resultBoundBytes } = workerData;
@@ -92,7 +113,9 @@ async function runBlock() {
   startIsolateProfile();
   // Keep the isolate alive until pool termination confirms its admission release.
   parentPort.on("message", () => {});
+  const binding = await bindCatalogFromTransfer();
   const { evaluateModelBlock } = await import("../src/analytics-v2/units.ts");
+  binding.assertAnalyticsV2CatalogApplied();
   const receive = await new Promise((resolve) => port.once("message", resolve));
   const cloneStarted = performance.now();
   if (!receive?.serialized || receive.serialized.buffer.byteLength > payloadBoundBytes) {
@@ -141,7 +164,9 @@ async function run() {
   // both directions, so the pool checks this before the Worker reads anything.
   parentPort.postMessage({ type: "heap", limitBytes: getHeapStatistics().heap_size_limit });
   startIsolateProfile();
+  const binding = await bindCatalogFromTransfer();
   const { computeAnalyticsV2Owner } = await import("../src/analytics-v2/compute-owner.ts");
+  binding.assertAnalyticsV2CatalogApplied();
   const { task, context } = workerData ?? {};
   if (task === null || typeof task !== "object" || context === null || typeof context !== "object") {
     throw Object.assign(new Error("ANALYTICS_V2_REFRESH_WORKER_TASK_INVALID"),

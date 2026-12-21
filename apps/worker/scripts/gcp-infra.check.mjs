@@ -175,14 +175,14 @@ test("render makes no call and shows the estate", async () => {
   const rendered = JSON.parse(result.out);
   assert.equal(rendered.schema, "tibotattle-gcp-ops-infra-render-v1");
   assert.equal(rendered.synthetic, true);
-  assert.equal(rendered.connectionBudget.total, 84);
+  assert.equal(rendered.connectionBudget.total, 86);
   assert.deepEqual(rendered.service, { unavailable: "BOOTSTRAP_IMAGE_REQUIRED" });
   // The refresh trigger waits for the owner's cadence; the maintenance trigger's is pinned, so its flags render.
   assert.deepEqual(Object.keys(rendered.scheduler), ["analytics-refresh", "maintenance"]);
   assert.deepEqual(rendered.scheduler["analytics-refresh"], { unavailable: "SCHEDULER_CADENCE_UNSET" });
   assert.ok(rendered.scheduler.maintenance.includes("--schedule=* * * * *"));
   assert.ok(rendered.scheduler.maintenance.includes("--max-retry-attempts=0"));
-  assert.deepEqual(Object.keys(rendered.jobs), ["production-migrate", "analytics-refresh", "maintenance"]);
+  assert.deepEqual(Object.keys(rendered.jobs), ["production-migrate", "analytics-refresh", "maintenance", "catalog-operator"]);
   assert.deepEqual(rendered.verifierIam, { account: "synthetic-verifier@synthetic-ops-project.iam.gserviceaccount.com",
     role: "roles/iam.serviceAccountTokenCreator", members: ["group:synthetic-operators@example.com"] });
   // BUILD-SOURCE: the project's default Cloud Build bucket, its create when absent and the builder's one role on it.

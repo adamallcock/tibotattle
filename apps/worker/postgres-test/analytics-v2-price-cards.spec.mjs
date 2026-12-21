@@ -34,7 +34,7 @@ import {
   applyStockAndStagedMigrations,
   postgresTestEndpoint,
 } from "./staged-migrations-harness.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -68,6 +68,7 @@ let priceFileName;
 let priceFileDirectory;
 /** The bundle's own kernel cards. */
 let bundleCards;
+let catalogFacts;
 
 before(async () => {
   vite = await createServer({ root: WORKER_ROOT, configFile: false, plugins: analyticsV2Config.plugins,
@@ -80,6 +81,7 @@ before(async () => {
   kernels = await load("/vendor/analytics-d43c8f92/entry.ts");
   registry = store.analyticsV2KernelRegistry();
   bundleCards = await prices.analyticsV2KernelPriceCards();
+  catalogFacts = await (await vite.ssrLoadModule("/src/analytics-v2/price-identity.ts")).analyticsV2CompiledCatalogIdentity();
   const staged = (await readdir(STAGED_DIRECTORY).catch(() => [])).find((name) => PRICE_FILE.test(name));
   const promoted = (await readdir(PRIMARY_MIGRATIONS_DIRECTORY)).find((name) => PRICE_FILE.test(name));
   priceFileName = staged ?? promoted;
@@ -106,6 +108,7 @@ async function withSchema(label, callback, { prefixBelow = null } = {}) {
     await pool.query(`CREATE SCHEMA "${schema}"`);
     if (prefixBelow === null) {
       await applyStockAndStagedMigrations({ role: "primary", schema, pool, stagedFiles: [priceFileName] });
+      await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     } else {
       prefixRoot = await mkdtemp(join(tmpdir(), "analytics-v2-price-cards-"));
       await mkdir(join(prefixRoot, "primary"));
@@ -125,7 +128,7 @@ async function withSchema(label, callback, { prefixBelow = null } = {}) {
 
 /** A run stamp for kernel `kernelId` (a synthetic code identity) stating compute class `computeSha256`. */
 function stamp(kernelId, computeSha256) {
-  const kernel = { ...registry[0], kernelId, computeClosureSha256: digest(`closure-${kernelId}`) };
+  const kernel = { ...registry.at(-1), kernelId, computeClosureSha256: digest(`closure-${kernelId}`) };
   return computeSha256 === undefined ? { kernel, manifestVersion: 1 } : { kernel, manifestVersion: 1, computeSha256 };
 }
 
@@ -208,6 +211,10 @@ async function seedOlderKernel(pool, schema, { kernelId, computeSha256, changed 
       registered_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
   [kernelId, kernel.productionCommit, kernel.vendorManifestSha256, kernel.computeClosureSha256,
     registrySha256 ?? kernel.priceRegistrySha256, kernel.priceRegistryVersion, kernel.methodVersion, NOW]);
+  await pool.query(`INSERT INTO ${quoted(schema, "analytics_v2_runs")} (run_id, started_at, finished_at, mode, state,
+      owners, owner_days, refusals, publication, timings, kernel_id, manifest_version, exclusions_sha256)
+      VALUES ($1, $2, $2, 'full', 'complete', 0, 0, '[]', '{"published":[],"unchanged":[],"blocked":[]}', '{}', $3, 1, $4)`,
+    [runId, NOW, kernelId, NO_ANALYTICS_V2_EXCLUSIONS_SHA256]);
   const refs = new Map();
   if (cards) {
     const own = bundleCards.cards.filter((card) => !omitted.includes(card.cardId)).map((card) => changed.includes(card.cardId)
@@ -216,6 +223,10 @@ async function seedOlderKernel(pool, schema, { kernelId, computeSha256, changed 
         cards, projection_version, registered_at) VALUES ($1, $2, $3, $4, $5, $6)`,
     [kernelId, computeSha256, await prices.analyticsV2PriceCardSetSha256(own), own.length,
       prices.ANALYTICS_V2_PRICE_PROJECTION_VERSION, NOW]);
+    await pool.query(`INSERT INTO ${quoted(schema, "analytics_v2_price_identity_catalogs")}
+      (kernel_id, manifest_version, catalog_delta, catalog_version, catalog_core_sha256, derivation_version, registered_at)
+      VALUES ($1, 1, 'none', $2, $3, $4, $5)`,
+    [kernelId, catalogFacts.catalogVersion, catalogFacts.catalogCoreSha256, catalogFacts.derivationVersion, NOW]);
     const top = (await pool.query(`SELECT coalesce(max(card_ref), 0)::integer AS top
       FROM ${quoted(schema, "analytics_v2_price_cards")}`)).rows[0].top;
     for (const [index, card] of own.entries()) {
@@ -255,13 +266,13 @@ async function seedOlderKernel(pool, schema, { kernelId, computeSha256, changed 
 async function transitions(pool, schema) {
   return (await pool.query(`SELECT from_kernel, to_kernel, compute_equal, proof_holds, compatible, cards_added,
       cards_removed, cards_changed, owner_days, events::integer AS events, stale_owner_days
-     FROM ${quoted(schema, "analytics_v2_kernel_transitions")} ORDER BY transition_id`)).rows;
+     FROM ${quoted(schema, "analytics_v2_price_transitions")} ORDER BY transition_id`)).rows;
 }
 
 async function staleRows(pool, schema) {
   return (await pool.query(`SELECT t.from_kernel, t.to_kernel, s.owner_digest, s.day::text AS day, s.cause
-     FROM ${quoted(schema, "analytics_v2_transition_stale")} s
-     JOIN ${quoted(schema, "analytics_v2_kernel_transitions")} t ON t.transition_id = s.transition_id
+     FROM ${quoted(schema, "analytics_v2_price_transition_stale")} s
+     JOIN ${quoted(schema, "analytics_v2_price_transitions")} t ON t.transition_id = s.transition_id
     ORDER BY t.transition_id, s.owner_digest, s.day`)).rows;
 }
 
@@ -413,7 +424,7 @@ test("PG17: the store registers a kernel's cards and bases once, with stable ids
         ownerDayPrices: [a1.price, a2.price, a3.price] });
       const first = await write(client, schema, stamp(1, CLASS_X), run);
       const cards = bundleCards.cards.length;
-      assert.deepEqual(first.prices, { kernelCards: cards, cardsRegistered: cards, basesRegistered: 2, ownerDays: 3,
+      assert.deepEqual(first.prices, { kernelCards: cards, cardsRegistered: cards, basesRegistered: 2, ownerDays: 3, manifestCards: 0,
         transitions: [] });
       assert.deepEqual((await pool.query(`SELECT kernel_id, compute_sha256, cards_sha256, cards, projection_version
         FROM ${quoted(schema, "analytics_v2_kernel_prices")}`)).rows, [{ kernel_id: 1, compute_sha256: CLASS_X,
@@ -441,7 +452,7 @@ test("PG17: the store registers a kernel's cards and bases once, with stable ids
       // The same run again: nothing new registered, ids unchanged, rows replaced with identical content.
       const before = await pool.query(`SELECT * FROM ${quoted(schema, "analytics_v2_price_bases")} ORDER BY 1`);
       const second = await write(client, schema, stamp(1, CLASS_X), run);
-      assert.deepEqual(second.prices, { kernelCards: cards, cardsRegistered: 0, basesRegistered: 0, ownerDays: 3,
+      assert.deepEqual(second.prices, { kernelCards: cards, cardsRegistered: 0, basesRegistered: 0, ownerDays: 3, manifestCards: 0,
         transitions: [] });
       assert.deepEqual((await pool.query(`SELECT * FROM ${quoted(schema, "analytics_v2_price_bases")} ORDER BY 1`)).rows,
         before.rows);
@@ -505,7 +516,7 @@ test("PG17: a compatible transition records exactly the stale owner-days, once, 
       const a1 = await computedDay(OWNER_A, D1, [sol]);
       const run = outputs({ ownerDays: [a1.ownerDay], ownerDayPrices: [a1.price] });
       const written = await write(client, schema, stamp(2, CLASS_X), run);
-      assert.deepEqual(written.prices.transitions, [{ fromKernel: 1, toKernel: 2, compatible: true, ownerDays: 5,
+      assert.deepEqual(written.prices.transitions, [{ fromKernel: 1, fromManifest: 1, toKernel: 2, toManifest: 1, compatible: true, ownerDays: 5,
         staleOwnerDays: 3 }]);
       assert.deepEqual(await transitions(pool, schema), [{ from_kernel: 1, to_kernel: 2, compute_equal: true,
         proof_holds: true, compatible: true, cards_added: 0, cards_removed: 0, cards_changed: 1, owner_days: 5, events: 3,
@@ -519,12 +530,12 @@ test("PG17: a compatible transition records exactly the stale owner-days, once, 
       // The computed owner's rows are kernel 2 now; B's rows stay kernel 1.
       // Under kernel 2 only B's unpriced-cause owner-day is price-dirty: both
       // kernels price under the same registry, so B/D1 needs no restamp.
-      assert.deepEqual(await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, kernelId: 2,
+      assert.deepEqual(await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, identity: { kernelId: 2, manifestVersion: 1 },
         ownerDigests: [OWNER_A, OWNER_B] }), [{ ownerDigest: OWNER_B, day: D2, cause: "stale" }]);
       // The transition is recorded once: a later run on the same kernel adds none.
       const again = await write(client, schema, stamp(2, CLASS_X), run);
       assert.deepEqual(again.prices.transitions, []);
-      assert.equal(await count(pool, schema, "analytics_v2_kernel_transitions"), 1);
+      assert.equal(await count(pool, schema, "analytics_v2_price_transitions"), 1);
       // A newer kernel proves its own transitions from both stored kernels.
       const third = await write(client, schema, stamp(3, CLASS_X), run);
       assert.deepEqual(third.prices.transitions.map((entry) => [entry.fromKernel, entry.toKernel, entry.compatible]),
@@ -571,7 +582,7 @@ test("PG17: a compatible transition that adds a card under a new registry leaves
       // The stale set is the price staleness only; every other daily-valued
       // owner-day of kernel 1 is still dirty, to restamp: its prices are
       // proven unchanged, but its daily values carry the older registry.
-      assert.deepEqual(await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, kernelId: 2,
+      assert.deepEqual(await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, identity: { kernelId: 2, manifestVersion: 1 },
         ownerDigests: [OWNER_A, OWNER_B] }), [{ ownerDigest: OWNER_B, day: D1, cause: "registry" },
         { ownerDigest: OWNER_B, day: D2, cause: "stale" }]);
       // Kept as stored, B/D1's daily values fail the new kernel's own
@@ -619,7 +630,7 @@ test("PG17: a proof violation, another compute class or unknown cards make a tra
             sum + (Array.isArray(events) ? events.length : 0), 0), stale_owner_days: stale.length, ...verdict }], label);
         assert.deepEqual((await staleRows(pool, schema)).map((row) => [row.owner_digest, row.day, row.cause]), stale, label);
         // The derived regime goes cold: every owner-day of the older kernel is dirty.
-        assert.deepEqual((await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, kernelId: 2,
+        assert.deepEqual((await store.readAnalyticsV2PriceDirtyOwnerDays(client, { schema, identity: { kernelId: 2, manifestVersion: 1 },
           ownerDigests: [OWNER_B] })).map((row) => [row.day, row.cause]),
         older.days.map(([, day]) => [day, "incompatible"]), label);
       } finally {
@@ -661,7 +672,7 @@ test("PG17: corrupt stored inputs and a proof that no longer matches the stored 
       const damaged = await snapshot(pool, schema);
       await assert.rejects(write(client, schema, stamp(2, CLASS_X), run), { code: "ANALYTICS_V2_PRICE_INPUTS_CORRUPT" });
       assert.deepEqual(await snapshot(pool, schema), damaged);
-      assert.equal(await count(pool, schema, "analytics_v2_kernel_transitions"), 0);
+      assert.equal(await count(pool, schema, "analytics_v2_price_transitions"), 0);
     } finally {
       client.release();
     }
@@ -763,13 +774,13 @@ test("PG17: the offline purge removes one owner's stale rows only through the do
     } finally {
       client.release();
     }
-    const table = quoted(schema, "analytics_v2_transition_stale");
+    const table = quoted(schema, "analytics_v2_price_transition_stale");
     const stale = async () => (await pool.query(`SELECT owner_digest, day::text AS day FROM ${table}
       ORDER BY owner_digest, day`)).rows.map((row) => [row.owner_digest, row.day]);
     const enabled = async () => (await pool.query(`SELECT tgname, tgenabled FROM pg_trigger
       WHERE tgrelid = $1::regclass AND NOT tgisinternal ORDER BY tgname`, [table])).rows
       .map((row) => [row.tgname, row.tgenabled]);
-    const triggers = [["analytics_v2_transition_stale_append_only", "O"], ["analytics_v2_transition_stale_no_truncate", "O"]];
+    const triggers = [["analytics_v2_price_transition_stale_append_only", "O"], ["analytics_v2_price_transition_stale_no_truncate", "O"]];
     const all = [[OWNER_A, D1], [OWNER_A, D2], [OWNER_B, D1]].sort((left, right) =>
       left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : left[1] < right[1] ? -1 : 1);
     assert.deepEqual(await stale(), all);
@@ -785,9 +796,9 @@ test("PG17: the offline purge removes one owner's stale rows only through the do
       const owner = await pool.connect();
       try {
         await owner.query("BEGIN");
-        await owner.query(`ALTER TABLE ${table} DISABLE TRIGGER analytics_v2_transition_stale_append_only`);
+        await owner.query(`ALTER TABLE ${table} DISABLE TRIGGER analytics_v2_price_transition_stale_append_only`);
         const deleted = await owner.query(`DELETE FROM ${table} WHERE owner_digest = $1`, [ownerDigest]);
-        await owner.query(`ALTER TABLE ${table} ENABLE TRIGGER analytics_v2_transition_stale_append_only`);
+        await owner.query(`ALTER TABLE ${table} ENABLE TRIGGER analytics_v2_price_transition_stale_append_only`);
         await owner.query(finish);
         return deleted.rowCount;
       } finally {

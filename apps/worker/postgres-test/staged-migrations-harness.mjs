@@ -137,8 +137,8 @@ export async function listStagedMigrations(role, {
 export async function stagedOrPromotedMigrationName(role, suffix) {
   assertRole(role);
   if (typeof suffix !== "string" || !/^_[a-z][a-z0-9_-]*\.sql$/u.test(suffix)) fail("STAGED_MIGRATION_SELECTION_INVALID");
-  const [staged, stock] = await Promise.all([listStagedMigrations(role), readPostgresMigrations({ role })]);
-  const found = [...staged, ...stock].filter(({ name }) => name.endsWith(suffix));
+  const [staged, stock, catalog] = await Promise.all([listStagedMigrations(role), readPostgresMigrations({ role }), readPostgresMigrations({ role, series: "catalog" })]);
+  const found = [...staged, ...stock, ...catalog].filter(({ name }) => name.endsWith(suffix));
   if (found.length !== 1) fail("STAGED_MIGRATION_SELECTION_INVALID");
   return found[0].name;
 }

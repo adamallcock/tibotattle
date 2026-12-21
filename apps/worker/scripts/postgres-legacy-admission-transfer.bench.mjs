@@ -5,7 +5,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import pg from "pg";
-import { applyPostgresMigrations } from "./postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "./postgres-migrations.mjs";
 import {
   POSTGRES_LEGACY_ADMISSION_TRANSFER_LAYOUT,
   createSyntheticLegacyAdmissionSource,
@@ -288,7 +288,7 @@ async function runProfile(pool, { rowCount, pageSize }) {
     targetCreated = true;
     await pool.query(`CREATE SCHEMA ${quote(controlSchema)}`);
     controlCreated = true;
-    await applyPostgresMigrations({ role: "primary", schema: targetSchema, pool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: targetSchema, pool });
     await seedTarget(pool, targetSchema, { rowCount, suffix, ...fixture });
 
     const measuredPool = instrumentPool(pool);

@@ -4,15 +4,18 @@
  * Build the audited Cloud Run host context. The host is a Node composition
  * root around the existing Worker handlers; it must never be built from the
  * dirty repository root. Only the host, Worker source, the vendored d43c8f92
- * analytics kernels, the analytics-refresh and saved-cohort reprice Jobs, the MP-2-lite maintenance
+ * analytics kernels, the analytics-refresh and saved-cohort reprice Jobs and
+ * their catalog bootstrap, the catalog store operator command, the read-only
+ * catalog shadow, the K-DETECT unseen-token probe and its
+ * scheduled Job, the MP-2-lite maintenance
  * Job and the production configuration it reads, the CR-6/CR-7 production
  * host composition, the route-family contract the admin route modules
  * import, canonical migrations,
  * migration runner, the shared runtime-grant policy and the production
  * migration Job, the test-only migration and activation commands, and the
  * reviewed workspace packages enter this context. The
- * migrations are the primary role only: the frozen ledger fragments stay in
- * the repository (owner action OA-4) and never enter an image.
+ * migrations include the primary role and its catalog series. Frozen ledger
+ * fragments stay in the repository (owner action OA-4) and never enter an image.
  */
 
 import { createHash } from "node:crypto";
@@ -42,6 +45,13 @@ const SECRET_PATH_PARTS = new Set([
 ]);
 const EXPECTED_PRIMARY_MIGRATION_COUNT = 78;
 const EXPECTED_PRIMARY_MIGRATION_TAIL = "0078_classification_link_lookup_indexes.sql";
+const EXPECTED_CATALOG_MIGRATIONS = Object.freeze([
+  "0001_analytics_v2_manifest_prices.sql",
+  "0002_analytics_v2_catalog_delta.sql",
+  "0003_catalog_manifest_anchor.sql",
+  "0004_catalog_recompute_queue.sql",
+  "0005_catalog_daily_guard.sql",
+]);
 const SKIPPED_DIRECTORY_NAMES = new Set([
   ".git",
   ".wrangler",
@@ -111,6 +121,15 @@ const BASE_ALLOWLIST = Object.freeze([
   Object.freeze({ source: "cloud-run/request-boundary.mjs", destination: "apps/worker/cloud-run/request-boundary.mjs" }),
   Object.freeze({ source: "cloud-run/analytics-refresh.mjs", destination: "apps/worker/cloud-run/analytics-refresh.mjs" }),
   Object.freeze({ source: "cloud-run/analytics-reprice.mjs", destination: "apps/worker/cloud-run/analytics-reprice.mjs" }),
+  // S-BIND: the analytics jobs' catalog bootstrap (pin read, bind, read-start
+  // recheck); the refresh and reprice entries import it statically.
+  Object.freeze({ source: "cloud-run/analytics-refresh-catalog.mjs", destination: "apps/worker/cloud-run/analytics-refresh-catalog.mjs" }),
+  // S-OPS B: the catalog store operator command (status, load, pin). Its
+  // facade is in src/; no unsigned catalog data file enters with it.
+  Object.freeze({ source: "cloud-run/catalog-manifest-ops.mjs", destination: "apps/worker/cloud-run/catalog-manifest-ops.mjs" }),
+  // S-OPS E1: the read-only catalog shadow (binds a stored candidate, writes
+  // nothing). Its report module is in src/; no catalog data file enters with it.
+  Object.freeze({ source: "cloud-run/analytics-catalog-shadow.mjs", destination: "apps/worker/cloud-run/analytics-catalog-shadow.mjs" }),
   // K-CORE-A: the refresh Job's read side (K-SPLIT), its compute Worker pool
   // and Worker entry (K-PAR), and the build-time kernel identity (K-STAMP).
   Object.freeze({ source: "cloud-run/analytics-refresh-read.mjs", destination: "apps/worker/cloud-run/analytics-refresh-read.mjs" }),
@@ -125,6 +144,10 @@ const BASE_ALLOWLIST = Object.freeze([
   Object.freeze({ source: "cloud-run/analytics-refresh-memory-profile.mjs", destination: "apps/worker/cloud-run/analytics-refresh-memory-profile.mjs" }),
   Object.freeze({ source: "cloud-run/analytics-kernel-closure.mjs", destination: "apps/worker/cloud-run/analytics-kernel-closure.mjs" }),
   Object.freeze({ source: "cloud-run/analytics-fast-pricer-binding.mjs", destination: "apps/worker/cloud-run/analytics-fast-pricer-binding.mjs" }),
+  // S-BIND: the analytics builds' catalog binding policy (plugin and
+  // post-build assertions); build.mjs and node-host-build.mjs import it and
+  // the kernel closure hashes it. Nothing at runtime imports it.
+  Object.freeze({ source: "cloud-run/analytics-catalog-binding.mjs", destination: "apps/worker/cloud-run/analytics-catalog-binding.mjs" }),
   // The MP-2-lite maintenance Job and the production configuration it reads.
   Object.freeze({ source: "cloud-run/postgres-maintenance-job.mjs", destination: "apps/worker/cloud-run/postgres-maintenance-job.mjs" }),
   Object.freeze({ source: "cloud-run/postgres-maintenance-job-contract.mjs", destination: "apps/worker/cloud-run/postgres-maintenance-job-contract.mjs" }),
@@ -147,12 +170,17 @@ const BASE_ALLOWLIST = Object.freeze([
   Object.freeze({ source: "cloud-run/ops-backup-audit-job.mjs", destination: "apps/worker/cloud-run/ops-backup-audit-job.mjs" }),
   Object.freeze({ source: "cloud-run/ops-probe-job.check.mjs", destination: "apps/worker/cloud-run/ops-probe-job.check.mjs" }),
   Object.freeze({ source: "cloud-run/ops-backup-horizon.mjs", destination: "apps/worker/cloud-run/ops-backup-horizon.mjs" }),
+  // S-OPS C: K-DETECT, the unseen-token probe and the Job that runs it against
+  // the pinned catalog (it reads the pin through src/; no catalog data file).
+  Object.freeze({ source: "cloud-run/unseen-token-probe.mjs", destination: "apps/worker/cloud-run/unseen-token-probe.mjs" }),
+  Object.freeze({ source: "cloud-run/unseen-token-probe-job.mjs", destination: "apps/worker/cloud-run/unseen-token-probe-job.mjs" }),
   Object.freeze({ source: "src", destination: "apps/worker/src" }),
   Object.freeze({ source: "catalog/manifest-0001.json", destination: "apps/worker/catalog/manifest-0001.json" }),
   // The d43c8f92 analytics kernels and their vendored packages; the
   // analytics-refresh entry and the community-daily route bundle them.
   Object.freeze({ source: "vendor", destination: "apps/worker/vendor" }),
   Object.freeze({ source: "postgres/migrations/primary", destination: "apps/worker/postgres/migrations/primary" }),
+  Object.freeze({ source: "postgres/catalog-migrations/primary", destination: "apps/worker/postgres/catalog-migrations/primary" }),
   Object.freeze({ source: "scripts/postgres-migrations.mjs", destination: "apps/worker/scripts/postgres-migrations.mjs" }),
   Object.freeze({ source: "scripts/cloud-run-build-context.mjs", destination: "apps/worker/scripts/cloud-run-build-context.mjs" }),
   Object.freeze({ source: "../../packages/accounting", destination: "packages/accounting" }),
@@ -308,11 +336,18 @@ async function validateSource(assets) {
   const primaryPaths = files.filter((file) =>
     file.destination.startsWith("apps/worker/postgres/migrations/primary/"),
   );
-  // Nothing else under postgres/ (the frozen ledger fragments included)
-  // may enter the image.
+  const catalogPaths = files.filter((file) =>
+    file.destination.startsWith("apps/worker/postgres/catalog-migrations/primary/"),
+  );
+  if (catalogPaths.length !== EXPECTED_CATALOG_MIGRATIONS.length || !EXPECTED_CATALOG_MIGRATIONS.every((name) =>
+    catalogPaths.some((file) => file.destination === `apps/worker/postgres/catalog-migrations/primary/${name}`))) {
+    fail("CLOUD_RUN_CONTEXT_CATALOG_MIGRATION_SET_UNEXPECTED");
+  }
+  // No other PostgreSQL files may enter the image.
   const otherPostgresPaths = files.filter((file) =>
     file.destination.startsWith("apps/worker/postgres/")
-      && !file.destination.startsWith("apps/worker/postgres/migrations/primary/"),
+      && !file.destination.startsWith("apps/worker/postgres/migrations/primary/")
+      && !file.destination.startsWith("apps/worker/postgres/catalog-migrations/primary/"),
   );
   if (primaryPaths.length !== primary.length || otherPostgresPaths.length !== 0) {
     fail("CLOUD_RUN_CONTEXT_MIGRATION_PATH_SET_UNEXPECTED");

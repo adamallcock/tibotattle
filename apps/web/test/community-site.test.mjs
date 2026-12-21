@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
+import { publicAllowanceFixture } from "./fixtures/public-allowance.js";
 
 import {
+  COMMUNITY_DAILY_CACHE_SCHEMA_IDENTITY,
   COMMUNITY_DAILY_READ_SCHEMA_VERSION,
   COMMUNITY_DAILY_WINDOW_DAYS,
   COMMUNITY_SNAPSHOT_SCHEMA_VERSION,
@@ -66,8 +68,8 @@ class FakeElement {
     this.children.push(...nodes);
   }
 
-  replaceChildren() {
-    this.children = [];
+  replaceChildren(...nodes) {
+    this.children = nodes;
   }
 
   setAttribute(name, value) {
@@ -2498,6 +2500,20 @@ test("source-count labels and overlap disclosure render in every public language
   }
 });
 
+test("the catalog network disclosure names its destination, sharing independence and offline use in every locale", async () => {
+  const privacy = await readFile(PRIVACY_HTML, "utf8");
+  const key = "privacy.network.catalog";
+  assert.ok(privacy.includes(`data-i18n="${key}">${translate(key, {}, "en-US")}</p>`));
+  for (const [locale, sharing, offline] of [
+    ["en-US", "even with sharing off", "works offline"],
+    ["zh-Hans", "即使已关闭共享", "可离线使用"],
+    ["es", "desactivado el envío", "sin conexión"],
+  ]) {
+    const copy = translate(key, {}, locale);
+    for (const term of ["tibotattle.com", "IP", sharing, offline]) assert.ok(copy.includes(term), locale);
+  }
+});
+
 test("public sample privacy paragraphs have explicit translations and retain the legacy snapshot boundary", async () => {
   const privacy = await readFile(PRIVACY_HTML, "utf8");
   for (const key of ["community.privacy.heading", "community.privacy.sample", "community.privacy.smallSample", "community.privacy.publicationRules"]) {
@@ -3153,4 +3169,193 @@ test("community findings precede app examples and closing steps lead to the down
   assert.match(html, /class="model-performance" data-speeds-demo/u);
   assert.ok(html.indexOf('id="how-it-works"') < html.indexOf('<section class="tour-cta">'));
   assert.match(html, /src="\.\/feature-value\.png" width="988" height="1007"/u);
+});
+
+test("verified catalog pricing and correction disclosures survive cache without repricing", () => {
+  const current = { manifestVersion: 5, manifestDigest: "a".repeat(64), publishedAt: "2026-08-01T00:00:00Z",
+    catalogVersion: "reviewed-5", registrySha256: "b".repeat(64), pricingMethodVersion: "server-api-price-equivalent-v0.6" };
+  const prior = { ...current, manifestVersion: 4, manifestDigest: "c".repeat(64),
+    catalogVersion: "reviewed-4", registrySha256: "d".repeat(64) };
+  const spend = descriptor => ({
+    basis: "reported_usage_event_time_api_price_equivalent_v1", currency: "USD", knownCostUsd: 2,
+    coverage: "complete", usageEvents: 120, fullyPricedUsageEvents: 120, partiallyPricedUsageEvents: 0,
+    unpricedUsageEvents: 0, pricingMethodVersion: descriptor.pricingMethodVersion,
+    registrySha256: descriptor.registrySha256,
+  });
+  const payload = publishedDailySeries({ catalogPricing: current,
+    publishedCatalogPricing: [{ ...prior, days: ["2026-08-06"] }],
+    catalogDisclosures: [{ day: "2026-08-07", manifestVersion: 5, reportSha256: "e".repeat(64),
+      kind: "historical_catalog_correction", recordedAt: "2026-08-08T01:00:00.000Z" }],
+    days: [publishedDailyDay("2026-08-06", 1, { payload: { apiEquivalentSpend: spend(prior) } }),
+      publishedDailyDay("2026-08-07", 2, { payload: { apiEquivalentSpend: spend(current) } })],
+  });
+  const normalized = normalizeCommunityDailySeries(payload);
+  assert.deepEqual(normalized.catalogPricing, current);
+  assert.deepEqual(normalized.publishedCatalogPricing, payload.publishedCatalogPricing);
+  const documentRef = fakeDocument(), container = documentRef.createElement("div");
+  renderCommunityDailySeries({ documentRef, container, payload });
+  assert.match(container.text, /A catalog review corrected the estimate for Aug 7, 2026/u);
+  assert.doesNotMatch(container.text, /Repricing pending/u);
+  assert.match(container.text, /Some published estimates use earlier pricing/u);
+  assert.match(container.text, /\$4/u);
+  const cached = projectCommunityDailyPayloadForCache(payload);
+  assert.deepEqual(normalizeCommunityDailySeries(cached, { retained: true }), normalized);
+  assert.deepEqual(payload.days[0].payload.apiEquivalentSpend, spend(prior));
+  for (const mutate of [
+    p => { p.catalogPricing.manifestDigest = "invalid"; },
+    p => { p.catalogPricing.manifestVersion = 1; },
+    p => { p.catalogPricing.publishedAt = "2026-02-30T00:00:00Z"; },
+    p => { p.publishedCatalogPricing[0].manifestVersion = 1; },
+    p => { p.publishedCatalogPricing[0].manifestVersion = p.catalogPricing.manifestVersion; },
+    p => { p.publishedCatalogPricing[0].days = ["2026-08-07"]; },
+    p => { p.publishedCatalogPricing[0].days.push("2026-08-06"); },
+  ]) {
+    const bad = structuredClone(payload); mutate(bad);
+    const normalizedBad = normalizeCommunityDailySeries(bad);
+    assert.ok(normalizedBad.catalogPricing === null || normalizedBad.publishedCatalogPricing === null);
+    const stored = projectCommunityDailyPayloadForCache(bad);
+    assert.deepEqual(normalizeCommunityDailySeries(stored, { retained: true }), normalizedBad);
+  }
+});
+
+test("a compiled rollback keeps its price identity alongside signed historical heads", () => {
+  const compiled = { registrySha256: "b".repeat(64), pricingMethodVersion: "server-api-price-equivalent-v0.6" };
+  const prior = { manifestVersion: 4, manifestDigest: "a".repeat(64), publishedAt: "2026-08-01T00:00:00Z",
+    catalogVersion: "reviewed-4", registrySha256: "d".repeat(64), pricingMethodVersion: compiled.pricingMethodVersion };
+  const spend = descriptor => ({ basis: "reported_usage_event_time_api_price_equivalent_v1", currency: "USD",
+    knownCostUsd: 2, coverage: "complete", usageEvents: 120, fullyPricedUsageEvents: 120,
+    partiallyPricedUsageEvents: 0, unpricedUsageEvents: 0, pricingMethodVersion: descriptor.pricingMethodVersion,
+    registrySha256: descriptor.registrySha256 });
+  const payload = publishedDailySeries({ compiledCatalogPricing: compiled,
+    publishedCatalogPricing: [{ ...prior, days: ["2026-08-06"] }],
+    days: [publishedDailyDay("2026-08-06", 1, { payload: { apiEquivalentSpend: spend(prior) } }),
+      publishedDailyDay("2026-08-07", 2, { payload: { apiEquivalentSpend: spend(compiled) } })] });
+  const normalized = normalizeCommunityDailySeries(payload);
+  assert.deepEqual(normalized.compiledCatalogPricing, compiled);
+  assert.deepEqual(normalizeCommunityDailySeries(projectCommunityDailyPayloadForCache(payload), { retained: true }), normalized);
+  const documentRef = fakeDocument(), container = documentRef.createElement("div");
+  renderCommunityDailySeries({ documentRef, container, payload });
+  assert.match(container.text, /Some published estimates use earlier pricing/u);
+  assert.match(container.text, /\$4/u);
+  const complete = publishedDailySeries({ compiledCatalogPricing: compiled,
+    days: payload.days.slice(1) });
+  for (const response of [complete, projectCommunityDailyPayloadForCache(complete)]) {
+    const done = documentRef.createElement("div");
+    renderCommunityDailySeries({ documentRef, container: done, payload: response });
+    assert.match(done.text, /\$2/u);
+    assert.doesNotMatch(done.text, /earlier pricing|unrecognized pricing|Repricing pending/u);
+  }
+  // Re-advancing has the inverse mix: compiled heads stay historical
+  // until replay publishes their replacements under the signed catalog.
+  const compiledGroup = { manifestVersion: 1, ...compiled, days: ["2026-08-07"] };
+  const resumed = { ...payload, catalogPricing: prior, publishedCatalogPricing: [compiledGroup] };
+  delete resumed.compiledCatalogPricing;
+  const conflicting = { ...resumed, compiledCatalogPricing: compiled };
+  assert.equal(normalizeCommunityDailySeries(conflicting).state, "unsupported_schema");
+  assert.equal(projectCommunityDailyPayloadForCache(conflicting), null);
+  const active = normalizeCommunityDailySeries(resumed);
+  assert.deepEqual(active.publishedCatalogPricing, [compiledGroup]);
+  assert.deepEqual(normalizeCommunityDailySeries(projectCommunityDailyPayloadForCache(resumed), { retained: true }), active);
+  const nextView = documentRef.createElement("div");
+  renderCommunityDailySeries({ documentRef, container: nextView, payload: resumed });
+  assert.match(nextView.text, /Some published estimates use earlier pricing/u);
+  assert.match(nextView.text, /\$4/u);
+  for (const bad of [
+    { ...resumed, catalogPricing: null },
+    { ...resumed, publishedCatalogPricing: [{ ...compiledGroup, manifestDigest: "b".repeat(64) }] },
+    { ...resumed, publishedCatalogPricing: [{ ...compiledGroup, days: ["2026-08-06"] }] },
+    { ...resumed, publishedCatalogPricing: [compiledGroup, compiledGroup] },
+    { ...resumed, publishedCatalogPricing: [{ ...compiledGroup, manifestVersion: 2 }] },
+  ]) {
+    assert.equal(normalizeCommunityDailySeries(bad).publishedCatalogPricing, null);
+    assert.equal(normalizeCommunityDailySeries(projectCommunityDailyPayloadForCache(bad), { retained: true }).publishedCatalogPricing, null);
+  }
+  for (const invalid of [{ ...compiled, registrySha256: "invalid" }, { ...compiled, extra: true }, null]) {
+    const bad = { ...payload, compiledCatalogPricing: invalid };
+    assert.equal(normalizeCommunityDailySeries(bad).compiledCatalogPricing, null);
+    assert.equal(normalizeCommunityDailySeries(projectCommunityDailyPayloadForCache(bad), { retained: true }).compiledCatalogPricing, null);
+  }
+});
+
+
+test("compiled rollback corrections are disclosed, cached, and bounded to the published contract", () => {
+  const disclosure = { day: "2026-08-07", manifestVersion: 1, reportSha256: "e".repeat(64),
+    kind: "historical_catalog_correction", recordedAt: "2026-08-08T01:00:00.000Z" };
+  const payload = publishedDailySeries({ catalogDisclosures: [disclosure] });
+  const normalized = normalizeCommunityDailySeries(payload);
+  assert.deepEqual(normalized.catalogDisclosures, [disclosure]);
+  const cached = projectCommunityDailyPayloadForCache(payload);
+  assert.deepEqual(normalizeCommunityDailySeries(cached, { retained: true }), normalized);
+  const documentRef = fakeDocument(), container = documentRef.createElement("div");
+  renderCommunityDailySeries({ documentRef, container, payload });
+  assert.match(container.text, /A catalog review corrected/u);
+  renderCommunityDailySeries({ documentRef, container, payload: cached });
+  assert.match(container.text, /A catalog review corrected/u);
+  const hero = documentRef.createElement("div");
+  renderCommunityDailySeries({ documentRef, container, payload, summaryContainer: hero });
+  assert.match(hero.text, /A catalog review corrected the estimate for Aug 7, 2026/u);
+  const multiple = { ...payload,
+    catalogDisclosures: [{ ...disclosure, day: "2026-08-06" }, disclosure],
+  };
+  renderCommunityDailySeries({ documentRef, container, payload: multiple, summaryContainer: hero });
+  assert.match(hero.text, /A catalog review corrected estimates for 2 days/u);
+  assert.doesNotMatch(hero.text, /the estimate for Aug 7/u);
+  assert.deepEqual(hero.children.map(child => child.className), ["snapshot-quality-grid", "catalog-pricing-note"]);
+  renderCommunityDailySeries({ documentRef, container, payload: publishedDailySeries(), summaryContainer: hero });
+  assert.deepEqual(hero.children.map(child => child.className), ["snapshot-quality-grid"]);
+  renderCommunityDailySeries({ documentRef, container, payload: null, summaryContainer: hero });
+  assert.equal(hero.text, "", "do not leave a previous price or correction visible without a valid series");
+  assert.ok(COMMUNITY_DAILY_CACHE_SCHEMA_IDENTITY.split("|").includes("catalog-pricing-and-corrections-v2"));
+  for (const disclosures of [
+    null, {}, [{ ...disclosure, manifestVersion: 0 }], [{ ...disclosure, manifestVersion: 2147483648 }],
+    [{ ...disclosure, manifestVersion: 1.5 }], [{ ...disclosure, reportSha256: "bad" }],
+    [{ ...disclosure, kind: "other" }], [{ ...disclosure, extra: true }],
+    [{ ...disclosure, day: "2026-08-05" }], [disclosure, disclosure],
+    [{ ...disclosure, recordedAt: "2026-02-30T01:00:00.000Z" }],
+    [{ ...disclosure, recordedAt: "2026-08-08" }],
+  ]) {
+    const invalid = { ...payload, catalogDisclosures: disclosures };
+    assert.deepEqual(normalizeCommunityDailySeries(invalid), { state: "unsupported_schema", days: [] });
+    assert.deepEqual(normalizeCommunityDailySeries(invalid, { retained: true }), { state: "unsupported_schema", days: [] });
+    assert.equal(projectCommunityDailyPayloadForCache(invalid), null);
+    renderCommunityDailySeries({ documentRef, container, payload: invalid });
+    assert.doesNotMatch(container.text, /A catalog review corrected/u);
+  }
+});
+
+test("current public roster replaces the compiled roster and preserves pinned and fitted cards", () => {
+  const nowMs = Date.parse("2026-09-07T12:00:00.000Z");
+  const payload = publicAllowanceFixture(nowMs);
+  const breakdown = payload.allowanceBreakdowns;
+  Object.assign(breakdown, {
+    schemaVersion: "community-allowance-breakdowns-v1.5",
+    basis: "seven_day_codex_pro20x_equivalent_personal_plans_trailing_30d_promax25",
+    normalization: "pro_x1_prolite_x4_promax_x0_8_plus_x20",
+    modelBasis: "seven_day_codex_pro20x_equivalent_per_model_composition_promax25",
+    modelConfig: [
+      { id: "gpt-6-sol", label: "GPT-6 Sol", family: "sol", order: 0 },
+      { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", family: "sol", order: 1 },
+      { id: "gpt-future-codex", label: "Future Codex", family: "future", order: 2 },
+      { id: "gpt-future-no-fit", label: "Future without a fit", family: "future", order: 3 },
+    ],
+  });
+  breakdown.days.at(-1).models.push(["gpt-future-codex", 1234, 2]);
+  for (const [index, day] of breakdown.days.entries()) {
+    const { centralUsd, participantCount, fitCount, band80Usd } = payload.days[index].payload.allowance;
+    day.combined = { centralUsd, participantCount, fitCount, band80Usd };
+    day.byPlanType.promax = structuredClone(day.byPlanType.pro);
+  }
+  const normalized = normalizeCommunityDailySeries(payload, { nowMs });
+  assert.equal(normalized.breakdowns.modelMetadata, "applied");
+  const chart = buildCommunityAllowanceChartModel(normalized, { view: "models" });
+  assert.deepEqual(chart.cardSeries.map(card => card.key), ["gpt-6-sol", "gpt-6.1-sol", "gpt-future-codex"]);
+  assert.equal(chart.cardSeries[1].latest, null);
+  assert.deepEqual(chart.legendSeries.map(item => item.key), ["gpt-6-sol", "gpt-future-codex"]);
+  const cached = projectCommunityDailyPayloadForCache(payload, { nowMs });
+  const restored = normalizeCommunityDailySeries(cached, { nowMs, retained: true });
+  assert.deepEqual(buildCommunityAllowanceChartModel(restored, { view: "models" }).cardSeries, chart.cardSeries);
+  const documentRef = fakeDocument(), container = documentRef.createElement("div");
+  assert.equal(renderCommunityAllowanceSection({ documentRef, container, payload, view: "models", nowMs }), "published");
+  assert.match(container.text, /Future Codex/u);
+  assert.doesNotMatch(container.text, /GPT-6 Astra|GPT-5\.6 Luna|Future without a fit/u);
 });

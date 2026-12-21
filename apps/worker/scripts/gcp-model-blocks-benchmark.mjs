@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { Worker } from "node:worker_threads";
 import { deserialize, serialize } from "node:v8";
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { catalogBindingProductionDefines } from "../cloud-run/analytics-catalog-binding.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
 import { analyticsRefreshSerializationBound } from "../cloud-run/analytics-refresh-worker.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -86,7 +87,8 @@ parentPort!.once("message", async ({serialized}) => {
     },
   };
   await build({ entryPoints: { entry, worker: workerEntry }, bundle: true, platform: "node", format: "esm", target: "node22",
-    outdir: temp, outExtension: { ".js": ".mjs" }, plugins: [memoTimingPlugin, ...cloudRunBuildPlugins(root)], mainFields: ["module", "main"], logLevel: "silent" });
+    outdir: temp, outExtension: { ".js": ".mjs" }, plugins: [memoTimingPlugin, ...analyticsKernelBuildPlugins(root)],
+    define: { ...catalogBindingProductionDefines() }, mainFields: ["module", "main"], logLevel: "silent" });
   const { computeAnalyticsV2Owner, partitionModelDates, modelBlockPayload } = await import(pathToFileURL(join(temp, "entry.mjs")));
   globalThis.__modelBlockMemo = { d1AttributionMs: 0, d1AttributionRows: 0, d1PriceMs: 0, d1PriceRows: 0 };
   let prepared;

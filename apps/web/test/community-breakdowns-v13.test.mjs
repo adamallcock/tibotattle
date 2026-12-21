@@ -361,3 +361,29 @@ test("v1.4 refuses a missing wrapper, crossed claims or missing four-plan eviden
     assert.equal(normalized.days.length, payload.days.length);
   }
 });
+
+test("four-plan publications chart only the reviewed roster and retain genuine new model evidence", () => {
+  const payload = v14();
+  const newId = "gpt-future-codex";
+  const healthcare = "gpt-6.3-astra-healthcare";
+  payload.allowanceBreakdowns.modelConfig = [
+    { id: newId, label: "GPT Future Codex", family: "generic", order: 0 },
+    { id: healthcare, label: "GPT-6.3 Astra Healthcare", family: "astra", order: 1 },
+    { id: "gpt-6.2-astra-law", label: "GPT-6.2 Astra for Law", family: "astra", order: 2 },
+    { id: "gpt-future-no-fit", label: "Future without a fit", family: "generic", order: 3 },
+  ];
+  withTuples(payload, [[newId, 4321, 2], [healthcare, 2345, 2]]);
+  const normalized = series(payload);
+  assert.equal(normalized.breakdowns.modelMetadata, "applied");
+  assert.deepEqual(modelsChart(payload).legendSeries.map(item => item.key), [newId, healthcare]);
+  assert.deepEqual(modelsChart(payload).cardSeries.map(item => item.key), [newId, healthcare],
+    "unlisted defaults and published, unestimated restricted or new models stay off the page");
+  assert.deepEqual(modelsChart(payload).legendSeries.map(item => item.label), ["GPT Future Codex", "GPT-6.3 Astra Healthcare"]);
+  const cached = projectCommunityDailyPayloadForCache(payload, { nowMs: NOW });
+  assert.deepEqual(normalizeCommunityDailySeries(cached, { nowMs: NOW, retained: true }).breakdowns, normalized.breakdowns);
+  const rejected = v14();
+  rejected.allowanceBreakdowns.modelConfig.push({ id: "gpt-5.3-codex-spark", label: "Spark", family: "generic", order: 2 });
+  assert.equal(series(rejected).breakdowns.modelMetadata, "rejected");
+  const legacy = v13([{ id: healthcare, label: "Healthcare", family: "astra", order: 0 }]);
+  assert.equal(series(legacy).breakdowns.modelMetadata, "rejected", "frozen v1.3 exclusions remain unchanged");
+});

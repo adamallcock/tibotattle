@@ -283,10 +283,37 @@ function validModelCompositionDay(
     && projectAdminModelHistoryDay(value) !== null;
 }
 
+/** A verified catalog's allowance identities. Only reviewed Codex rows enter this view. */
+export interface BoundAllowanceCatalog {
+  readonly version: string;
+  readonly models: readonly { readonly modelId: string; readonly label: string;
+    readonly allowanceTrack: string; readonly pricingStatus: string }[];
+}
+
+/** Validate a new catalog's compact day without extending the frozen history reader.
+ * The shared reader still validates all count fields and the exact day envelope.
+ * New tuples must be primary models in the verified catalog, with the same
+ * bounds and uniqueness rules as the shared reader. */
+function validBoundModelCompositionDay(value: unknown, catalog: BoundAllowanceCatalog): boolean {
+  const day = record(value);
+  if (day === null || day.catalogVersion !== catalog.version || !Array.isArray(day.values)) return false;
+  const allowed = new Set(catalog.models.filter((model) => model.allowanceTrack === "primary").map((model) => model.modelId));
+  if (day.values.length > allowed.size || !validCount(day.fittedParticipantCount)) return false;
+  const seen = new Set<string>();
+  for (const tuple of day.values) {
+    if (!Array.isArray(tuple) || tuple.length !== 3 || typeof tuple[0] !== "string" || !allowed.has(tuple[0])
+        || seen.has(tuple[0]) || typeof tuple[1] !== "number" || !Number.isFinite(tuple[1]) || tuple[1] <= 0
+        || !validCount(tuple[2]) || tuple[2] < 1 || tuple[2] > day.fittedParticipantCount) return false;
+    seen.add(tuple[0]);
+  }
+  return projectAdminModelHistoryDay({ ...day, catalogVersion: ADMIN_MODEL_HISTORY_CATALOG_VERSION, values: [] }) !== null;
+}
+
 function validAdminCommunityAllowanceModels(
   value: unknown,
   latestAllowedDay: string,
   expectedBasis: string,
+  boundCatalog?: BoundAllowanceCatalog,
 ): boolean {
   const models = record(value);
   if (models === null || !exactKeys(models, [
@@ -299,8 +326,9 @@ function validAdminCommunityAllowanceModels(
     return false;
   }
   if (!Array.isArray(models.modelConfig)) return false;
-  const expectedModels = reviewedModelConfig(models.modelConfig.length);
+  const expectedModels = boundCatalog?.models ?? reviewedModelConfig(models.modelConfig.length);
   if (expectedModels === null) return false;
+  if (models.modelConfig.length !== expectedModels.length) return false;
   const september23Catalog = expectedModels === SEPTEMBER23_ADMIN_MODEL_CONFIG;
   for (const [index, expected] of expectedModels.entries()) {
     const model = record(models.modelConfig[index]);
@@ -308,7 +336,7 @@ function validAdminCommunityAllowanceModels(
         || !exactKeys(model, ["modelId", "label", "allowanceTrack", "pricingStatus"])
         || model.modelId !== expected.modelId
         || typeof model.label !== "string" || model.label.length < 1 || model.label.length > 80
-        || (september23Catalog && model.label !== expected.label)
+        || ((september23Catalog || boundCatalog !== undefined) && model.label !== expected.label)
         || model.allowanceTrack !== expected.allowanceTrack
         || model.pricingStatus !== expected.pricingStatus) {
       return false;
@@ -320,15 +348,19 @@ function validAdminCommunityAllowanceModels(
   }
   let previousDay = "";
   for (const candidate of models.days) {
-    if (!validModelCompositionDay(candidate)) return false;
-    // A retained header cannot claim coverage from a newer catalog, even
-    // when the newer day's sparse values omit the appended models.
-    const dayConfig = MODEL_CONFIG_BY_CATALOG.get(candidate.catalogVersion);
-    if (dayConfig === undefined || dayConfig.length > expectedModels.length) return false;
-    if (candidate.day <= previousDay || candidate.day > latestAllowedDay) {
+    const candidateRecord = record(candidate);
+    if (boundCatalog !== undefined && candidateRecord?.catalogVersion === boundCatalog.version) {
+      if (!validBoundModelCompositionDay(candidate, boundCatalog)) return false;
+    } else {
+      if (!validModelCompositionDay(candidate)) return false;
+      const dayConfig = MODEL_CONFIG_BY_CATALOG.get(candidate.catalogVersion);
+      if (dayConfig === undefined || dayConfig.length > expectedModels.length) return false;
+    }
+    if (candidateRecord === null || !validDay(candidateRecord.day)
+      || candidateRecord.day <= previousDay || candidateRecord.day > latestAllowedDay) {
       return false;
     }
-    previousDay = candidate.day;
+    previousDay = candidateRecord.day;
   }
   return true;
 }
@@ -341,6 +373,14 @@ export function validCachedAdminCommunityAllowancePreview(
   nowEpoch: number,
 ): value is AdminCommunityAllowancePreview {
   return validAdminCommunityAllowancePreviewFor(CURRENT_PREVIEW_CONTRACT, value, storedGeneratedAt, nowEpoch);
+}
+
+/** Validate a current preview against a verified bound catalog. Retained
+ * preview schemas continue to use their frozen readers. */
+export function validBoundAdminCommunityAllowancePreview(
+  value: unknown, storedGeneratedAt: string, nowEpoch: number, catalog: BoundAllowanceCatalog,
+): value is AdminCommunityAllowancePreview {
+  return validAdminCommunityAllowancePreviewFor(CURRENT_PREVIEW_CONTRACT, value, storedGeneratedAt, nowEpoch, catalog);
 }
 
 /** The frozen retained Pro 10x (v0.4) contract only, for reading stored
@@ -360,6 +400,7 @@ function validAdminCommunityAllowancePreviewFor(
   value: unknown,
   storedGeneratedAt: string,
   nowEpoch: number,
+  boundCatalog?: BoundAllowanceCatalog,
 ): boolean {
   if (!Number.isFinite(nowEpoch)) return false;
   const preview = record(value);
@@ -491,7 +532,7 @@ function validAdminCommunityAllowancePreviewFor(
   const latestCombined = record(latest?.combined);
   return latestCombined !== null
     && latestCombined.participantCount === eligible
-    && validAdminCommunityAllowanceModels(preview.models, preview.to as string, contract.modelsBasis);
+    && validAdminCommunityAllowanceModels(preview.models, preview.to as string, contract.modelsBasis, boundCatalog);
 }
 
 function summarizeFits(

@@ -34,6 +34,10 @@
       "accountId": "tibotattle-verifier",
       "projectRoles": [],
       "tokenCreators": ["user:adamallcock@gmail.com"]
+    },
+    "catalogOperator": {
+      "accountId": "tibotattle-catalog-ops",
+      "projectRoles": ["roles/cloudsql.client", "roles/cloudsql.instanceUser"]
     }
   },
   "customRole": {
@@ -87,6 +91,10 @@
     },
     "maintenance": {
       "name": "tibotattle-maintenance",
+      "maxConnections": 2
+    },
+    "catalog-operator": {
+      "name": "tibotattle-catalog-operator",
       "maxConnections": 2
     }
   },

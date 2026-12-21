@@ -25,6 +25,13 @@
  * the Worker's Allow value (POST, or GET, POST for day manifests). The
  * `routeModules` stay for a seam that answers that 405 itself.
  *
+ * Classification catalog (S-ORIGIN F4, Phase K). An optional
+ * `classificationCatalog` adapter ({ catalogedCodexModelIds() }) reaches
+ * every v1.1 domain this composition creates, so a domain activation may
+ * admit a classification-correction-v2 link for a Codex model the pinned
+ * catalog manifest names. The host builds the adapter over the origin catalog
+ * binding (S12b); without one each domain is exactly v1's, as before.
+ *
  * Contributions (lead hand-off). The envelope registration goes to
  * createContributionEnvelopeRegistry next to v1.2 with ownsReceipt: true (the
  * handler resolves its claim itself). Its transport needs the
@@ -75,6 +82,7 @@ const ADAPTER_EXPORTS = Object.freeze({
  *   sourceNamespace: string,
  *   envelopePublicJwk: string,
  *   envelopePrivateJwk: string,
+ *   classificationCatalog?: { catalogedCodexModelIds: () => ReadonlySet<string> },
  * }} options
  */
 export function createTelemetryV11OriginIntake(options) {
@@ -100,6 +108,11 @@ export function createTelemetryV11OriginIntake(options) {
   }
   if (options.clock !== undefined && typeof options.clock !== "function") {
     throw routeConfigurationError(route, "clock must be a function");
+  }
+  const classificationCatalog = options.classificationCatalog;
+  if (classificationCatalog !== undefined && (classificationCatalog === null || typeof classificationCatalog !== "object"
+      || typeof classificationCatalog.catalogedCodexModelIds !== "function")) {
+    throw routeConfigurationError(route, "classificationCatalog.catalogedCodexModelIds must be a function");
   }
   const device = {
     primaryPool, schema, maxRequestBytes, requestContext,
@@ -129,7 +142,9 @@ export function createTelemetryV11OriginIntake(options) {
     readDayChunkVector: live.readPostgresTelemetryV11DayChunkVector,
     readDayCandidates: live.readPostgresTelemetryV11DayCandidates,
   });
-  const domain = { ...device, createDomain: live.createPostgresTelemetryV11Domain };
+  const createDomain = classificationCatalog === undefined ? live.createPostgresTelemetryV11Domain
+    : (pool, domainOptions) => live.createPostgresTelemetryV11Domain(pool, { ...domainOptions, classificationCatalog });
+  const domain = { ...device, createDomain };
   const predecessor = createTelemetryV11DomainPredecessorRouteModule(domain);
   const activate = createTelemetryV11DomainActivateRouteModule(domain);
   const envelopeRegistration = createTelemetryV11ContributionEnvelope({

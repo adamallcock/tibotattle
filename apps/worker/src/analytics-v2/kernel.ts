@@ -10,10 +10,15 @@
  *   it to a registry entry and refuses ANALYTICS_V2_KERNEL_UNREGISTERED when
  *   none matches.
  * - manifest_version (int) names the configuration the kernels priced and
- *   classified with. 1 is the compiled baseline: the catalog and price
- *   registry vendored at productionCommit. It is never 0 or unknown. Until
- *   manifest-bound kernels exist (KM-4, the first change after cutover),
- *   every run is manifest version 1.
+ *   classified with (coordinator D2; S-PRICE D-S8). It is never 0 or
+ *   unknown. 1 is the compiled baseline: the catalog and price registry
+ *   vendored at productionCommit, the kernel's own; it never names
+ *   catalog_manifests version 1. A version m >= 2 is catalog_manifests
+ *   version m, bound by the process. (kernel_id, manifest_version) is the
+ *   run's price identity; the store reads the digest and compat registry of
+ *   m >= 2 from the stored envelope at write time. The stamp carries only the
+ *   version: the bound digest travels in the write's catalog guard.
+ *   analyticsV2RunStamp is the one stamp constructor.
  * - The compatibility class of a run is the compute closure, the method and
  *   the resource configuration that decides which owners and days are
  *   refused (memory model and budget, output model, day backstops). It is
@@ -75,6 +80,8 @@ export const ANALYTICS_V2_KERNEL_REGISTRY_VERSION = "analytics-v2-kernel-registr
 export const ANALYTICS_V2_COMPATIBILITY_METHOD = "analytics-v2-compatibility-v1" as const;
 /** PostgreSQL smallint: the kernel id column's range. */
 export const ANALYTICS_V2_MAX_KERNEL_ID = 32_767;
+/** PostgreSQL integer: the manifest_version column's range (validRunStamp's bound). */
+const MAX_MANIFEST_VERSION = 2_147_483_647;
 /** W1E: the pricing class's digest method (analyticsV2PricingClass). */
 export const ANALYTICS_V2_PRICING_CLASS_METHOD = "analytics-v2-pricing-class-v1" as const;
 
@@ -268,15 +275,49 @@ export function resolveAnalyticsV2Kernel(identity: AnalyticsV2KernelIdentity | n
   return entry;
 }
 
+/** The catalog argument of a stamp: exactly { manifestVersion }, an integer 1..2^31-1. */
+function stampManifestVersion(catalog: unknown): number {
+  const value = catalog as Record<string, unknown> | null;
+  if (value === null || typeof value !== "object" || Array.isArray(value)
+      || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+      || Object.keys(value).join(",") !== "manifestVersion") {
+    registryFail();
+  }
+  const manifestVersion = value!.manifestVersion;
+  if (!Number.isSafeInteger(manifestVersion) || (manifestVersion as number) < ANALYTICS_V2_MANIFEST_BASELINE_VERSION
+      || (manifestVersion as number) > MAX_MANIFEST_VERSION) {
+    registryFail();
+  }
+  return manifestVersion as number;
+}
+
+/**
+ * The run stamp for kernel `kernel` priced with catalog version
+ * `catalog.manifestVersion` (1 = compiled with the kernel; m >= 2 =
+ * catalog_manifests.version m), with the bundle's compute class when it
+ * stated one (K-PERCARD). The only stamp constructor for refresh, reprice,
+ * shadow and origin callers (S-PRICE D-S11). For version 1 the result is
+ * byte-identical to analyticsV2BaselineRunStamp(kernel, computeSha256).
+ * `catalog` is closed: exactly { manifestVersion }, an integer 1..2^31-1.
+ * The stamp names no digest or registry; validRunStamp (store-run.ts)
+ * accepts every stamp this makes. A malformed argument is refused
+ * ANALYTICS_V2_KERNEL_REGISTRY_INVALID, as a malformed compute class is.
+ */
+export function analyticsV2RunStamp(kernel: AnalyticsV2KernelEntry, catalog: { readonly manifestVersion: number },
+  computeSha256: string | null = null): AnalyticsV2RunStamp {
+  if (computeSha256 !== null && (typeof computeSha256 !== "string" || !SHA256.test(computeSha256))) registryFail();
+  const manifestVersion = stampManifestVersion(catalog);
+  return Object.freeze({ kernel: validAnalyticsV2KernelEntry(kernel), manifestVersion,
+    ...(computeSha256 === null ? {} : { computeSha256 }) });
+}
+
 /**
  * The stamp of a run on the compiled baseline (manifest version 1), with the
  * bundle's compute class when it stated one (K-PERCARD).
  */
 export function analyticsV2BaselineRunStamp(kernel: AnalyticsV2KernelEntry,
   computeSha256: string | null = null): AnalyticsV2RunStamp {
-  if (computeSha256 !== null && (typeof computeSha256 !== "string" || !SHA256.test(computeSha256))) registryFail();
-  return Object.freeze({ kernel: validAnalyticsV2KernelEntry(kernel), manifestVersion: ANALYTICS_V2_MANIFEST_BASELINE_VERSION,
-    ...(computeSha256 === null ? {} : { computeSha256 }) });
+  return analyticsV2RunStamp(kernel, { manifestVersion: ANALYTICS_V2_MANIFEST_BASELINE_VERSION }, computeSha256);
 }
 
 /**

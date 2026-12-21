@@ -1,3 +1,4 @@
+import { POSTGRES_RUNTIME_MIGRATIONS } from "../src/postgres-runtime-schema.ts";
 import {
   TELEMETRY_V12_CONTRIBUTION_SCHEMA_VERSION,
   TELEMETRY_V12_ENVELOPE_SCHEMA_VERSION,
@@ -244,15 +245,21 @@ async function readStorageReceipt(pool, schema, expected) {
 }
 
 /**
- * The one migration manifest the test routes admit: the primary receipts of
- * the image (manifest v2). A manifest that still carries a second role is
- * refused, so a stale composition cannot pass a ledger expectation through.
+ * The primary and catalog histories belong to the same schema. A ledger or
+ * another unrecognized role is refused. readSchemaReceipt checks the catalog
+ * against the image's generated receipt alongside the primary history.
  */
 function validatedExpectedManifest(expectedMigrations) {
   if (expectedMigrations === null || typeof expectedMigrations !== "object"
-      || Object.keys(expectedMigrations).join(",") !== "primary") {
+      || Object.keys(expectedMigrations).join(",") !== "primary,catalog") {
     configurationError("POSTGRES_TEST_PRIMARY_MIGRATION_RECEIPT_INVALID");
   }
+  const catalog = validateExpectedMigrations(expectedMigrations.catalog, "catalog");
+  if (catalog.length !== POSTGRES_RUNTIME_MIGRATIONS.catalog.length
+      || catalog.some((entry, index) => {
+        const expected = POSTGRES_RUNTIME_MIGRATIONS.catalog[index];
+        return entry.version !== expected.version || entry.name !== expected.name || entry.sha256 !== expected.sha256;
+      })) configurationError("POSTGRES_TEST_CATALOG_MIGRATION_RECEIPT_INVALID");
   return validateExpectedMigrations(expectedMigrations.primary, "primary");
 }
 

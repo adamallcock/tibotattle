@@ -456,8 +456,13 @@ manifest.
   extracts only the verdict.
 - These names are vocabulary, not account IDs (root `AGENTS.md`;
   [decision record](../../../../docs/decisions/2026-10-02-catalog-vocabulary-plain-text.md)).
-  The probe still has no manifest job (D-OPS4), so the policy stays
-  deferred with `PRODUCER_NOT_IN_MANIFEST:unseen-token-probe`.
+  The source job compares against the verified catalog pin, or the compiled
+  catalog when the pin selects the compiled baseline. Plans, speeds and tiers
+  retain the compiled wire vocabulary. A failed pin read emits a closed error
+  and no verdict. The local CLI compares against the compiled catalog.
+- The job definition specifies a proposed daily cadence. Deployment and
+  scheduling require separate authorization. Check the deployed job and
+  trigger before treating this policy as operational.
 
 ## unseen-tokens-silent
 

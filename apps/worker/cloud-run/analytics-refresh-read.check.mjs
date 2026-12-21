@@ -258,6 +258,20 @@ test("default wiring: concurrent pre-compute reads give the inline inputs; a str
   }
 });
 
+test("catalog recompute days join the journal queue without duplicating days", async () => {
+  const state = { cursor: null, carriedBlockedDays: ["2026-09-29"], publishedDays: [],
+    appliedExclusionsSha256: "0".repeat(64), cacheFloorDay: null };
+  const options = { pool: {}, schema: "s", nowMs: Date.parse("2026-10-01T12:00:00Z"), state,
+    resources: { readChunkOccurrences: 4 } };
+  const pipeline = stubPipeline([]);
+  const inputs = await pipeline.read({ ...options, catalogDays: ["2026-09-28", "2026-09-29"] });
+  assert.deepEqual(inputs.queuedDays, ["2026-09-28", "2026-09-29"]);
+  for (const catalogDays of [null, ["bad"], ["2026-09-28", "2026-09-28"]]) {
+    await assert.rejects(pipeline.read({ ...options, catalogDays }),
+      refused("ANALYTICS_V2_REFRESH_QUEUE_CAPACITY_EXCEEDED"));
+  }
+});
+
 test("shared read slots: at most `size` works at once across callers, first come first served, freed on failure", async () => {
   const slots = analyticsRefreshSlots(2);
   let running = 0;

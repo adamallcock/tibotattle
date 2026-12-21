@@ -66,7 +66,7 @@ import {
   ANALYTICS_V2_Q1_CURRENT_CONTRACT,
   loadQ1CurrentContract,
 } from "../scripts/analytics-v2-parity-current-contract.mjs";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { buildEdgeBundle, readCompatibility } from "../scripts/edge-e2e/edge-bundle.mjs";
 import {
   EDGE_E2E_ADMIN_ORIGIN,
@@ -303,7 +303,7 @@ async function freePort() {
 
 /** A migrated rehearsal schema with the state the intake specs seed (no deletion ledger: D4, SIMP-4). */
 async function seedSchema(base, m, schema) {
-  await applyPostgresMigrations({ role: "primary", schema, pool: base });
+  await applyCurrentPostgresMigrations({ role: "primary", schema, pool: base });
   const t = (name) => `"${schema}"."${name}"`;
   const now = new Date().toISOString();
   await base.query(`UPDATE ${t("collection_controls")}

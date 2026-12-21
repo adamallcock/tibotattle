@@ -9,7 +9,9 @@ import test, { after } from "node:test";
 import { Worker } from "node:worker_threads";
 import { createWorkerProfileCoordinator } from "../cloud-run/analytics-refresh-worker-profile.mjs";
 import { createAnalyticsRefreshOwnerPool } from "../cloud-run/analytics-refresh-pool.mjs";
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { catalogBindingProductionDefines } from "../cloud-run/analytics-catalog-binding.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { ANALYTICS_COMPILED_CATALOG_TRANSFER } from "../cloud-run/analytics-refresh-catalog.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TEMP = await realpath(await mkdtemp(join(tmpdir(), "tibotattle-worker-profile-proof-")));
@@ -28,7 +30,9 @@ export function proofInput() {
 `);
 await build({ entryPoints: { proof: entry, "analytics-refresh-worker": join(ROOT, "cloud-run/analytics-refresh-worker.mjs") },
   bundle: true, platform: "node", format: "esm", target: "node22", outdir: TEMP, outExtension: { ".js": ".mjs" },
-  plugins: cloudRunBuildPlugins(ROOT), external: ["pg"], mainFields: ["module", "main"], logLevel: "silent" });
+  // The analytics bundles' plugins and production define (S-BIND), as the Worker entry ships.
+  plugins: analyticsKernelBuildPlugins(ROOT), define: { ...catalogBindingProductionDefines() }, external: ["pg"],
+  mainFields: ["module", "main"], logLevel: "silent" });
 const { computeAnalyticsV2, proofInput, ANALYTICS_V2_DEFAULT_RESOURCES } = await import(pathToFileURL(join(TEMP, "proof.mjs")));
 const MIB = 1048576;
 const input = proofInput();
@@ -39,6 +43,8 @@ const inline = clean(await computeAnalyticsV2({ ...input, emissionSequenceDigest
 async function run(workers, size, extra = {}) {
   const pool = createAnalyticsRefreshOwnerPool({ workers, memoryBudgetBytes: ANALYTICS_V2_DEFAULT_RESOURCES.memoryBudgetBytes,
     poolBytes: 8192 * MIB, modelBlockSize: size, modelFanOut: "all",
+    // S-BIND: the compiled transfer an unbundled main thread hands its Workers; each binds it first.
+    catalog: ANALYTICS_COMPILED_CATALOG_TRANSFER,
     workerUrl: pathToFileURL(join(TEMP, "analytics-refresh-worker.mjs")), ...extra });
   let sequence;
   try {

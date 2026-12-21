@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations, renderPostgresSearchPath } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations, applyPostgresMigrations, renderPostgresSearchPath } from "../scripts/postgres-migrations.mjs";
 
 /*
  * PostgreSQL 17 qualification for the MP-2-lite lifecycle and
@@ -173,7 +173,7 @@ async function withSchema(body, { pins = false } = {}) {
   const schema = `c_maint_lp_${randomBytes(6).toString("hex")}`;
   await pool.query(`CREATE SCHEMA ${quoted(schema)}`);
   try {
-    const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+    const applied = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
     assert.equal(applied.applied, POSTGRES_RUNTIME_MIGRATIONS.primary.length,
       "the promoted chain is the image manifest the pass expects");
     const pinned = pins ? await applyResiduePins(pool, schema) : null;

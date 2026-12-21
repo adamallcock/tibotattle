@@ -134,6 +134,7 @@ test("PG17 the runtime role executes the owner-journal functions only through th
     for (const [migrationRole, schema] of [["primary", primary]]) {
       await migrator.query(`CREATE SCHEMA "${schema}"`);
       await applyPostgresMigrations({ role: migrationRole, schema, pool: migrator });
+      await applyPostgresMigrations({ role: migrationRole, series: "catalog", schema, pool: migrator });
     }
     await migrator.query(`INSERT INTO "${primary}".participants (id, owner_kind, access_token_id, access_token_hash,
         recovery_token_id, recovery_token_hash, state, consent_version, consented_at, created_at)
@@ -156,6 +157,65 @@ test("PG17 the runtime role executes the owner-journal functions only through th
 
     // After: the routine, run by the migrator, grants exactly the runtime
     // functions and reads them back.
+    await grantAndVerifyTestRuntimePrivileges(migrator, "primary", primary);
+    const controls = ["catalog_manifests", "catalog_cards", "catalog_card_retractions", "catalog_pin_events",
+      "catalog_recompute_days", "catalog_public_disclosures"];
+    for (const table of controls) {
+      const relation = '"' + primary + '"."' + table + '"';
+      await asRuntime(superuser, "SELECT count(*) FROM " + relation);
+      await assert.rejects(asRuntime(superuser, "DELETE FROM " + relation + " WHERE false"), insufficientPrivilege, table);
+      await assert.rejects(asRuntime(superuser, "INSERT INTO " + relation + " DEFAULT VALUES"), insufficientPrivilege, table);
+      const posture = await migrator.query("SELECT has_any_column_privilege($1, $2, 'INSERT,UPDATE,REFERENCES') AS can_write",
+        [TEST_MIGRATIONS_RUNTIME_IAM_USER, primary + "." + table]);
+      assert.equal(posture.rows[0].can_write, false, table);
+    }
+    for (const table of ["catalog_manifests", "catalog_pin_events"]) {
+      await asRuntime(superuser, 'LOCK TABLE "' + primary + '"."' + table + '" IN SHARE MODE');
+    }
+    for (const [table, column] of [["catalog_cards", "card_no"], ["catalog_pin_events", "event_no"]]) {
+      const sequence = (await migrator.query("SELECT pg_get_serial_sequence($1, $2) AS name", [primary + "." + table, column])).rows[0].name;
+      assert.equal(typeof sequence, "string");
+      await assert.rejects(asRuntime(superuser, "SELECT nextval($1::regclass)", [sequence]), insufficientPrivilege, table);
+      await assert.rejects(asRuntime(superuser, "SELECT setval($1::regclass, 1)", [sequence]), insufficientPrivilege, table);
+    }
+    for (const table of ["catalog_recompute_attempts", "catalog_recompute_completions", "catalog_recompute_equivalences"]) {
+      const privileges = await migrator.query("SELECT has_table_privilege($1, $2, 'INSERT') AS can_insert, has_table_privilege($1, $2, 'UPDATE') AS can_update, has_table_privilege($1, $2, 'DELETE') AS can_delete",
+        [TEST_MIGRATIONS_RUNTIME_IAM_USER, primary + "." + table]);
+      assert.deepEqual(privileges.rows[0], { can_insert: true, can_update: true, can_delete: true }, table);
+    }
+    // Effective privileges inherited from PUBLIC survive direct revocations.
+    for (const [grant, revoke] of [
+      ['GRANT UPDATE (reason) ON "' + primary + '".catalog_pin_events TO PUBLIC',
+        'REVOKE UPDATE (reason) ON "' + primary + '".catalog_pin_events FROM PUBLIC'],
+      ['GRANT USAGE ON SEQUENCE "' + primary + '".catalog_pin_events_event_no_seq TO PUBLIC',
+        'REVOKE USAGE ON SEQUENCE "' + primary + '".catalog_pin_events_event_no_seq FROM PUBLIC'],
+      ['GRANT MAINTAIN ON TABLE "' + primary + '".catalog_cards TO PUBLIC',
+        'REVOKE MAINTAIN ON TABLE "' + primary + '".catalog_cards FROM PUBLIC'],
+    ]) {
+      await migrator.query(grant);
+      try {
+        await assert.rejects(grantAndVerifyTestRuntimePrivileges(migrator, "primary", primary),
+          isCode("POSTGRES_TEST_MIGRATIONS_PRIMARY_RUNTIME_PRIVILEGES_INVALID"), grant);
+      } finally {
+        await migrator.query(revoke);
+      }
+    }
+    // An inherited role grant is equally effective and must also fail closed.
+    const inherited = "runtime_grants_inherited_" + tag;
+    await admin.query('CREATE ROLE "' + inherited + '" NOLOGIN');
+    created.roles.push(inherited);
+    await admin.query('GRANT "' + inherited + '" TO ' + RUNTIME + ' WITH INHERIT TRUE');
+    try {
+      await migrator.query('GRANT UPDATE (reason) ON "' + primary + '".catalog_pin_events TO "' + inherited + '"');
+      try {
+        await assert.rejects(grantAndVerifyTestRuntimePrivileges(migrator, "primary", primary),
+          isCode("POSTGRES_TEST_MIGRATIONS_PRIMARY_RUNTIME_PRIVILEGES_INVALID"));
+      } finally {
+        await migrator.query('REVOKE UPDATE (reason) ON "' + primary + '".catalog_pin_events FROM "' + inherited + '"');
+      }
+    } finally {
+      await admin.query('REVOKE "' + inherited + '" FROM ' + RUNTIME);
+    }
     await grantAndVerifyTestRuntimePrivileges(migrator, "primary", primary);
     await assert.rejects(grantAndVerifyTestRuntimePrivileges(migrator, "ledger", primary),
       (error) => error?.code === "POSTGRES_TEST_MIGRATIONS_ROLE_INVALID", "the retired ledger role is refused");

@@ -5,8 +5,9 @@ import { decodeTypedTelemetryId, encodeTypedTelemetryId } from "./typed-telemetr
 import { telemetryV11LegacyProjection } from "./telemetry-v11-compatibility";
 import { telemetryV12AnalyticalProjection } from "./telemetry-v12-compatibility";
 import {
-  POSTGRES_CLASSIFICATION_CORRECTION_METHOD, PostgresClassificationCorrectionError,
-  preparePostgresClassificationCorrection, type PostgresClassificationFormat, type PostgresClassificationStream,
+  POSTGRES_CLASSIFICATION_CORRECTION_METHOD, POSTGRES_CLASSIFICATION_CORRECTION_METHODS, PostgresClassificationCorrectionError,
+  preparePostgresClassificationCorrection, type PostgresClassificationCorrectionMethod,
+  type PostgresClassificationFormat, type PostgresClassificationStream,
 } from "./postgres-classification-correction";
 import { readPostgresClassificationRecords, readPostgresClassificationHeaderProofs, type PostgresClassificationHeader, type PostgresClassificationRecord } from "./postgres-classification-records";
 
@@ -21,6 +22,15 @@ export function hex(value: unknown): string {
   return [...value].map(v => v.toString(16).padStart(2, "0")).join("");
 }
 export function number(value: unknown): number { const result=Number(value); if(!Number.isSafeInteger(result)) fail(); return result; }
+/** Every method a stored link may carry (the 0912/0080 CHECK set). Each link
+ * re-proves under its own stored method; no reader asks whether v1 would have
+ * refused a v2 link, because that would tie stored links to a list that grows. */
+function storedMethod(value: unknown): PostgresClassificationCorrectionMethod {
+  if (!(POSTGRES_CLASSIFICATION_CORRECTION_METHODS as readonly unknown[]).includes(value)) fail();
+  return value as PostgresClassificationCorrectionMethod;
+}
+/** Server-controlled literals only (the closed method set), for the link predicate. */
+const STORED_METHODS_SQL = `(${POSTGRES_CLASSIFICATION_CORRECTION_METHODS.map(method => `'${method}'`).join(",")})`;
 
 export interface LinkRow {
   id:string;method_version:string;kind:string;participant_id:string;device_id:string;owner_digest:Uint8Array;
@@ -53,7 +63,7 @@ function acceptedLinkSql(s:string,allowPending:string):string{
 }
 
 function linkTuple(row:LinkRow):readonly unknown[]{
-  return [POSTGRES_CLASSIFICATION_CORRECTION_METHOD,row.kind,row.participant_id,row.device_id,hex(row.owner_digest),
+  return [storedMethod(row.method_version),row.kind,row.participant_id,row.device_id,hex(row.owner_digest),
     row.stream,decodeOccurrence(row.occurrence_id),number(row.observed_at_ms),row.before_format,row.after_format,
     row.before_namespace,row.after_namespace,row.before_chunk_id,row.after_chunk_id,row.before_manifest_id,row.after_manifest_id,
     row.before_chunk_digest,row.after_chunk_digest,row.before_manifest_digest,row.after_manifest_digest,
@@ -86,7 +96,8 @@ export async function readLinks(client:PostgresClient,s:string,participantId:str
     if(rows.length!==ids.length || output.length+rows.length>MAX_VARIANT_LINKS) fail();
     const parsers = { before: new Map<LinkRow,string|null>(), after: new Map<LinkRow,string|null>() };
     for(const row of rows){
-      if(row.method_version!==POSTGRES_CLASSIFICATION_CORRECTION_METHOD||row.participant_id!==participantId||row.stream!==stream) fail();
+      if(row.participant_id!==participantId||row.stream!==stream) fail();
+      storedMethod(row.method_version);
     }
     for(const format of [10,11,12] as const){
       const beforeRows=rows.filter(row=>row.before_format===format),afterRows=rows.filter(row=>row.after_format===format);
@@ -117,7 +128,7 @@ export async function readLinks(client:PostgresClient,s:string,participantId:str
     for(const row of rows){
       const proof=await preparePostgresClassificationCorrection({beforeFormat:row.before_format,afterFormat:row.after_format,stream,
         beforeParserVersion:parsers.before.get(row) ?? null,afterParserVersion:parsers.after.get(row) ?? null,
-        beforeRecordJson:row.before_record_json,afterRecordJson:row.after_record_json});
+        beforeRecordJson:row.before_record_json,afterRecordJson:row.after_record_json,method:storedMethod(row.method_version)});
       if(!proof||proof.kind!==row.kind||proof.beforeDigest!==hex(row.before_digest)||proof.afterDigest!==hex(row.after_digest)
         ||proof.invariantDigest!==hex(row.invariant_digest)||proof.beforeRecordJson!==row.before_record_json
         ||proof.afterRecordJson!==row.after_record_json||await sha256Hex(canonicalTelemetryV11Json(linkTuple(row)))!==hex(row.link_digest)) fail();
@@ -194,13 +205,13 @@ export function postgresClassificationLinkPredicate(s: string, beforeId: string,
       JOIN ${t(s,"telemetry_classification_correction_links")} link
         ON link.before_format=${beforeFormat} AND link.before_namespace=${namespace}
        AND link.before_digest=classification_original.canonical_digest AND link.device_id=${device} AND link.occurrence_id=classification_original.occurrence_id
-       AND link.method_version='${POSTGRES_CLASSIFICATION_CORRECTION_METHOD}'
+       AND link.method_version IN ${STORED_METHODS_SQL}
       WHERE classification_original.id=${beforeId} AND ${accepted}
     UNION ALL SELECT link.after_format,link.after_namespace,link.after_digest,link.device_id,link.stream,link.occurrence_id,path.depth+1
       FROM classification_path path JOIN ${t(s,"telemetry_classification_correction_links")} link
         ON link.before_format=path.after_format AND link.before_namespace=path.after_namespace AND link.before_digest=path.after_digest
        AND link.device_id=path.device_id AND link.stream=path.stream AND link.occurrence_id=path.occurrence_id
-       AND link.method_version='${POSTGRES_CLASSIFICATION_CORRECTION_METHOD}'
+       AND link.method_version IN ${STORED_METHODS_SQL}
       WHERE path.depth<2 AND ${accepted})
     SELECT 1 FROM classification_path path JOIN ${t(s,afterTable)} classification_successor ON classification_successor.id=${afterId}
       ${afterScope} WHERE path.after_format=${afterFormat} AND path.after_digest=classification_successor.canonical_digest

@@ -37,6 +37,7 @@ let errors;
 let routeRegistry;
 let runtimeSchema;
 let registry;
+let compiledCatalogSnapshot;
 
 before(async () => {
   vite = await createServer({
@@ -56,6 +57,8 @@ before(async () => {
     vite.ssrLoadModule("/src/postgres-runtime-schema.ts"),
     vite.ssrLoadModule("/cloud-run/postgres-production-registry.mjs"),
   ]);
+  ({ COMPILED_ORIGIN_CATALOG_SNAPSHOT: compiledCatalogSnapshot } =
+    await vite.ssrLoadModule("/src/analytics-v2/origin-catalog.ts"));
 });
 
 after(async () => {
@@ -193,6 +196,10 @@ function dependencies({ factory } = {}) {
     calls,
     pools,
     dependencies: {
+      // Offline composition tests exercise the binding lifecycle without a database.
+      createOriginCatalogBinding() {
+        return { async start() {}, snapshot: () => compiledCatalogSnapshot, requestRefresh() {}, close() {} };
+      },
       createConnector() {
         calls.push("connector");
         return { close() { calls.push("connector-closed"); } };
@@ -370,6 +377,30 @@ test("HOST_MODE production composes from CR-3: three primary pools, the producti
   } finally {
     for (const pool of runtime.pools) await pool.end();
   }
+});
+
+test("catalog binding starts on the data pool and closes when startup is refused", async () => {
+  const seams = dependencies();
+  const events = [];
+  seams.dependencies.createOriginCatalogBinding = ({ pool, channel }) => {
+    assert.equal(pool, seams.pools[0]);
+    assert.equal(channel, "production");
+    return {
+      snapshot: () => compiledCatalogSnapshot,
+      requestRefresh() {},
+      async start({ deadlineMs }) {
+        assert.ok(Number.isSafeInteger(deadlineMs) && deadlineMs > 0);
+        events.push("start");
+        throw Object.assign(new Error("synthetic"), { code: "SYNTHETIC_CATALOG_START" });
+      },
+      close() { events.push("close"); },
+    };
+  };
+  await assert.rejects(() => host.createPostgresProductionRuntime({
+    processEnv: productionEnv(), hostMode: "production", dependencies: seams.dependencies,
+  }));
+  assert.deepEqual(events, ["start", "close"]);
+  assert.ok(seams.calls.includes("pool-end:tibotattle-origin-data"));
 });
 
 test("OD-CR-3 'refuse' stays available to a caller that passes it: the admin host is the unported 503", async () => {

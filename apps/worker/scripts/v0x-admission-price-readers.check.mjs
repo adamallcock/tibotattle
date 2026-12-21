@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -18,8 +18,19 @@ import {
   serverIdentifiers, SHIPPED_ALLOWANCE, shippedReaders, shippedSlack, shippedViolations, UNATTRIBUTED, VERBATIM_TRANSFER_DECLARATION,
   WORKER_ROOT, wildcardLines,
 } from "./v0x-admission-price-readers.mjs";
+import { ANALYTICS_KERNEL_ENTRY_NAMES } from "../cloud-run/node-host-build.mjs";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "v0x-admission-price-readers.mjs");
+/**
+ * What a synthetic tree needs for its analytics pass (S-BIND): the catalog
+ * binding plugin ties the binder's asserted Fast multiplier to the vendored
+ * subscription-speed.js literal at setup, so a tree with an analytics entry
+ * carries both lines.
+ */
+const ANALYTICS_TREE_FILES = Object.freeze({
+  "vendor/analytics-d43c8f92/packages/accounting/src/subscription-speed.js": "export const FAST_MODE_ASSUMED_MULTIPLIER = 2;\n",
+  "src/analytics-v2/catalog-binding.ts": "export const ANALYTICS_V2_CATALOG_ASSERTED_FAST_MODE_MULTIPLIER = 2;\n",
+});
 const ADMISSION = "src/postgres-legacy-contribution-admission.ts";
 const sorted = (values) => [...values].sort();
 
@@ -169,8 +180,19 @@ test("the reach proof: the origin's import graph into the D1 readers equals the 
   assert.deepEqual(origin["src/analytics-v2/public-allowance-breakdowns-v15.ts"],
     ["src/admin-community-allowance.ts", "src/community-allowance.ts"]);
   assert.deepEqual(origin["cloud-run/server.mjs"], ["cloud-run/postgres-production-host.mjs", "src/analytics-v2/community-daily-route.ts"]);
+  // S-ORIGIN Phase A: the host composes the catalog binding, and the view it reads imports only the compiled
+  // preview validator's model config and the compiled current roster (the reviewed 2026-10-11 edges).
+  assert.deepEqual(origin["src/analytics-v2/origin-catalog.ts"],
+    ["src/admin-community-allowance.ts", "src/analytics-v2/public-model-metadata-current.ts"]);
+  // These two additional paths use only the shared preview byte limit.
+  for (const file of ["src/analytics-v2/community-daily-route.ts", "src/postgres-admin-allowance-preview.ts"]) {
+    const source = await readFile(join(WORKER_ROOT, file), "utf8");
+    const imports = [...source.matchAll(/import\s*\{([^}]+)\}\s*from\s*["'][^"']*\/admin-community-allowance["']/gu)];
+    assert.deepEqual(imports.map((match) => match[1].trim()), ["PREVIEW_CACHE_JSON_LIMIT_BYTES"], file);
+  }
   assert.deepEqual(origin["cloud-run/postgres-production-host.mjs"], ["cloud-run/routes/admin-console.mjs",
-    "src/analytics-v2/community-daily-route.ts", "src/postgres-community-daily.ts", "src/postgres-legacy-contribution-admission.ts"]);
+    "src/analytics-v2/community-daily-route.ts", "src/analytics-v2/origin-catalog-binding.ts", "src/postgres-community-daily.ts",
+    "src/postgres-legacy-contribution-admission.ts"]);
   // D-CRB: the origin no longer bundles the Worker's index.ts, so it is in no reach.
   assert.equal(Object.hasOwn(origin, "src/index.ts"), false);
   assert.ok(Object.keys(origin).length >= 10,
@@ -239,6 +261,7 @@ test("negative: the reach is read from real esbuild output, so a new importer of
     "src/index.ts": 'import { stats } from "./repo.ts";\nimport { Client } from "pg";\nexport const handle = [stats, Client];\n',
     "src/repo.ts": 'export const stats = "SELECT id FROM telemetry_records";\nexport const helper = 1;\n',
     "src/other.ts": "export const other = 1;\n",
+    ...ANALYTICS_TREE_FILES,
   };
   const write = async (files) => {
     for (const [file, text] of Object.entries(files)) {
@@ -355,6 +378,91 @@ test("build.mjs entry parsing refuses a layout it cannot read completely instead
     { code: "V0X_BUILD_ENTRIES_UNPARSEABLE" });
   assert.throws(() => parseBuildEntries(importing, { "./closure.mjs": sibling.replace("CLOUD_RUN_ROOT, \"worker.mjs\"", "elsewhere, \"worker.mjs\"") }),
     { code: "V0X_BUILD_ENTRIES_UNPARSEABLE" });
+});
+
+test("a second entryPoints block in build.mjs is unparseable: its builds come from the one literal block", async () => {
+  const real = await readFile(join(WORKER_ROOT, "cloud-run", "build.mjs"), "utf8");
+  assert.equal([...real.matchAll(/entryPoints\s*:\s*\{/gu)].length, 1, "the real build.mjs holds one literal block");
+  const source = [
+    'const ENTRY = resolve(ROOT, "server.mjs");',
+    "const options = {",
+    "  entryPoints: {",
+    "    server: ENTRY,",
+    "  },",
+    '  external: ["pg"],',
+    "};",
+  ].join("\n");
+  assert.deepEqual(parseBuildEntries(source).entries, [{ name: "server", file: "server.mjs" }]);
+  // A second block naming only declared constants would otherwise parse, and the scan would bundle only the first.
+  for (const second of ["const again = { entryPoints: { server: ENTRY } };", "const again = { entryPoints :{ server: ENTRY } };"]) {
+    assert.throws(() => parseBuildEntries(`${source}\n${second}\n`), { code: "V0X_BUILD_ENTRIES_UNPARSEABLE" }, second);
+  }
+});
+
+test("an analytics entry is scanned with the catalog binding plugin; a service entry without it", async () => {
+  const substitute = "src/analytics-v2/catalog-bound-price-registry.ts";
+  const vendored = "vendor/analytics-d43c8f92/packages/accounting/src/price-registry.js";
+  // The real path: the binding plugin compares esbuild's (resolved) importer paths with the tree's root.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "v0x-partition-")));
+  try {
+    const files = {
+      "cloud-run/build.mjs": [
+        'const ENTRY = resolve(ROOT, "server.mjs");',
+        'const REFRESH_ENTRY = resolve(ROOT, "analytics-refresh.mjs");',
+        "const options = {",
+        "  entryPoints: {",
+        "    server: ENTRY,",
+        '    "analytics-refresh": REFRESH_ENTRY,',
+        "  },",
+        '  external: ["pg"],',
+        "};",
+        "",
+      ].join("\n"),
+      "cloud-run/server.mjs": 'import { cards } from "../vendor/analytics-d43c8f92/packages/accounting/index.js";\nconsole.log(cards);\n',
+      "cloud-run/analytics-refresh.mjs": 'import { cards } from "../vendor/analytics-d43c8f92/packages/accounting/index.js";\nconsole.log(cards);\n',
+      // A reviewed rebind edge: the accounting barrel's import of the price registry.
+      "vendor/analytics-d43c8f92/packages/accounting/index.js": 'export { APP_OFFICIAL_PRICE_CARDS as cards } from "./src/price-registry.js";\n',
+      [vendored]: 'export const APP_OFFICIAL_PRICE_CARDS = ["vendored"];\n',
+      [substitute]: 'export const APP_OFFICIAL_PRICE_CARDS = ["bound"];\n',
+      ...ANALYTICS_TREE_FILES,
+    };
+    for (const [file, text] of Object.entries(files)) {
+      await mkdir(dirname(join(root, file)), { recursive: true });
+      await writeFile(join(root, file), text);
+    }
+    const toSubstitute = await shippedReaders(root, loadEsbuild(), [substitute]);
+    assert.deepEqual(Object.fromEntries(toSubstitute.passByFile), { "analytics-refresh.mjs": "analytics", "server.mjs": "service" });
+    assert.deepEqual(toSubstitute.reachByFile.get("analytics-refresh.mjs"), {
+      "cloud-run/analytics-refresh.mjs": ["vendor/analytics-d43c8f92/packages/accounting/index.js"],
+      [substitute]: [],
+      "vendor/analytics-d43c8f92/packages/accounting/index.js": [substitute],
+    }, "the analytics pass rebinds the barrel's edge to the substitute");
+    assert.deepEqual(toSubstitute.reachByFile.get("server.mjs"), {}, "the service pass never reaches the substitute");
+    const toVendored = await shippedReaders(root, loadEsbuild(), [vendored]);
+    assert.deepEqual(toVendored.reachByFile.get("analytics-refresh.mjs"), {}, "the analytics pass leaves no edge to the vendored module");
+    assert.deepEqual(toVendored.reachByFile.get("server.mjs"), {
+      "cloud-run/server.mjs": ["vendor/analytics-d43c8f92/packages/accounting/index.js"],
+      [vendored]: [],
+      "vendor/analytics-d43c8f92/packages/accounting/index.js": [vendored],
+    }, "the service pass keeps the vendored module");
+    // Without the analytics tree's tie the analytics pass cannot be built at all: it fails closed, never unscanned.
+    await rm(join(root, "src", "analytics-v2", "catalog-binding.ts"));
+    await assert.rejects(shippedReaders(root, loadEsbuild(), [substitute]), /CATALOG_BINDING_ASSERTION_DRIFT/u);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+  // The real tree: the analytics entries (the refresh Job, its Worker, the reprice Job, A-OPS-7, the
+  // catalog operator command that imports the refresh's helpers, and the catalog shadow, S-OPS E1, which
+  // binds its candidate as the refresh would) are the analytics pass, and only they reach a substitute.
+  const real = await shippedReaders(WORKER_ROOT, loadEsbuild(), [substitute]);
+  const analytics = ANALYTICS_KERNEL_ENTRY_NAMES.map((name) => `${name}.mjs`);
+  assert.deepEqual(analytics, ["analytics-refresh.mjs", "analytics-refresh-worker.mjs", "analytics-reprice.mjs",
+    "catalog-manifest-ops.mjs", "analytics-catalog-shadow.mjs"]);
+  for (const [name, pass] of real.passByFile) {
+    assert.equal(pass, analytics.includes(name) ? "analytics" : "service", name);
+    assert.equal(Object.hasOwn(real.reachByFile.get(name), substitute), analytics.includes(name), name);
+  }
+  assert.deepEqual([...real.passByFile.values()].filter((pass) => pass === "analytics").length, analytics.length);
 });
 
 test("mentions are classified: INSERT lists and UPDATE assignments write, a frozen quoted list is inventory, every other use reads", () => {
@@ -664,6 +772,7 @@ test("negative: the bundle proof sees a reader that real esbuild output ships, a
       "src/clean.ts": 'export const sql = "SELECT id FROM telemetry_records";\n',
       "src/reader.ts": 'export const read = "SELECT server_cost_nanousd FROM telemetry_records";\n',
       "src/mixed.ts": 'export const used = 1;\nexport const unused = "SELECT server_cost_nanousd FROM telemetry_records";\n',
+      ...ANALYTICS_TREE_FILES,
     };
     for (const [file, text] of Object.entries(files)) {
       await mkdir(dirname(join(root, file)), { recursive: true });
@@ -711,6 +820,6 @@ test("the command line lists the readers and exits 0 on the real tree", () => {
   assert.equal(listed.status, 0, listed.stderr);
   assert.match(listed.stdout, /^admission +\d+ +src\/postgres-legacy-contribution-admission\.ts +\[\d+ write\] \d+ column\(s\)$/mu);
   assert.match(listed.stdout, /^ships analytics-refresh\.mjs: none$/mu);
-  assert.match(listed.stdout, /^reach server\.mjs: 19 module\(s\), 36 import\(s\) lead to src\/quota-analysis\.ts, src\/telemetry-repository\.ts$/mu);
+  assert.match(listed.stdout, /^reach server\.mjs: 23 module\(s\), 48 import\(s\) lead to src\/quota-analysis\.ts, src\/telemetry-repository\.ts$/mu);
   assert.match(listed.stdout, /^ships server\.mjs: .*src\/postgres-legacy-contribution-admission\.ts/mu);
 });

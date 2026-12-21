@@ -28,6 +28,15 @@ pre-staged by this runbook before the window),
 [GCP brake and incidents](./gcp-brake-and-incidents.md), and the
 [infrastructure desired state](../../apps/worker/cloud-run/infra/README.md).
 
+## Manual catalog operator
+
+Both targets include the migration, analytics refresh, maintenance and manual
+catalog operator jobs. The catalog operator Job is included in rollout image updates, execution
+quiescence checks and image readback. Rollout never executes it. Any Cloud
+Scheduler trigger targeting it blocks preflight, migration and rollout even
+when paused. Use the [hosted catalog runbook](2026-12-21-hosted-catalog-activation.md)
+for separately authorized manual operations and database grants.
+
 ## Status and claim boundary
 
 - **Basis.** The fast-path line `claude/gcp-fastpath-final` at `c80f99b9` and
@@ -84,7 +93,7 @@ What follows from the decision:
 | Identity-link rotation (production) | Operator | `node scripts/gcp-identity-link-pin-check.mjs --environment=production --pin-file=<sealed D1 pin> --rotation-file=<identity-rotation.json>` reads `match` for the `IDENTITY_LINK_SECRET` version the desired state pins (`docs/runbooks/gcp-production-apply.md`, step 10): the D1 pin is the round-16 rotation's source and the mounted value its target under `production-v2`. Procedural: `preflight` does not run it. Without `--rotation-file`, a rotated mount never reads `match` against the D1 pin (exit 2) |
 | Schema reviewed | `migrate` | The migrations are expand-compatible or reviewed in `CONTRACT_MIGRATIONS`, and the append-only residue migration is present (`PRODUCTION_SIMP_RESIDUE_MISSING` until it lands) |
 | Jobs quiescent | `migrate`, `roll` | Every Cloud Scheduler trigger of a Cloud Run job in the location is paused, and nothing is running (`ROLLOUT_JOBS_NOT_PAUSED`, `ROLLOUT_JOBS_RUNNING`) |
-| Lifecycle pass | `roll` | Whenever the live edge is not in `gcp` mode, `roll` checks the served commit through the verifier path, which needs `/api/ready` to read `ready`, and readiness needs a completed maintenance pass under 2 hours old. `roll` runs that pass itself: one execution of the target's maintenance job after it moves and reads back the service and jobs and before it checks the served commit (`ROLLOUT_MAINTENANCE_PASS_FAILED` unless exactly one execution succeeds; D-CRB). A target without a maintenance job (staging, which cannot deploy it yet) is refused before any write outside `gcp` mode (`ROLLOUT_MAINTENANCE_JOB_REQUIRED`). This covers every pre-switch rollout, the pre-staging one included, and every rollout while the edge is braked to `fenced` |
+| Lifecycle pass | `roll` | Whenever the live edge is not in `gcp` mode, `roll` checks the served commit through the verifier path, which needs `/api/ready` to read `ready`, and readiness needs a completed maintenance pass under 2 hours old. `roll` runs that pass itself: one execution of the target's maintenance job after it moves and reads back the service and jobs and before it checks the served commit (`ROLLOUT_MAINTENANCE_PASS_FAILED` unless exactly one execution succeeds; D-CRB). A target without a maintenance job is refused before any write outside `gcp` mode (`ROLLOUT_MAINTENANCE_JOB_REQUIRED`). This covers every pre-switch rollout, the pre-staging one included, and every rollout while the edge is braked to `fenced` |
 | Edge capture | `roll` | A verified capture of the live edge, at most 15 minutes old, for this environment |
 | Contract blob | `roll` | If the live edge is in gcp mode, `apps/worker/src/edge-origin-contract.ts` has the same Git blob at `--commit` and at the live edge's commit (`EDGE_CONTRACT_DRIFT`), and the edge points at this service |
 | Lock | Every mutating verb | The environment's own coordination lock is free. Production takes the shared production deployment lock, `refs/heads/codex/production-deployment-lock`; staging takes only `refs/heads/codex/staging-deployment-lock` and never the production lock (owner decision 2026-10-02, round 9). The mapping is closed, and a dry run prints the exact ref as `lockRef` |
@@ -314,7 +323,7 @@ and print the argv; they run no `gcloud` and make no request.
 | `ROLLOUT_EDGE_LIVE_STALE`, `ROLLOUT_EDGE_LIVE_UNVERIFIED` | The edge capture is older than 15 minutes or fails verification | Capture again |
 | `ROLLOUT_EDGE_CAPTURE_*`, `PRODUCTION_LIVE_*` from `capture-edge` | The output path exists or is a symlink, its parent is inside a git checkout (`ROLLOUT_EDGE_CAPTURE_OUTPUT_IN_REPOSITORY`) or writable by another user (`ROLLOUT_EDGE_CAPTURE_OUTPUT_UNSAFE`), or the path changed during the reads (`ROLLOUT_EDGE_CAPTURE_OUTPUT_CHANGED`); the inventory is missing, changed or of another Worker; or the read-only Cloudflare reads were refused (`PRODUCTION_LIVE_CREDENTIAL_REQUIRED`: no token). A `ROLLOUT_EDGE_LIVE_*` code means the live edge itself does not verify | Nothing was written. Fix the input and capture again. Do not roll over an edge that does not verify |
 | `EDGE_CONTRACT_DRIFT`, `ROLLOUT_EDGE_ORIGIN_MISMATCH` | The contract blob differs from the live gcp edge's, or the edge points at another service | Do not roll. See [contract changes](#contract-changes) |
-| `ROLLOUT_MAINTENANCE_JOB_REQUIRED` | The edge is not in `gcp` mode and the target names no maintenance job (staging today) | Nothing was written. The verifier path cannot pass without a lifecycle pass; give the plane its maintenance job first |
+| `ROLLOUT_MAINTENANCE_JOB_REQUIRED` | The edge is not in `gcp` mode and the target names no maintenance job (for example, an incomplete target) | Nothing was written. The verifier path cannot pass without a lifecycle pass; give the plane its maintenance job first |
 | `ROLLOUT_MAINTENANCE_PASS_FAILED` | The roll's maintenance execution did not succeed exactly once. This runs after the service and every job moved, so the roll has already happened and left no receipt | Read the execution's closed log lines, fix the cause, then run `roll` again for the same digest with a new edge capture. If the image is wrong, treat the roll as incomplete and fix forward |
 | `ROLLOUT_PUBLIC_HEALTH_COMMIT_MISMATCH`, `ROLLOUT_ORIGIN_COMMIT_MISMATCH`, `EDGE_ORIGIN_VERIFIER_*` | The served commit is not the rolled commit, or the verifier path failed. `EDGE_ORIGIN_VERIFIER_NOT_READY` means `/api/ready` did not read `ready` even after the roll's own pass: read its checks (the lifecycle, retention and reconciliation rows the pass writes). This check runs after the service and every job moved, so the roll has already happened and left no receipt | Fix the cause, then run `roll` again for the same digest. The rerun needs a new edge capture from `capture-edge` (the first is likely past 15 minutes). If the commit is wrong, treat the roll as incomplete and fix forward |
 | `PRODUCTION_COORDINATION_*` | The shared deployment lock is held | A retained lock is a stop. Do not retry with raw tools; follow the typed reconciliation in [Production service operations](./production-operations.md#guarded-deployment-wrapper) |
@@ -392,9 +401,9 @@ The first production rollout pre-stages the origin (checklist PROD-3):
 | Live edge capture writer | `built` (`capture-edge`). Tested locally with a fake provider; never run against Cloudflare |
 | Pre-migration backup count | The code takes two (`PRE_MIGRATION_BACKUPS`); the owner decided one plus point-in-time recovery. The change and its tests are `not built` (backup-count item) |
 | Pre-migration backup expiry | The code labels them to expire in 30 days. The privacy disclosure drafted for the cutover says pre-change backups are kept at most 90 days. Reconcile before either is published |
-| First-roll ready path | `built` (D-CRB): `roll` runs one maintenance job execution before its served-commit check. Local proof only; not run in any project. Staging has no maintenance job yet, so its origin-verifier roll is refused before any write |
+| First-roll ready path | `built` (D-CRB): `roll` runs one maintenance job execution before its served-commit check. Local proof only; not run in any project. Both targets now name the maintenance job; the live job still needs to be deployed and verified |
 | Contract-blob check on every origin deploy | The roll checks it only while the edge is in gcp mode. The all-modes check is `not built` (D-BLOB) |
-| Maintenance job in the rollout target | `built` (D-OPS4). The production target's jobs are the migration job, the refresh job and the maintenance job, and the staging target omits the maintenance job until its staging template exists. Not applied or rolled in any project |
+| Maintenance and catalog operator jobs in the rollout target | Both environments include the maintenance and manual catalog operator jobs. Rollout updates their images and runs only the maintenance pass. The catalog operator remains unscheduled and requires separate database grants and authorization. Live deployment remains a separate gate. |
 | First live readback of the OPS-2 estate | Open (OPS2-READ) |
 | Staging migrate-and-roll proof, with its live sub-checks | Open (see [staging proof](#staging-proof)) |
 

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readPostgresMigrations, POSTGRES_MIGRATION_ROOT } from "./postgres-migrations.mjs";
+import { POSTGRES_RUNTIME_MIGRATIONS } from "../src/postgres-runtime-schema.ts";
 import { CLOUD_RUN_IAM_TEST_TARGET } from "./cloud-run-iam-test-target.mjs";
 import {
   parseTestActivationConfig,
@@ -135,6 +136,11 @@ function makeHarness({ start = initialState(), badReceipt = false } = {}) {
       if (sql.startsWith("SET LOCAL")) return { rows: [], rowCount: 0 };
       if (sql.includes("current_setting('server_version_num')")) {
         return { rows: [{ server_version_num: 170000 }], rowCount: 1 };
+      }
+      if (sql.includes("_tibotattle_catalog_migration_history")) {
+        return { rows: POSTGRES_RUNTIME_MIGRATIONS.catalog.map(({ version, name, sha256 }) => ({
+          version, name, checksum_sha256: sha256,
+        })), rowCount: POSTGRES_RUNTIME_MIGRATIONS.catalog.length };
       }
       if (sql.includes("_tibotattle_migration_history")) {
         const rows = migrations.map(({ version, name, sha256 }) => ({
@@ -276,7 +282,7 @@ test("activation atomically changes both runtime rows and only the narrow v1.2 c
     status: "ok",
     mode: "activate_v12_test",
     job: TEST_ACTIVATION_JOB,
-    migrationReceipt: { primaryVersion: 78 },
+    migrationReceipt: { primaryVersion: 78, catalogVersion: POSTGRES_RUNTIME_MIGRATIONS.catalog.length },
     changed: true,
     runtimes: { legacy: "active", typed: "active" },
     collectionControls: {

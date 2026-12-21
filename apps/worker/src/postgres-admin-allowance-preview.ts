@@ -35,9 +35,14 @@ import {
   type PostgresPool,
 } from "./postgres-client";
 import { validReadableAdminCommunityAllowancePreview } from "./analytics-v2/allowance-projection";
+import {
+  COMPILED_ORIGIN_CATALOG_SNAPSHOT,
+  previewAdmission,
+  type OriginCatalogSnapshot,
+} from "./analytics-v2/origin-catalog";
 // Not re-exported by the vendor facade; the same vendored module the
 // validator and the public route read it from.
-import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "../vendor/analytics-d43c8f92/apps/worker/src/admin-community-allowance";
+import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "./admin-community-allowance";
 
 const READ_TIMEOUT_MILLISECONDS = 5_000;
 
@@ -46,13 +51,14 @@ function storageUnavailable(): never {
 }
 
 function previewSql(schema: string): string {
-  return `SELECT preview::text AS preview_text
+  return `SELECT CASE WHEN octet_length(preview::text) <= ${2 * PREVIEW_CACHE_JSON_LIMIT_BYTES}
+    THEN preview::text ELSE NULL END AS preview_text, manifest_version::text AS manifest_version
   FROM ${quotePostgresIdentifier(schema)}."analytics_v2_preview"
  WHERE id = 1`;
 }
 
 /** Read the stored preview text: a string, or null when absent or NULL. */
-async function readPreviewText(pool: PostgresPool, schema: string): Promise<string | null> {
+async function readPreviewText(pool: PostgresPool, schema: string): Promise<{ text: string; stamp: number } | null> {
   let sql: string;
   try {
     sql = previewSql(schema);
@@ -61,11 +67,15 @@ async function readPreviewText(pool: PostgresPool, schema: string): Promise<stri
   }
   try {
     return await withPostgresRead(pool, async (client) => {
-      const result = await client.query<{ preview_text: unknown }>(sql);
+      const result = await client.query<{ preview_text: unknown; manifest_version: unknown }>(sql);
       if (!Array.isArray(result?.rows) || result.rows.length > 1) throw new Error("preview shape");
       const text = result.rows[0]?.preview_text ?? null;
       if (text !== null && typeof text !== "string") throw new Error("preview shape");
-      return text;
+      if (text === null) return null;
+      const stamp = result.rows[0]?.manifest_version;
+      if (typeof stamp !== "string" || !/^[1-9][0-9]*$/u.test(stamp)
+          || !Number.isSafeInteger(Number(stamp))) throw new Error("preview stamp");
+      return { text, stamp: Number(stamp) };
     }, {
       operation: "admin_allowance_preview.read",
       statementTimeoutMilliseconds: READ_TIMEOUT_MILLISECONDS,
@@ -84,16 +94,19 @@ export async function readPostgresAdminAllowancePreview(
   pool: PostgresPool,
   schema: string,
   nowMs: number,
+  catalog: OriginCatalogSnapshot = COMPILED_ORIGIN_CATALOG_SNAPSHOT,
 ): Promise<Record<string, unknown> | null> {
   if (pool === null || typeof pool !== "object" || typeof pool.connect !== "function"
       || !Number.isSafeInteger(nowMs) || nowMs < 0) {
     return storageUnavailable();
   }
-  const text = await readPreviewText(pool, schema);
-  if (text === null) return null;
+  const row = await readPreviewText(pool, schema);
+  if (row === null) return null;
+  const admission = previewAdmission(catalog, row.stamp);
+  if (!admission.ok) return null;
   let preview: unknown;
   try {
-    preview = JSON.parse(text);
+    preview = JSON.parse(row.text);
   } catch {
     return null;
   }
@@ -103,6 +116,6 @@ export async function readPostgresAdminAllowancePreview(
   const payloadJson = canonicalJson(preview);
   if (new TextEncoder().encode(payloadJson).byteLength > PREVIEW_CACHE_JSON_LIMIT_BYTES) return null;
   const served: unknown = JSON.parse(payloadJson);
-  if (!validReadableAdminCommunityAllowancePreview(served, generatedAt, nowMs)) return null;
+  if (!validReadableAdminCommunityAllowancePreview(served, generatedAt, nowMs, admission.catalog)) return null;
   return JSON.parse(payloadJson) as Record<string, unknown>;
 }

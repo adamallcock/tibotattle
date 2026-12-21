@@ -14,6 +14,21 @@ import { telemetryV12AnalyticalProjection } from "./telemetry-v12-compatibility"
 
 /** Classification amendments are distinct from usage-total-correction-v1. */
 export const POSTGRES_CLASSIFICATION_CORRECTION_METHOD = "classification-correction-v1" as const;
+/**
+ * S-ORIGIN F4. v2 is v1 with the compiled reviewed-id list replaced by the
+ * wire grammar, so its re-proof never depends on a catalog or a pin: a stored
+ * v2 link proves the same way under every later catalog. Intake admits a v2
+ * link only where v1 refuses and the target is a catalogued Codex model
+ * (postgres-classification-activation.ts); readers re-prove each link with
+ * its own stored method and never re-apply that intake rule.
+ */
+export const POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2 = "classification-correction-v2" as const;
+export const POSTGRES_CLASSIFICATION_CORRECTION_METHODS = Object.freeze([
+  POSTGRES_CLASSIFICATION_CORRECTION_METHOD, POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2,
+] as const);
+export type PostgresClassificationCorrectionMethod = (typeof POSTGRES_CLASSIFICATION_CORRECTION_METHODS)[number];
+/** The telemetry v1.1/v1.2 token grammar, case preserved (v2's only model rule). */
+const CLASSIFICATION_CORRECTION_V2_MODEL = /^[A-Za-z0-9._:-]{1,64}$/u;
 export const MAX_POSTGRES_CLASSIFICATION_RECORD_BYTES = 16_384;
 export type PostgresClassificationFormat = 10 | 11 | 12;
 export type PostgresClassificationStream = "usage" | "session";
@@ -25,13 +40,19 @@ export class PostgresClassificationCorrectionError extends Error {
 }
 
 export interface PostgresClassificationCorrection {
-  readonly methodVersion: typeof POSTGRES_CLASSIFICATION_CORRECTION_METHOD;
+  readonly methodVersion: PostgresClassificationCorrectionMethod;
   readonly kind: PostgresClassificationKind;
   readonly beforeDigest: string;
   readonly afterDigest: string;
   readonly invariantDigest: string;
   readonly beforeRecordJson: string;
   readonly afterRecordJson: string;
+  /**
+   * The after record's classification in the before record's format (the
+   * fields the rule compared). Not hashed and not stored: it is what an
+   * intake rule may test, so v1 digests are unchanged.
+   */
+  readonly comparableAfter: Readonly<{ provider: string; modelId: string | null }>;
 }
 
 function fail(): never { throw new PostgresClassificationCorrectionError(); }
@@ -62,10 +83,18 @@ export async function preparePostgresClassificationCorrection(input: {
   readonly afterRecordJson: string;
   readonly beforeParserVersion?: string | null;
   readonly afterParserVersion?: string | null;
+  /** Defaults to v1. */
+  readonly method?: PostgresClassificationCorrectionMethod;
 }): Promise<PostgresClassificationCorrection | null> {
   if (!input || (input.stream !== "usage" && input.stream !== "session")
       || ![10, 11, 12].includes(input.beforeFormat) || ![10, 11, 12].includes(input.afterFormat)
       || input.beforeFormat > input.afterFormat) fail();
+  const method = input.method ?? POSTGRES_CLASSIFICATION_CORRECTION_METHOD;
+  if (!(POSTGRES_CLASSIFICATION_CORRECTION_METHODS as readonly string[]).includes(method)) fail();
+  // The only difference between the methods: which Codex model a repair may name.
+  const admitsTarget = method === POSTGRES_CLASSIFICATION_CORRECTION_METHOD
+    ? (modelId: unknown) => typeof modelId === "string" && (REVIEWED_CODEX_MODEL_IDS as readonly string[]).includes(modelId)
+    : (modelId: unknown) => typeof modelId === "string" && CLASSIFICATION_CORRECTION_V2_MODEL.test(modelId);
   const before = parsedRecord(input.beforeFormat, input.stream, input.beforeRecordJson);
   const after = parsedRecord(input.afterFormat, input.stream, input.afterRecordJson);
   let comparableAfter = after;
@@ -82,11 +111,9 @@ export async function preparePostgresClassificationCorrection(input: {
   const modelChanged = input.stream === "usage" && before.modelId !== comparableAfter.modelId;
   if (providerChanged && (before.provider !== "unknown" || comparableAfter.provider !== "openai_codex")) fail();
   if (providerChanged && input.stream === "usage" && comparableAfter.modelId !== "unknown"
-      && (typeof comparableAfter.modelId !== "string"
-        || !(REVIEWED_CODEX_MODEL_IDS as readonly string[]).includes(comparableAfter.modelId))) fail();
+      && !admitsTarget(comparableAfter.modelId)) fail();
   if (modelChanged && (before.modelId !== "unknown" || comparableAfter.provider !== "openai_codex"
-      || typeof comparableAfter.modelId !== "string"
-      || !(REVIEWED_CODEX_MODEL_IDS as readonly string[]).includes(comparableAfter.modelId))) fail();
+      || !admitsTarget(comparableAfter.modelId))) fail();
   const frozenBefore = { ...before };
   const frozenAfter = { ...comparableAfter };
   if (providerChanged) { frozenBefore.provider = null; frozenAfter.provider = null; }
@@ -111,14 +138,18 @@ export async function preparePostgresClassificationCorrection(input: {
   if (!providerChanged && !modelChanged) return null;
   const kind: PostgresClassificationKind = input.stream === "session" ? "session-provider"
     : modelChanged ? providerChanged ? "usage-model-provider" : "usage-model" : "usage-provider";
+  // The strict parsers admit only token strings for provider and a usage modelId.
+  const classification = Object.freeze({ provider: comparableAfter.provider as string,
+    modelId: input.stream === "usage" ? comparableAfter.modelId as string : null });
   const beforeRecordJson = canonicalTelemetryV11Json(before);
   const afterRecordJson = canonicalTelemetryV11Json(after);
   const [beforeDigest, afterDigest, invariantDigest] = await Promise.all([
     sha256Hex(beforeRecordJson), sha256Hex(afterRecordJson),
-    sha256Hex(canonicalTelemetryV11Json([POSTGRES_CLASSIFICATION_CORRECTION_METHOD,
+    sha256Hex(canonicalTelemetryV11Json([method,
       input.beforeFormat, input.afterFormat, input.stream, kind, frozenBefore,
       ...(recoveredPersistent ? ["astra-persistent", input.beforeParserVersion, input.afterParserVersion] : [])])),
   ]);
-  return Object.freeze({ methodVersion: POSTGRES_CLASSIFICATION_CORRECTION_METHOD, kind,
-    beforeDigest, afterDigest, invariantDigest, beforeRecordJson, afterRecordJson });
+  return Object.freeze({ methodVersion: method, kind,
+    beforeDigest, afterDigest, invariantDigest, beforeRecordJson, afterRecordJson,
+    comparableAfter: classification });
 }

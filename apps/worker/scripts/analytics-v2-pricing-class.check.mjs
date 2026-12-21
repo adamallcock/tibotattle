@@ -55,7 +55,7 @@ import {
   computeAnalyticsKernelIdentity,
 } from "../cloud-run/analytics-kernel-closure.mjs";
 
-import { cloudRunBuildPlugins } from "../cloud-run/node-host-build.mjs";
+import { analyticsKernelBuildPlugins } from "../cloud-run/node-host-build.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPOSITORY_ROOT = resolve(WORKER_ROOT, "../..");
@@ -63,7 +63,7 @@ const CLOUD_RUN = join(WORKER_ROOT, "cloud-run");
 const VENDOR_ROOT = join(WORKER_ROOT, "vendor", "analytics-d43c8f92");
 const VENDORED = "apps/worker/vendor/analytics-d43c8f92";
 /** cloud-run/build.mjs's options, as far as they decide the bundles' import graph. */
-const BUILD_OPTIONS = Object.freeze({ plugins: cloudRunBuildPlugins(WORKER_ROOT), bundle: true, platform: "node", format: "esm", target: "node22",
+const BUILD_OPTIONS = Object.freeze({ plugins: analyticsKernelBuildPlugins(WORKER_ROOT), bundle: true, platform: "node", format: "esm", target: "node22",
   external: ["@google-cloud/cloud-sql-connector", "google-auth-library", "jsonc-parser", "pg"], logLevel: "silent" });
 /**
  * The pricer's inputs (closure names). A change needs review here: name what
@@ -71,9 +71,18 @@ const BUILD_OPTIONS = Object.freeze({ plugins: cloudRunBuildPlugins(WORKER_ROOT)
  * pinned.
  */
 const PRICER_INPUTS = Object.freeze([
+  // S-BIND: the bound catalog, its projection and restrictions affect pricing.
+  "apps/worker/cloud-run/analytics-catalog-binding.mjs",
+  "apps/worker/src/analytics-v2/catalog-binding-projection.ts",
+  "apps/worker/src/analytics-v2/catalog-binding.ts",
+  "apps/worker/src/analytics-v2/catalog-bound-model-catalog.ts",
+  "apps/worker/src/analytics-v2/catalog-bound-price-registry.ts",
+  "apps/worker/src/analytics-v2/catalog-compiled-reference.js",
+  "apps/worker/src/analytics-v2/catalog-delta-rules.ts",
   // PRICER: the GCP binding replaces quota-analysis-v1's pricing edge with this exact pricer.
   "apps/worker/src/analytics-v2/fast-pricer.ts",
   "apps/worker/src/analytics-v2/price-attribution.ts",
+  "apps/worker/src/canonical-json.ts",
   `${VENDORED}/apps/worker/src/model-history-window.ts`,
   `${VENDORED}/apps/worker/src/quota-analysis-v1-reader.ts`,
   `${VENDORED}/apps/worker/src/quota-analysis-v1.ts`,
@@ -82,7 +91,6 @@ const PRICER_INPUTS = Object.freeze([
   `${VENDORED}/apps/worker/src/telemetry-v1-source-selection.ts`,
   `${VENDORED}/entry.ts`,
   `${VENDORED}/packages/accounting/index.js`,
-  `${VENDORED}/packages/accounting/src/cost-ledger.js`,
   `${VENDORED}/packages/accounting/src/price-registry.js`,
   `${VENDORED}/packages/accounting/src/subscription-speed.js`,
   `${VENDORED}/packages/quota-analysis/index.js`,
@@ -93,8 +101,15 @@ const PRICER_INPUTS = Object.freeze([
   `${VENDORED}/packages/telemetry-contract/src/constants.js`,
   `${VENDORED}/packages/telemetry-contract/src/model-catalog.js`,
   "npm:runcost@0.2.1/browser.js",
+  "packages/accounting/src/cost-ledger.js",
 ]);
 /** The re-export barrels among them: no bytes in the pricer bundle, but they decide what a pricing import binds. */
+// These policy inputs are hashed even when the pure bundle emits no code for them.
+const PRICER_POLICY_INPUTS = Object.freeze([
+  "apps/worker/cloud-run/analytics-catalog-binding.mjs",
+  "apps/worker/src/analytics-v2/catalog-compiled-reference.js",
+  "apps/worker/src/analytics-v2/catalog-delta-rules.ts",
+]);
 const PRICER_BARRELS = Object.freeze([`${VENDORED}/entry.ts`, `${VENDORED}/packages/accounting/index.js`,
   `${VENDORED}/packages/quota-analysis/index.js`, `${VENDORED}/packages/telemetry-contract/index.js`]);
 /**
@@ -116,6 +131,11 @@ const OWN_MUTATING_METHODS = new Set(["push", "unshift", "add", "set", "sort"]);
  */
 const REVIEWED_FOREIGN_CALLS = Object.freeze({
   [`${VENDORED}/apps/worker/src/storage-community-graph.ts`]: ["communityAnalysisCacheVersion"],
+  // The manifest builds an immutable Ed25519 order byte array from a constant
+  // hex string. The callback only parses each byte and has no side effects.
+  "apps/worker/node_modules/@app-usagemonitor/telemetry-contract/src/catalog-manifest.js": [
+    "Uint8Array.from", "CATALOG_ED25519_ORDER_LE_HEX.match", "Number.parseInt",
+  ],
 });
 
 const require = createRequire(join(CLOUD_RUN, "package.json"));
@@ -137,6 +157,25 @@ function editedAt(target, edit) {
 
 /** The identity with one comment line appended to `target` (an absolute path). */
 function mutatedAt(target) {
+  // The vendored pricer and current accounting can resolve separate installed
+  // copies of the same runcost version. Mutate both copies consistently.
+  if (target === join(WORKER_ROOT, "node_modules", "runcost", "browser.js")) {
+    return identityWith(async (path, ...rest) => {
+      const bytes = await readFile(path, ...rest);
+      return path.endsWith("/node_modules/runcost/browser.js")
+        ? Buffer.from(`${Buffer.from(bytes).toString("utf8")}\n// mutation\n`) : bytes;
+    });
+  }
+  // A workspace package is verified against its installed copy. Simulate a
+  // synchronized source change in both locations, as a fresh install would.
+  const workspacePrefix = join(REPOSITORY_ROOT, "packages") + "/";
+  if (target.startsWith(workspacePrefix)) {
+    const installed = join(WORKER_ROOT, "node_modules", "@app-usagemonitor", target.slice(workspacePrefix.length));
+    return identityWith(async (path, ...rest) => {
+      const bytes = await readFile(path, ...rest);
+      return path === target || path === installed ? Buffer.from(`${Buffer.from(bytes).toString("utf8")}\n// mutation\n`) : bytes;
+    });
+  }
   return editedAt(target, (text) => `${text}\n// mutation\n`);
 }
 
@@ -166,14 +205,14 @@ test("the build computes the pricer from a pure pass, inside the compute closure
     assert.fail(`the pricer's inputs changed: review them and update PRICER_INPUTS.\n${baseline.pricerNames.join("\n")}`);
   }
   assert.equal(baseline.pricerInputs, PRICER_INPUTS.length);
-  // The barrels are inputs without code.
-  assert.equal(baseline.pricerCodeInputs, PRICER_INPUTS.length - PRICER_BARRELS.length);
+  // Barrels and explicit policy inputs can have no emitted code.
+  assert.equal(baseline.pricerCodeInputs, PRICER_INPUTS.length - PRICER_BARRELS.length - PRICER_POLICY_INPUTS.length);
   // Every pricer input is a closure input, hashed by its closure digest, so the registry entry pins the class.
   const closure = new Set(baseline.names);
   for (const name of baseline.pricerNames) assert.ok(closure.has(name), name);
   // Non-pricing kernel code and the hashing helpers stay out.
   for (const outside of ["apps/worker/src/analytics-v2/compute-owner.ts", "apps/worker/src/crypto.ts",
-    "apps/worker/src/canonical-json.ts", `${VENDORED}/apps/worker/src/quota-analysis-v11.ts`,
+    `${VENDORED}/apps/worker/src/quota-analysis-v11.ts`,
     `${VENDORED}/apps/worker/src/v11-daily-projection-values.ts`]) {
     assert.equal(baseline.pricerNames.includes(outside), false, outside);
     assert.ok(closure.has(outside), `${outside} is a closure input`);

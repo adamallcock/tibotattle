@@ -22,7 +22,7 @@ import {
   telemetryV12DomainManifestDigestInput,
   telemetryV12RequiredConsent,
 } from "@app-usagemonitor/telemetry-contract";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { createPostgresTestV12DayManifestDispatch } from "../cloud-run/postgres-test-dispatch.mjs";
 
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
@@ -373,7 +373,7 @@ async function withHarness(prefix, run) {
       await base.query(`CREATE SCHEMA "${schema}"`);
       created.push(schema);
     }
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
     const table = (name) => `"${primarySchema}"."${name}"`;
     const nowIso = new Date().toISOString();
     const expiry = new Date(Date.now() + 30 * 24 * HOUR_MS).toISOString();

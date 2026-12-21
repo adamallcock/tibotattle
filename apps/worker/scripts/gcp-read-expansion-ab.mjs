@@ -38,14 +38,17 @@ export async function loadExpansionReaders({ base = DEFAULT_BASE, candidateSourc
       const outfile = join(scratch, `reader-${index}.mjs`);
       await writeFile(entry, `export * as occurrences from ${JSON.stringify(join(worker, "src/analytics-v2/occurrence-source.ts"))};\n`
         + `export * as owners from ${JSON.stringify(join(worker, "src/analytics-v2/owners.ts"))};\n`);
-      const { cloudRunBuildPlugins } = await import(pathToFileURL(join(worker, "cloud-run/node-host-build.mjs")));
+      // Each tree's own analytics-build plugins (S-BIND: with the catalog binding); a base tree from before
+      // the binding has only the Cloud Run plugins, which were its analytics plugins then.
+      const hostBuild = await import(pathToFileURL(join(worker, "cloud-run/node-host-build.mjs")));
+      const analyticsPlugins = hostBuild.analyticsKernelBuildPlugins ?? hostBuild.cloudRunBuildPlugins;
       const mutation = index === 1 && candidateSourceTransform ? [{ name: "read-expansion-negative-control",
         setup(plugin) { plugin.onLoad({ filter: /occurrence-source\.ts$/ }, async (args) => ({
           contents: candidateSourceTransform(await readFile(args.path, "utf8")), loader: "ts", resolveDir: dirname(args.path),
         })); },
       }] : [];
       await build({ entryPoints: [entry], outfile, absWorkingDir: join(worker, "cloud-run"),
-        plugins: [...mutation, ...cloudRunBuildPlugins(worker)], bundle: true, platform: "node", format: "esm", target: "node22",
+        plugins: [...mutation, ...analyticsPlugins(worker)], bundle: true, platform: "node", format: "esm", target: "node22",
         external: ["jsonc-parser", "pg", "@google-cloud/cloud-sql-connector", "google-auth-library"],
         logLevel: "silent" });
       readers.push(await import(pathToFileURL(outfile)));
