@@ -291,6 +291,7 @@ test("model-performance query admits exactly one canonical enum slot", () => {
     for (const speedMode of SPEED_MODES) {
       assert.deepEqual(query(`?period=${period}&speedMode=${speedMode}`), { period, speedMode });
       assert.deepEqual(query(`?speedMode=${speedMode}&period=${period}`), { period, speedMode });
+      assert.deepEqual(query(`?format=2&speedMode=${speedMode}&period=${period}`), { period, speedMode, format: "2" });
     }
   }
   for (const search of [
@@ -308,6 +309,8 @@ test("model-performance query admits exactly one canonical enum slot", () => {
     "?period=7&speed_mode=fast",
     "?period=7%20&speedMode=fast",
     "?period=&speedMode=fast",
+    "?period=7&speedMode=fast&format=1",
+    "?period=7&speedMode=fast&format=2&format=2",
   ]) assert.equal(query(search), null, search);
 });
 
@@ -338,6 +341,10 @@ test("live preview forwards only the canonical model-performance slot", async (t
   assert.equal(forwarded.options.redirect, "error");
   assert.deepEqual(Object.keys(forwarded.options.headers), ["Accept"]);
   assert.equal(forwarded.options.headers.Accept, "application/json");
+  const versioned = await fetch(previewUrl(preview.url, "?format=2&speedMode=fast&period=7"));
+  assert.equal(versioned.status, 200);
+  assert.equal(requests.at(-1).url.href,
+    "https://tibotattle.com/api/v1/community/model-performance?period=7&speedMode=fast&format=2");
 
   // An explicit unpublished slot reaches the page as the upstream said it.
   const unpublished = await fetch(previewUrl(preview.url, "?period=all&speedMode=ultrafast"));
@@ -413,6 +420,9 @@ test("offline preview answers model performance with the labelled synthetic fixt
   const rejected = await fetch(previewUrl(preview.url, "?period=7&speedMode=fast&from=x"));
   assert.equal(rejected.status, 400);
   assert.deepEqual(await rejected.json(), { error: { code: "INVALID_PREVIEW_QUERY" } });
+  const versioned = await fetch(previewUrl(preview.url, "?period=7&speedMode=fast&format=2"));
+  assert.equal(versioned.status, 200);
+  assert.deepEqual(await versioned.json(), syntheticCommunityModelPerformance({ period: "7", speedMode: "fast" }));
   const head = await fetch(previewUrl(preview.url, "?period=7&speedMode=fast"), {
     method: "HEAD",
   });

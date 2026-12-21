@@ -1,0 +1,49 @@
+export const REVIEWED_CODEX_MODEL_IDS = Object.freeze(
+  REVIEWED_MODEL_CATALOG.filter((entry) => entry.provider === "openai_codex").map((entry) => entry.id),
+);
+export const REVIEWED_CLAUDE_MODEL_IDS = Object.freeze(
+  REVIEWED_MODEL_CATALOG.filter((entry) => entry.provider === "anthropic_claude_code").map((entry) => entry.id),
+);
+
+const reviewedModelById = new Map(REVIEWED_MODEL_CATALOG.map((entry) => [entry.id, entry]));
+
+// Never pass a custom/raw identity through to telemetry or presentation.
+export function reviewedModelIdentity(value) {
+  if (typeof value !== "string" || value.length > 80) return null;
+  return reviewedModelById.get(value.toLowerCase()) ?? null;
+}
+
+// Codex Ultra enables delegation and requests each model's configured
+// multi_agent_reasoning_effort. Keep the configured effort separate from
+// request and effective effort. These mappings are reviewed for exact IDs.
+// Upstream model catalogs: openai/codex 5cc1c94b8e3226c5a343b2f4fe77bf0585234f50
+// rust-v0.170.0 and 219674a394f68f29af6b2a10225c5bd176c9b74c,
+// codex-rs/models-manager/models.json.
+const codexUltraXhighModelIds = new Set(["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]);
+const codexUnreviewedUltraModelIds = new Set([
+  "gpt-6.1-astra", "gpt-6.1-terra", "gpt-6.2-astra-law", "gpt-6.3-astra-healthcare",
+]);
+
+export function codexRequestReasoningEffort(modelId, effort) {
+  if (!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "unknown"].includes(effort)) return null;
+  if (effort !== "ultra") return effort;
+  const model = reviewedModelIdentity(modelId);
+  if (model?.provider !== "openai_codex") return effort;
+  if (codexUnreviewedUltraModelIds.has(model.id)) return effort;
+  return codexUltraXhighModelIds.has(model.id) ? "xhigh" : "max";
+}
+
+// A matching API effort alone does not imply matching cache configuration.
+// For the reviewed xhigh mappings, preserve Ultra's delegation configuration
+// for continuity comparisons.
+export function codexCacheReasoningConfiguration(modelId, effort) {
+  // Persistent is a Codex setting. The Responses API omits fixed effort for
+  // persistent reasoning, so this has no matching request effort.
+  if (effort === "persistent" && reviewedModelIdentity(modelId)?.id === "gpt-6.3-astra") {
+    return "persistent";
+  }
+  const requested = codexRequestReasoningEffort(modelId, effort);
+  return requested !== null && effort === "ultra"
+      && codexUltraXhighModelIds.has(reviewedModelIdentity(modelId)?.id)
+    ? "ultra" : requested;
+}

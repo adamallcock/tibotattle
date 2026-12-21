@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign as signBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -15,7 +16,25 @@ import test from "node:test";
 import {
   createPublicReleaseSourceProvenance,
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
+  verifyPublicReleaseSourceProvenance,
 } from "../../../scripts/public-release-provenance.js";
+import {
+  createCatalogPromotionReceipt,
+  CATALOG_ANCHORED_PAYLOAD_DIGESTS,
+  CATALOG_PUBLISHED_DIRECTORY,
+  catalogFeedFiles,
+  catalogFeedManifestBlock,
+  catalogPublishedFileName,
+  readPublishedCatalog,
+  verifyPublishedCatalog,
+} from "../../../scripts/lib/catalog-published.mjs";
+import {
+  CATALOG_ENVELOPE_FORMAT,
+  catalogSignedMessage,
+  encodeBase64Url,
+} from "../../../packages/telemetry-contract/src/catalog-manifest.js";
+import { NODE_CATALOG_CRYPTO } from "../../../src/platform/catalog-manifest-crypto.js";
+import { CATALOG_RELEASE_PAYLOADS } from "../../../test/helpers/catalog-release-fixtures.js";
 import {
   stageProductionAssets,
   verifyPinnedPublicReleaseManifestSource,
@@ -28,7 +47,7 @@ function git(root, arguments_) {
 }
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "usage-monitor-worker-assets-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "usage-monitor-worker-assets-")));
   const source = join(root, ".release-build", "public-release-site");
   const publicSource = join(root, "apps", "web", "public");
   await mkdir(source, { recursive: true });
@@ -450,4 +469,450 @@ test("a served manifest proves only the commit whose public source produced it",
   await assert.rejects(verify(released, Buffer.from('{"schemaVersion":"other"}')), /unsupported shape/u);
   await assert.rejects(verify(released, Buffer.alloc(0)), /unavailable/u);
   await assert.rejects(verify(released, "{}"), /unavailable/u);
+});
+
+// ---------------------------------------------------------------------------
+// The static catalog feed (K-MANIFEST KC-5b). Payloads 1 and 2 are the
+// committed published records; version 3 is synthetic (manifest 2 with only
+// its release fields moved on). Every signature is made here with the golden
+// test keys, re-derived from their public seed labels and never written to a
+// file; trust in them is injected through `catalogTrust` only, and the
+// production pins refuse them.
+// ---------------------------------------------------------------------------
+
+const PAYLOAD_1 = CATALOG_RELEASE_PAYLOADS[1];
+const PAYLOAD_2 = CATALOG_RELEASE_PAYLOADS[2];
+const PAYLOAD_3 = CATALOG_RELEASE_PAYLOADS[3];
+const PAYLOAD_4 = CATALOG_RELEASE_PAYLOADS[4];
+const PAYLOADS = Object.freeze({ 1: PAYLOAD_1, 2: PAYLOAD_2, 3: PAYLOAD_3, 4: PAYLOAD_4 });
+const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+function derivedTestKey(label, keyId) {
+  const seed = createHash("sha256").update(label, "utf8").digest();
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicKey = createPublicKey(privateKey).export({ format: "der", type: "spki" })
+    .subarray(12).toString("base64");
+  return Object.freeze({ keyId, privateKey, trust: Object.freeze({ keyId, publicKey }) });
+}
+
+const GOLDEN = derivedTestKey("tibotattle-catalog-golden-test-key-v1", "catalog-test-golden-a");
+const GOLDEN_B = derivedTestKey("tibotattle-catalog-golden-test-key-b-v1", "catalog-test-golden-b");
+const GOLDEN_TRUST = Object.freeze({
+  trustedKeys: Object.freeze([GOLDEN.trust]),
+  anchors: CATALOG_ANCHORED_PAYLOAD_DIGESTS,
+});
+const BOTH_GOLDEN_TRUST = Object.freeze({
+  trustedKeys: Object.freeze([GOLDEN.trust, GOLDEN_B.trust]),
+  anchors: CATALOG_ANCHORED_PAYLOAD_DIGESTS,
+});
+
+function signedEnvelope(payloadText, key = GOLDEN) {
+  const bytes = Buffer.from(payloadText, "utf8");
+  return JSON.stringify({
+    format: CATALOG_ENVELOPE_FORMAT,
+    keyId: key.keyId,
+    payload: encodeBase64Url(bytes),
+    signature: encodeBase64Url(signBytes(null, catalogSignedMessage(bytes), key.privateKey)),
+  });
+}
+
+function fileRow(path, contents) {
+  const bytes = Buffer.from(contents);
+  return { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+async function readManifest(value) {
+  return JSON.parse(await readFile(join(value.source, "release-site-manifest.json"), "utf8"));
+}
+
+async function writeManifest(value, manifest) {
+  await writeFile(join(value.source, "release-site-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+/** Serve one generated-site file and record it in the release manifest. */
+async function serveSiteFile(value, path, contents) {
+  await mkdir(join(value.source, ...path.split("/").slice(0, -1)), { recursive: true });
+  await writeFile(join(value.source, ...path.split("/")), contents);
+  const manifest = await readManifest(value);
+  manifest.files = manifest.files.filter((row) => row.path !== path);
+  manifest.files.push(fileRow(path, contents));
+  await writeManifest(value, manifest);
+}
+
+/**
+ * Commit published records (payloads 1-3, envelopes 1-`signed`) to the
+ * fixture repository and serve the feed exactly as the release-site builder
+ * derives it: the library's verified feed files, the provenance of the served
+ * envelopes under `config/catalog/published`, and its `catalogFeed` block.
+ */
+async function catalogFeedFixture({ signed = 4, promoted = signed } = {}) {
+  const value = await fixture();
+  const publishedDirectory = join(value.root, ...CATALOG_PUBLISHED_DIRECTORY.split("/"));
+  await mkdir(publishedDirectory, { recursive: true });
+  for (const version of [1, 2, 3, 4]) {
+    await writeFile(join(publishedDirectory, catalogPublishedFileName(version, "payload")), PAYLOADS[version]);
+    if (version >= 3 && version <= signed) {
+      await writeFile(join(publishedDirectory, catalogPublishedFileName(version, "envelope")),
+        signedEnvelope(PAYLOADS[version]));
+    }
+  }
+  git(value.root, ["add", "config"]);
+  git(value.root, ["commit", "--quiet", "-m", "published catalog records"]);
+  if (promoted >= 4) {
+    const staged = await verifyPublishedCatalog(await readPublishedCatalog({ directory: publishedDirectory }),
+      { catalogTrust: GOLDEN_TRUST });
+    await writeFile(join(publishedDirectory, catalogPublishedFileName(promoted, "promotion")),
+      createCatalogPromotionReceipt(staged, promoted));
+    git(value.root, ["add", "config"]);
+    git(value.root, ["commit", "--quiet", "-m", "promote signed version"]);
+  }
+  const verified = await verifyPublishedCatalog(
+    await readPublishedCatalog({ directory: publishedDirectory }),
+    { catalogTrust: GOLDEN_TRUST, publishedOnly: true },
+  );
+  const feed = catalogFeedFiles(verified);
+  const provenance = await createPublicReleaseSourceProvenance({
+    repositoryRoot: value.root,
+    sourceRoot: publishedDirectory,
+    sourceFiles: [...new Set([...feed, ...verified.promotions].map(({ sourcePath }) => join(publishedDirectory, sourcePath)))],
+  });
+  const block = JSON.parse(JSON.stringify(catalogFeedManifestBlock(verified, provenance)));
+  for (const file of feed) await serveSiteFile(value, file.path, file.text);
+  const manifest = await readManifest(value);
+  manifest.catalogFeed = block;
+  await writeManifest(value, manifest);
+  return {
+    ...value,
+    block,
+    feed,
+    publishedDirectory,
+    catalogCommit: git(value.root, ["rev-parse", "HEAD"]).trim(),
+  };
+}
+
+function stageOptions(value, overrides = {}) {
+  return {
+    repositoryRoot: value.root,
+    sourceDirectory: value.source,
+    destinationDirectory: value.destination,
+    catalogTrust: GOLDEN_TRUST,
+    ...overrides,
+  };
+}
+
+/** Replace one served feed file and keep its manifest and block rows equal to the new bytes. */
+async function replaceFeedFile(value, path, contents, { version = null, keyId = null } = {}) {
+  await serveSiteFile(value, path, contents);
+  const manifest = await readManifest(value);
+  const row = manifest.catalogFeed.files.find((entry) => entry.path === path);
+  Object.assign(row, fileRow(path, contents));
+  if (version !== null) row.version = version;
+  if (keyId !== null) row.keyId = keyId;
+  await writeManifest(value, manifest);
+}
+
+test("stages a verified catalog feed with its source provenance and returns the block", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  assert.deepEqual(value.feed.map(({ path }) => path),
+    ["catalog/v1/manifest-3.json", "catalog/v1/manifest-4.json", "catalog/v1/latest.json"]);
+  assert.deepEqual(value.block.source.files.map(({ path }) => path),
+    ["manifest-0003.envelope.json", "manifest-0004.envelope.json", "manifest-0004.promotion.json"]);
+
+  const result = await stageProductionAssets(stageOptions(value));
+  assert.deepEqual(result.catalogFeed, value.block);
+  assert.equal(result.files, Object.keys(value.generatedFiles).length + value.feed.length + 1);
+  for (const file of value.feed) {
+    assert.equal(await readFile(join(value.destination, ...file.path.split("/")), "utf8"), file.text, file.path);
+  }
+  await assert.rejects(readFile(join(value.destination, "catalog", "v1", "manifest-1.json")), { code: "ENOENT" });
+
+  const manifestSha256 = createHash("sha256")
+    .update(await readFile(join(value.source, "release-site-manifest.json")))
+    .digest("hex");
+  const retained = await stageProductionAssets(stageOptions(value, {
+    retainedPublicSourceCommit: value.catalogCommit,
+    expectedLiveManifestSha256: manifestSha256,
+  }));
+  assert.deepEqual(retained.catalogFeed, value.block);
+
+  // The production pins never trust the golden test key.
+  await assert.rejects(
+    stageProductionAssets(stageOptions(value, { catalogTrust: undefined })),
+    /catalog feed is invalid: row 0 does not verify \(CATALOG_KEY_UNTRUSTED\)/u,
+  );
+});
+
+test("a site without a feed stages unchanged and reports no feed", async (t) => {
+  const value = await fixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const result = await stageProductionAssets({
+    repositoryRoot: value.root,
+    sourceDirectory: value.source,
+    destinationDirectory: value.destination,
+  });
+  assert.equal(result.catalogFeed, null);
+  assert.equal(result.files, Object.keys(value.generatedFiles).length + 1);
+});
+
+test("a staged signed version is immutable but cannot become latest without a proven promotion", async (t) => {
+  const value = await catalogFeedFixture({ promoted: 3 });
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  assert.equal(value.block.latestVersion, 3);
+  assert.deepEqual(value.feed.map(({ version }) => version), [3, 4, 3]);
+  await stageProductionAssets(stageOptions(value));
+  await replaceFeedFile(value, "catalog/v1/latest.json", signedEnvelope(PAYLOAD_4), { version: 4 });
+  const manifest = await readManifest(value);
+  manifest.catalogFeed.latestVersion = 4;
+  const latest = manifest.catalogFeed.files.at(-1);
+  for (const key of ["sourcePath", "digest", "keyId"]) latest[key] = manifest.catalogFeed.files[1][key];
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /latest does not match the proven promotion history/u);
+});
+
+test("a promotion receipt with valid Git provenance must match the signed history", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  await writeFile(join(value.publishedDirectory, catalogPublishedFileName(4, "promotion")), "{}");
+  git(value.root, ["add", "config"]);
+  git(value.root, ["commit", "--quiet", "-m", "corrupt promotion receipt"]);
+  const manifest = await readManifest(value);
+  manifest.catalogFeed.source = await createPublicReleaseSourceProvenance({
+    repositoryRoot: value.root,
+    sourceRoot: value.publishedDirectory,
+    sourceFiles: [catalogPublishedFileName(3, "envelope"), catalogPublishedFileName(4, "envelope"),
+      catalogPublishedFileName(4, "promotion")].map((path) => join(value.publishedDirectory, path)),
+  });
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /published promotion history does not verify/u);
+});
+
+test("catalog paths outside the feed grammar or the block are refused", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const originalManifest = await readManifest(value);
+  const envelope = value.feed[0].text;
+  for (const path of [
+    "catalog/v1/manifest-0.json",
+    "catalog/v1/manifest-02.json",
+    "catalog/v1/manifest-3.json.bak",
+    "catalog/v1/nested/manifest-3.json",
+    "catalog/v2/latest.json",
+    "catalog/v1/index.json",
+    "catalog/latest.json",
+  ]) {
+    await serveSiteFile(value, path, envelope);
+    await assert.rejects(stageProductionAssets(stageOptions(value)),
+      /unsafe or unsupported file entry/u, path);
+    await rm(join(value.source, ...path.split("/")));
+    await writeManifest(value, originalManifest);
+  }
+
+  // Version 1 is never served, even as a well-formed feed path.
+  await serveSiteFile(value, "catalog/v1/manifest-1.json", signedEnvelope(PAYLOAD_1));
+  await assert.rejects(stageProductionAssets(stageOptions(value)),
+    /unsupported block shape/u);
+  const manifest = await readManifest(value);
+  manifest.catalogFeed.files.unshift({
+    ...fileRow("catalog/v1/manifest-1.json", signedEnvelope(PAYLOAD_1)),
+    version: 1,
+    sourcePath: "manifest-0001.envelope.json",
+    digest: NODE_CATALOG_CRYPTO.digest(PAYLOAD_1),
+    keyId: GOLDEN.keyId,
+  });
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value)),
+    /row 0/u);
+});
+
+test("a tampered envelope, a latest mismatch, a version gap and a missing block or file are refused", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const original = await readManifest(value);
+  const texts = new Map(value.feed.map((file) => [file.path, file.text]));
+  const restore = async () => {
+    for (const [path, text] of texts) await serveSiteFile(value, path, text);
+    await writeManifest(value, original);
+  };
+
+  // A changed payload character under the original signature.
+  const parsed = JSON.parse(texts.get("catalog/v1/manifest-4.json"));
+  const at = parsed.payload.indexOf("A", 200);
+  const tampered = JSON.stringify({ ...parsed, payload: `${parsed.payload.slice(0, at)}B${parsed.payload.slice(at + 1)}` });
+  await replaceFeedFile(value, "catalog/v1/manifest-4.json", tampered);
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /row 1 does not verify \(CATALOG_SIGNATURE_INVALID\)/u);
+  await restore();
+
+  // latest.json holding an older signed version, then another signed copy of the latest version.
+  await replaceFeedFile(value, "catalog/v1/latest.json", texts.get("catalog/v1/manifest-3.json"));
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /row 2 does not carry its signed version/u);
+  await restore();
+  await replaceFeedFile(value, "catalog/v1/latest.json", signedEnvelope(PAYLOAD_4, GOLDEN_B), { keyId: GOLDEN_B.keyId });
+  await assert.rejects(stageProductionAssets(stageOptions(value, { catalogTrust: BOTH_GOLDEN_TRUST })),
+    /latest\.json is not the latest manifest/u);
+  await restore();
+
+  // A version gap: manifest-2 dropped from the block and the site.
+  {
+    const manifest = await readManifest(value);
+    manifest.catalogFeed.files = manifest.catalogFeed.files.filter((row) => row.version !== 2);
+    manifest.files = manifest.files.filter((row) => row.path !== "catalog/v1/manifest-3.json");
+    await writeManifest(value, manifest);
+    await rm(join(value.source, "catalog", "v1", "manifest-3.json"));
+    await assert.rejects(stageProductionAssets(stageOptions(value)),
+      /unsupported block shape/u);
+    await restore();
+  }
+
+  // Feed files without a block, and a block whose file is missing or differs.
+  {
+    const manifest = await readManifest(value);
+    delete manifest.catalogFeed;
+    await writeManifest(value, manifest);
+    await assert.rejects(stageProductionAssets(stageOptions(value)),
+      /catalog files without a catalogFeed block/u);
+    await restore();
+  }
+  {
+    const manifest = await readManifest(value);
+    manifest.files = manifest.files.filter((row) => row.path !== "catalog/v1/manifest-4.json");
+    await writeManifest(value, manifest);
+    await rm(join(value.source, "catalog", "v1", "manifest-4.json"));
+    await assert.rejects(stageProductionAssets(stageOptions(value)),
+      /unsupported block shape/u);
+    await restore();
+  }
+  {
+    const manifest = await readManifest(value);
+    manifest.catalogFeed.files[0].sha256 = "0".repeat(64);
+    await writeManifest(value, manifest);
+    await assert.rejects(stageProductionAssets(stageOptions(value)), /catalog feed is invalid: row 0\./u);
+    await restore();
+  }
+  for (const mutate of [
+    (block) => { block.latestVersion = 1; },
+    (block) => { block.latestVersion = Number.MAX_SAFE_INTEGER; },
+    (block) => { block.channel = "staging"; },
+    (block) => { block.schemaVersion = "usage-monitor-release-site-catalog-feed-v2"; },
+    (block) => { block.extra = true; },
+  ]) {
+    const manifest = await readManifest(value);
+    mutate(manifest.catalogFeed);
+    await writeManifest(value, manifest);
+    await assert.rejects(stageProductionAssets(stageOptions(value)), /unsupported block shape/u);
+    await restore();
+  }
+  await stageProductionAssets(stageOptions(value));
+});
+
+test("a separately signed baseline cannot replace the catalog anchor", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const fork = JSON.parse(PAYLOAD_3);
+  fork.models[0].label = "Synthetic label";
+  const payload = JSON.stringify(fork);
+  await replaceFeedFile(value, "catalog/v1/manifest-3.json", signedEnvelope(payload));
+  const manifest = await readManifest(value);
+  manifest.catalogFeed.files[0].digest = NODE_CATALOG_CRYPTO.digest(payload);
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /does not match the catalog anchor/u);
+});
+
+test("a separately signed fork cannot replace a successor in the staged feed", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const fork = JSON.stringify({ ...JSON.parse(PAYLOAD_4), previousDigest: "0".repeat(64) });
+  await replaceFeedFile(value, "catalog/v1/manifest-4.json", signedEnvelope(fork));
+  const manifest = await readManifest(value);
+  manifest.catalogFeed.files[1].digest = NODE_CATALOG_CRYPTO.digest(fork);
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value)), /row 1 breaks the signed chain/u);
+});
+
+test("the feed's source provenance is proven at the public source commit, pinned or checked out", async (t) => {
+  const value = await catalogFeedFixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const original = await readManifest(value);
+  const manifestSha256 = async () => createHash("sha256")
+    .update(await readFile(join(value.source, "release-site-manifest.json")))
+    .digest("hex");
+  // Captured while the working tree still holds the records of the pinned commit.
+  const withVersionOne = await createPublicReleaseSourceProvenance({
+    repositoryRoot: value.root,
+    sourceRoot: value.publishedDirectory,
+    sourceFiles: [
+      join(value.publishedDirectory, catalogPublishedFileName(1, "payload")),
+      ...[3, 4].map((version) =>
+        join(value.publishedDirectory, catalogPublishedFileName(version, "envelope"))),
+      join(value.publishedDirectory, catalogPublishedFileName(4, "promotion")),
+    ],
+  });
+
+  // A committed record that no longer matches the served bytes.
+  await writeFile(join(value.publishedDirectory, "manifest-0003.envelope.json"),
+    signedEnvelope(PAYLOAD_3, GOLDEN_B));
+  git(value.root, ["add", "config"]);
+  git(value.root, ["commit", "--quiet", "-m", "changed published record"]);
+  await assert.rejects(stageProductionAssets(stageOptions(value)),
+    /does not match the source snapshot: manifest-0003\.envelope\.json/u);
+
+  // Pinned to the commit that carried the served records, it stages; pinned
+  // to the commit before them, the records are missing.
+  await stageProductionAssets(stageOptions(value, {
+    retainedPublicSourceCommit: value.catalogCommit,
+    expectedLiveManifestSha256: await manifestSha256(),
+  }));
+  const beforeRecords = git(value.root, ["rev-parse", `${value.catalogCommit}~1`]).trim();
+  await assert.rejects(stageProductionAssets(stageOptions(value, {
+    retainedPublicSourceCommit: beforeRecords,
+    expectedLiveManifestSha256: await manifestSha256(),
+  })), /Pinned public release source is (?:missing|not a regular file): manifest-0004\.promotion\.json/u);
+
+  // The provenance must name exactly the served envelopes, under config/catalog/published.
+  const manifest = structuredClone(original);
+  manifest.catalogFeed.source = withVersionOne;
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value, {
+    retainedPublicSourceCommit: value.catalogCommit,
+    expectedLiveManifestSha256: await manifestSha256(),
+  })), /unexpected promotion source record/u);
+  manifest.catalogFeed.source = { ...original.catalogFeed.source, root: "apps/web/public" };
+  await writeManifest(value, manifest);
+  await assert.rejects(stageProductionAssets(stageOptions(value, {
+    retainedPublicSourceCommit: value.catalogCommit,
+    expectedLiveManifestSha256: await manifestSha256(),
+  })), /does not match the source snapshot/u);
+});
+
+test("the site's source provenance must name the community entry; another root names its own files", async (t) => {
+  const value = await fixture();
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const manifest = await readManifest(value);
+  const partial = await createPublicReleaseSourceProvenance({
+    repositoryRoot: value.root,
+    sourceRoot: value.publicSource,
+    sourceFiles: [join(value.publicSource, "community.html")],
+  });
+  await writeManifest(value, { ...manifest, source: partial });
+  await assert.rejects(stageProductionAssets({
+    repositoryRoot: value.root,
+    sourceDirectory: value.source,
+    destinationDirectory: value.destination,
+  }), /Generated public release provenance is incomplete/u);
+  const verify = (requiredFiles) => verifyPublicReleaseSourceProvenance({
+    repositoryRoot: value.root,
+    expectedSourceCommit: value.sourceCommit,
+    provenance: partial,
+    requiredFiles,
+  });
+  await verify(["community.html"]);
+  await verify([]);
+  await assert.rejects(verify(["community.js"]), /provenance is incomplete/u);
+  for (const invalid of [["../community.html"], ["/community.html"], "community.html", [""]]) {
+    await assert.rejects(verify(invalid), /required files are invalid/u);
+  }
 });

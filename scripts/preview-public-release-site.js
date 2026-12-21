@@ -42,7 +42,7 @@ const MODEL_PERFORMANCE_PERIODS = Object.freeze(["1", "7", "30", "all"]);
 const MODEL_PERFORMANCE_SPEED_MODES = Object.freeze(["standard", "fast", "ultrafast"]);
 // Statuses the model-performance read may legitimately answer with a JSON body
 // the page renders: a published slot, or an explicit unpublished/unknown slot.
-const MODEL_PERFORMANCE_PASSTHROUGH_STATUSES = new Set([404]);
+const MODEL_PERFORMANCE_PASSTHROUGH_STATUSES = new Set([400, 404, 422]);
 export const SYNTHETIC_MODEL_PERFORMANCE_FIXTURE_HEADER =
   "x-tibotattle-preview-fixture";
 export const SYNTHETIC_MODEL_PERFORMANCE_FIXTURE_LABEL =
@@ -629,22 +629,25 @@ function writePreviewJson(response, mode, status, value, method, extraHeaders = 
 }
 
 /**
- * Accept exactly one `period` and one `speedMode`, each a reviewed enum value.
+ * Accept one `period` and one `speedMode`, and optionally format 2.
  * The returned object is rebuilt in canonical order, so the forwarded query
  * never carries a caller-chosen spelling, order, or extra parameter.
  */
 export function safeModelPerformanceQuery(url) {
   const names = [...url.searchParams.keys()];
-  if (names.length !== 2
+  if ((names.length !== 2 && names.length !== 3)
       || url.searchParams.getAll("period").length !== 1
-      || url.searchParams.getAll("speedMode").length !== 1) {
+      || url.searchParams.getAll("speedMode").length !== 1
+      || names.some(name => !["period", "speedMode", "format"].includes(name))
+      || url.searchParams.getAll("format").length > 1
+      || (url.searchParams.has("format") && url.searchParams.get("format") !== "2")) {
     return null;
   }
   const period = url.searchParams.get("period");
   const speedMode = url.searchParams.get("speedMode");
   return MODEL_PERFORMANCE_PERIODS.includes(period)
       && MODEL_PERFORMANCE_SPEED_MODES.includes(speedMode)
-    ? { period, speedMode }
+    ? { period, speedMode, ...(url.searchParams.has("format") ? { format: "2" } : {}) }
     : null;
 }
 
@@ -799,6 +802,7 @@ async function proxyCommunityModelPerformance({
   target.search = new URLSearchParams([
     ["period", query.period],
     ["speedMode", query.speedMode],
+    ...(query.format === "2" ? [["format", "2"]] : []),
   ]).toString();
   try {
     const remote = await fetchBounded(

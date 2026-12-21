@@ -311,7 +311,8 @@ async function deployHarness({
     expected = null;
   }
   const afterDeploy = expected === null ? baseline : deployed(expected, SOURCE, versionId(999));
-  const calls = { captures: 0, queries: 0, inspected: 0, wrangler: [], installed: null, snapshots: 0, logs: [], origin: [] };
+  const calls = { captures: 0, queries: 0, inspected: 0, wrangler: [], installed: null, snapshots: 0, logs: [], origin: [],
+    catalogFeedCandidates: [] };
   let isDeployed = false;
   const lock = coordinationFixture();
   const configPath = join(snapshotRoot, "apps", "worker", "wrangler.jsonc");
@@ -352,7 +353,15 @@ async function deployHarness({
     releasePreflight: async () => ({ state: "ready", blockers: [] }),
     checkWorkspacePackages: async () => {},
     checkEndpoints: async () => {},
-    stageAssets: async () => {},
+    // A staged site without a static catalog feed, as stageProductionAssets
+    // reports it. The feed's monotonicity against the live site is the shared
+    // deploy step (production-deploy.check.mjs covers the real recheck); here
+    // it only records the staged block it was given.
+    stageAssets: async () => ({ catalogFeed: null }),
+    catalogFeedRecheck: async ({ candidate }) => {
+      calls.catalogFeedCandidates.push(candidate);
+      return { ok: true, code: null };
+    },
     log: (line) => calls.logs.push(line),
     typedProduction: {
       inventory: inventoryOf(baseline),
@@ -473,6 +482,8 @@ test("a worker-mode edge deploy installs the typed render with only main and EDG
   assert.equal(record.state.typed.liveConfigurationFingerprint, baseline.fingerprint);
   assert.equal(record.state.outcome, "verified");
   assert.deepEqual(harness.lock.events, ["acquire", "release"]);
+  // The edge path keeps the shared static catalog feed gate on the staged block.
+  assert.deepEqual(harness.calls.catalogFeedCandidates, [null, null]);
 });
 
 test("the same typed deploy without --edge-mode installs the plain render with no edge pin or receipt", async () => {
@@ -841,6 +852,7 @@ test("a fenced -> gcp deploy passes with an origin commit other than the source 
   const record = await readOperation(harness.operationDirectory);
   assert.equal(record.state.typed.edge.originCommit, ORIGIN_COMMIT);
   assert.equal(record.state.typed.edge.expectedLiveConfigurationFingerprint, harness.expected.fingerprint);
+  assert.deepEqual(harness.calls.catalogFeedCandidates, [null, null]);
 });
 
 test("gcp refuses public health without deployment.sourceCommit, the fast-path test health shape", async () => {

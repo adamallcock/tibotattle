@@ -13,7 +13,7 @@ import { RELEASE_EVIDENCE_SCHEMA_VERSION } from '../config/release-evidence.js';
 import { buildPublicReleaseSite, parseArgs } from '../scripts/build-public-release-site.js';
 import {
   inspectWebReleaseScope, verifyWebReleaseCoordinatedModelCatalogProof, verifyWebReleaseReceipt,
-  writeWebReleaseReceipt, MODEL_CATALOG_BROWSER_MIRROR_PATH, MODEL_CATALOG_CANONICAL_PATH,
+  writeWebReleaseReceipt, MODEL_CATALOG_BROWSER_MIRROR_PATH, MODEL_CATALOG_GENERATED_PATH,
   WEB_RELEASE_MANIFEST_PATH,
 } from '../scripts/web-release-lane.js';
 import {
@@ -100,7 +100,7 @@ test('the coordinated site uses the exact tagged catalog and ordinary releases k
   const root = await mkdtemp(join(tmpdir(), 'coordinated-model-site-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const run = (...args) => execFileSync('/usr/bin/git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
-  const catalog = join(root, MODEL_CATALOG_CANONICAL_PATH);
+  const catalog = join(root, MODEL_CATALOG_GENERATED_PATH);
   const publicMirror = join(root, MODEL_CATALOG_BROWSER_MIRROR_PATH);
   const sourceDirectory = join(root, 'packages/telemetry-contract/src');
   const publicDirectory = join(root, 'apps/web/public');

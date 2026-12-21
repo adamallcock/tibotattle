@@ -454,13 +454,16 @@ function publicAllowanceSummary(value) {
  * outside the closed contract. All-or-nothing: a partly valid block is never
  * partly trusted. Returns a map of model id to its validated presentation.
  */
-function publicModelMetadata(value) {
+function publicModelMetadata(value, allowPreviouslyUnpriced = false) {
   if (!Array.isArray(value) || value.length > PUBLIC_MODEL_METADATA_MAX_ENTRIES) return null;
   const entries = new Map();
   for (const entry of value) {
     if (!exactObject(entry, ["id", "label", "family", "order"])
         || typeof entry.id !== "string" || !PUBLIC_MODEL_ID_PATTERN.test(entry.id)
-        || PUBLIC_MODEL_CATALOG_EXCLUDED_IDS.has(entry.id) || entries.has(entry.id)
+        || (PUBLIC_MODEL_CATALOG_EXCLUDED_IDS.has(entry.id)
+          && !(allowPreviouslyUnpriced && REVIEWED_MODEL_CATALOG.some(model => model.id === entry.id && model.provider === "openai_codex"
+            && model.allowanceTrack === "primary" && PUBLIC_ALLOWANCE_WITHOUT_PRICE.has(model.id))))
+        || entries.has(entry.id)
         || typeof entry.label !== "string" || !PUBLIC_MODEL_LABEL_PATTERN.test(entry.label)
         || typeof entry.family !== "string" || !PUBLIC_MODEL_FAMILY_PATTERN.test(entry.family)
         || !Number.isSafeInteger(entry.order) || entry.order < 0
@@ -610,10 +613,14 @@ export function normalizePublicAllowanceBreakdowns(value, publishedDays, nowMs =
     || isMetadataVersion;
   // A malformed block is ignored whole and reported, never partly trusted: the
   // page then draws only this build's own list, minus any held-back model.
-  const metadata = hasMetadataBlock ? publicModelMetadata(value.modelConfig) : null;
+  const metadata = hasMetadataBlock ? publicModelMetadata(value.modelConfig, declared !== null) : null;
   const modelMetadata = !hasMetadataBlock ? "absent" : metadata === null ? "rejected" : "applied";
-  const modelConfig = chartedModelsWith([...(metadata ?? [])].map(
-    ([modelId, entry]) => ({ modelId, ...entry })));
+  const publishedModels = [...(metadata ?? [])].map(([modelId, entry]) => ({ modelId, ...entry }));
+  // Four-plan publications carry the complete reviewed public roster. The
+  // frozen v1.3 reader retains its original presentation behavior.
+  const modelConfig = declared !== null && metadata !== null
+    ? publishedModels.sort((left, right) => left.order - right.order).map(Object.freeze)
+    : chartedModelsWith(publishedModels);
   const knownModelIds = new Set([...PUBLIC_ALLOWANCE_MODELS.known, ...modelConfig.map(model => model.modelId)]);
   // On v1.3-v1.5 the block is the served catalog's public roster, and the only
   // authority that can name a held-back roster model. A model a valid block
@@ -970,6 +977,91 @@ function normalizedDailyDay(candidate) {
   };
 }
 
+/** Reviewed historical corrections are disclosed only for days in this response. */
+function normalizedCatalogDisclosures(value, from, to, days) {
+  if (!Array.isArray(value) || value.length > days.length) return null;
+  const allowed = new Set(days.map(day => day.day));
+  const seen = new Set();
+  const result = [];
+  for (const item of value) {
+    if (!exactObject(item, ["day", "manifestVersion", "reportSha256", "kind", "recordedAt"])
+        || !publicDay(item.day) || item.day < from || item.day > to || !allowed.has(item.day) || seen.has(item.day)
+        || !Number.isSafeInteger(item.manifestVersion) || item.manifestVersion < 1 || item.manifestVersion > 2147483647
+        || typeof item.reportSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(item.reportSha256)
+        || item.kind !== "historical_catalog_correction" || typeof item.recordedAt !== "string"
+        || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(item.recordedAt)
+        || !Number.isFinite(Date.parse(item.recordedAt))
+        || new Date(item.recordedAt).toISOString() !== item.recordedAt) return null;
+    seen.add(item.day);
+    result.push({ day: item.day, manifestVersion: item.manifestVersion, reportSha256: item.reportSha256,
+      kind: item.kind, recordedAt: new Date(item.recordedAt).toISOString() });
+  }
+  return result;
+}
+
+// This descriptor is supplied by the same origin that publishes the daily
+// estimates. An absent descriptor denotes an older response. A malformed one
+// remains explicitly rejected so the view cannot fall back to a stale claim.
+function normalizedCatalogPricing(value) {
+  if (!exactObject(value, ["manifestVersion", "manifestDigest", "publishedAt", "catalogVersion", "registrySha256", "pricingMethodVersion"])
+      || !Number.isSafeInteger(value.manifestVersion) || value.manifestVersion < 2 || value.manifestVersion > 2147483647
+      || typeof value.manifestDigest !== "string" || !/^[a-f0-9]{64}$/u.test(value.manifestDigest)
+      || typeof value.publishedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u.test(value.publishedAt)
+      || !publicDay(value.publishedAt.slice(0, 10)) || !Number.isFinite(Date.parse(value.publishedAt))
+      || new Date(value.publishedAt).toISOString() !== value.publishedAt.replace(/(T\d\d:\d\d:\d\d)Z$/u, "$1.000Z")
+      || typeof value.catalogVersion !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/u.test(value.catalogVersion)
+      || typeof value.registrySha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.registrySha256)
+      || typeof value.pricingMethodVersion !== "string"
+      || !/^server-api-price-equivalent-v\d+\.\d+$/u.test(value.pricingMethodVersion)) return null;
+  return { manifestVersion: value.manifestVersion, manifestDigest: value.manifestDigest, publishedAt: value.publishedAt,
+    catalogVersion: value.catalogVersion,
+    registrySha256: value.registrySha256, pricingMethodVersion: value.pricingMethodVersion };
+}
+
+function normalizedCompiledCatalogPricing(value) {
+  if (!exactObject(value, ["registrySha256", "pricingMethodVersion"])
+      || typeof value.registrySha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.registrySha256)
+      || typeof value.pricingMethodVersion !== "string"
+      || !/^server-api-price-equivalent-v\d+\.\d+$/u.test(value.pricingMethodVersion)) return null;
+  return { registrySha256: value.registrySha256, pricingMethodVersion: value.pricingMethodVersion };
+}
+
+function normalizedPublishedCatalogPricing(value, days, active) {
+  // Up to eight earlier signatures plus the built-in pricing table. The
+  // latter never supplies a document digest or publication timestamp.
+  if (!Array.isArray(value) || value.length > 9) return null;
+  const byDay = new Map(days.map(day => [day.day, day.apiEquivalentSpend]));
+  const seen = new Set();
+  const versions = new Set();
+  const result = [];
+  let signed = 0;
+  for (const group of value) {
+    if (!Array.isArray(group?.days) || group.days.length < 1 || group.days.length > days.length
+        || versions.has(group.manifestVersion)) return null;
+    const { days: groupDays, ...fields } = group;
+    let descriptor;
+    if (fields.manifestVersion === 1) {
+      const { manifestVersion, ...identity } = fields;
+      const compiled = normalizedCompiledCatalogPricing(identity);
+      if (!compiled || !active || active.manifestVersion < 2) return null;
+      descriptor = { manifestVersion, ...compiled };
+    } else {
+      descriptor = normalizedCatalogPricing(fields);
+      if (descriptor === null || ++signed > 8) return null;
+    }
+    if (active?.manifestVersion === descriptor.manifestVersion) return null;
+    versions.add(group.manifestVersion);
+    for (const day of groupDays) {
+      const spend = byDay.get(day);
+      if (seen.has(day) || !spend || spend.registrySha256 !== descriptor.registrySha256
+          || spend.pricingMethodVersion !== descriptor.pricingMethodVersion) return null;
+      seen.add(day);
+    }
+    result.push({ ...descriptor, days: [...groupDays] });
+  }
+  return result;
+}
+
 /**
  * Normalizes one /community/daily response into a closed, render-safe shape.
  * Anything the page would have to guess about — schema drift, invalid days,
@@ -1001,6 +1093,15 @@ export function normalizeCommunityDailySeries(payload, { nowMs = Date.now(), ret
     }
     days.push(normalized);
   }
+  // An invalid correction record cannot become an apparently uncorrected
+  // series in either the live view or a subsequent cached read.
+  const catalogDisclosures = Object.hasOwn(payload, "catalogDisclosures")
+    ? normalizedCatalogDisclosures(payload.catalogDisclosures, from, to, days) : [];
+  if (catalogDisclosures === null
+      || (Object.hasOwn(payload, "catalogPricing") && Object.hasOwn(payload, "compiledCatalogPricing"))) {
+    return { state: "unsupported_schema", days: [] };
+  }
+  const activePricing = normalizedCatalogPricing(payload.catalogPricing);
   return {
     state: days.length === 0 ? "none_published" : "published",
     from,
@@ -1011,6 +1112,12 @@ export function normalizeCommunityDailySeries(payload, { nowMs = Date.now(), ret
     // Community-wide, not per-day: the lane measures gaps between consecutive
     // requests across the whole published window.
     cacheRetention: normalizedCacheRetention(payload.cacheRetention),
+    catalogDisclosures,
+    ...(Object.hasOwn(payload, "catalogPricing") ? { catalogPricing: activePricing } : {}),
+    ...(Object.hasOwn(payload, "compiledCatalogPricing")
+      ? { compiledCatalogPricing: normalizedCompiledCatalogPricing(payload.compiledCatalogPricing) } : {}),
+    ...(Object.hasOwn(payload, "publishedCatalogPricing")
+      ? { publishedCatalogPricing: normalizedPublishedCatalogPricing(payload.publishedCatalogPricing, days, activePricing) } : {}),
     days,
   };
 }
@@ -1031,6 +1138,7 @@ export const COMMUNITY_DAILY_CACHE_SCHEMA_IDENTITY = [
   COMMUNITY_ALLOWANCE_PRO20_PROMAX_BASIS,
   COMMUNITY_ALLOWANCE_PRO20_PROMAX_NORMALIZATION,
   COMMUNITY_DAILY_SPEND_BASIS,
+  "catalog-pricing-and-corrections-v2",
   ...COMMUNITY_ALLOWANCE_BREAKDOWN_SCHEMA_VERSIONS,
 ].join("|");
 
@@ -1159,6 +1267,10 @@ export function projectCommunityDailyPayloadForCache(payload, { nowMs = Date.now
     ...(series.breakdowns === null
       ? {}
       : { allowanceBreakdowns: cachedBreakdowns(series.breakdowns) }),
+    ...(series.catalogDisclosures.length === 0 ? {} : { catalogDisclosures: series.catalogDisclosures }),
+    ...(Object.hasOwn(series, "catalogPricing") ? { catalogPricing: series.catalogPricing } : {}),
+    ...(Object.hasOwn(series, "compiledCatalogPricing") ? { compiledCatalogPricing: series.compiledCatalogPricing } : {}),
+    ...(Object.hasOwn(series, "publishedCatalogPricing") ? { publishedCatalogPricing: series.publishedCatalogPricing } : {}),
     days: series.days.map(cachedDay),
   };
 }
@@ -1178,6 +1290,7 @@ export function projectCommunityDailyPayloadForCache(payload, { nowMs = Date.now
 // dropped and counted in `omittedModels` instead of refusing the whole slot.
 // The reader also requires the body to describe the slot it asked for.
 export const COMMUNITY_MODEL_PERFORMANCE_SCHEMA_VERSION = "community-model-performance-v1";
+export const COMMUNITY_MODEL_PERFORMANCE_V2_SCHEMA_VERSION = "community-model-performance-v2";
 const COMMUNITY_MODEL_PERFORMANCE_METHOD_VERSION = "performance-histogram-pool-type7-bounds-v1";
 const COMMUNITY_MODEL_PERFORMANCE_POPULATION = "reported_samples";
 export const COMMUNITY_MODEL_PERFORMANCE_PERIODS = Object.freeze(["1", "7", "30", "all"]);
@@ -1389,7 +1502,7 @@ function normalizedPerformanceModel(value, interval, startEpoch, endEpoch) {
   };
 }
 
-function normalizedPerformancePublication(value, period, speedMode) {
+function normalizedPerformancePublication(value, period, speedMode, catalogLabels = null) {
   assertPerformancePayloadBounds(value);
   if (!closedRecord(value, COMMUNITY_MODEL_PERFORMANCE_KEYS)
       || value.schemaVersion !== COMMUNITY_MODEL_PERFORMANCE_SCHEMA_VERSION
@@ -1428,9 +1541,11 @@ function normalizedPerformancePublication(value, period, speedMode) {
     }
     seen.add(key);
     const label = model.provider === COMMUNITY_MODEL_PERFORMANCE_PROVIDER
-      ? PUBLIC_PERFORMANCE_MODEL_LABELS.get(model.modelId)
+      ? (catalogLabels ?? PUBLIC_PERFORMANCE_MODEL_LABELS).get(model.modelId)
       : undefined;
     if (label === undefined) {
+      // Version 2 is already filtered to the verified public roster.
+      if (catalogLabels !== null) refusePerformance();
       omittedModels.models += 1;
       omittedModels.turns += model.turns;
       if (!Number.isSafeInteger(omittedModels.turns)) refusePerformance();
@@ -1485,6 +1600,22 @@ export function normalizeCommunityModelPerformance(payload, { period, speedMode,
   }
   if (payload === null || payload === undefined) return empty("service_unavailable");
   try {
+    if (payload.schemaVersion === COMMUNITY_MODEL_PERFORMANCE_V2_SCHEMA_VERSION) {
+      assertPerformancePayloadBounds(payload);
+      if (!closedRecord(payload, ["schemaVersion", "performance", "catalog"])
+          || !closedRecord(payload.catalog, ["manifestVersion", "manifestDigest", "modelConfig"])) refusePerformance();
+      const { manifestVersion, manifestDigest, modelConfig } = payload.catalog;
+      if (!Number.isSafeInteger(manifestVersion) || manifestVersion < 1 || manifestVersion > 2147483647
+          || (manifestVersion === 1 ? manifestDigest !== null
+            : typeof manifestDigest !== "string" || !/^[a-f0-9]{64}$/u.test(manifestDigest))) refusePerformance();
+      const metadata = publicModelMetadata(modelConfig, true);
+      if (metadata === null || metadata.size === 0
+          || [...metadata].some(([id]) => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u.test(id))) refusePerformance();
+      const orders = new Set([...metadata.values()].map(entry => entry.order));
+      if (orders.size !== metadata.size || [...orders].some(order => order >= metadata.size)) refusePerformance();
+      const labels = new Map([...metadata].map(([id, entry]) => [id, entry.label]));
+      return normalizedPerformancePublication(payload.performance, period, speedMode, labels);
+    }
     return normalizedPerformancePublication(payload, period, speedMode);
   } catch {
     return empty("unsupported_schema");
@@ -1547,10 +1678,14 @@ export class PublicCommunityClient {
         || !COMMUNITY_MODEL_PERFORMANCE_SPEED_MODES.includes(speedMode)) {
       throw new RangeError("Unsupported community model performance slot.");
     }
-    return readPublicJson(
-      this.fetchImpl,
-      `${COMMUNITY_ROOT}/community/model-performance?period=${period}&speedMode=${speedMode}`,
-      signal,
-    );
+    const path = `${COMMUNITY_ROOT}/community/model-performance?period=${period}&speedMode=${speedMode}`;
+    try {
+      return await readPublicJson(this.fetchImpl, `${path}&format=2`, signal);
+    } catch (error) {
+      // Older origins can reject the new query parameter. Preserve the
+      // original v1 read for those origins; other failures retain their state.
+      if (error.status !== 400 && error.status !== 422) throw error;
+      return readPublicJson(this.fetchImpl, path, signal);
+    }
   }
 }

@@ -327,8 +327,8 @@ test("the checked-in inventory classifies every retained tool entry point and np
   // journey to final package bytes without rebuilding or publishing them.
   // The last four are the macOS credential qualification set: the fixture
   // preparer, the credentials smoke, and the loopback/intake helpers.
-  assert.equal(result.records, 170);
-  assert.equal(result.candidates.length, 171);
+  assert.equal(result.records, 172);
+  assert.equal(result.candidates.length, 173);
   assert.ok(result.aliases >= 25);
 });
 

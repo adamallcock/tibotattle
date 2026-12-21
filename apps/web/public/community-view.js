@@ -137,7 +137,16 @@ const PUBLISHED_SPEND_PRICING_IDENTITIES = Object.freeze({
   }),
 });
 
-function publishedSpendPricingIdentity(spend) {
+function publishedSpendPricingIdentity(spend, day, series) {
+  if (Object.hasOwn(series, "catalogPricing") || Object.hasOwn(series, "compiledCatalogPricing")
+      || Object.hasOwn(series, "publishedCatalogPricing")) {
+    const matches = descriptor => descriptor !== null && descriptor !== undefined
+      && spend.pricingMethodVersion === descriptor.pricingMethodVersion
+      && spend.registrySha256 === descriptor.registrySha256;
+    if (matches(series.catalogPricing) || matches(series.compiledCatalogPricing)) return "current";
+    if (series.publishedCatalogPricing?.some(group => group.days.includes(day) && matches(group))) return "historical";
+    return "unknown";
+  }
   for (const [identity, pair] of Object.entries(PUBLISHED_SPEND_PRICING_IDENTITIES)) {
     if (spend.pricingMethodVersion === pair.method && pair.registries.includes(spend.registrySha256)) {
       return identity;
@@ -146,16 +155,16 @@ function publishedSpendPricingIdentity(spend) {
   return "unknown";
 }
 
-function communityDailySpendSummary(days) {
+function communityDailySpendSummary(series) {
   let knownCostUsd = 0;
   let pricedDays = 0;
   let complete = true;
   const pricingIdentities = new Set();
-  for (const day of days) {
+  for (const day of series.days) {
     const spend = day.apiEquivalentSpend;
     complete &&= spend?.coverage === "complete";
     if (spend?.knownCostUsd === null || spend?.knownCostUsd === undefined) continue;
-    pricingIdentities.add(publishedSpendPricingIdentity(spend));
+    pricingIdentities.add(publishedSpendPricingIdentity(spend, day.day, series));
     knownCostUsd += spend.knownCostUsd;
     if (!Number.isFinite(knownCostUsd)) {
       return { knownCostUsd: null, pricedDays: 0, coverage: "unavailable", pricing: "unavailable" };
@@ -584,16 +593,21 @@ function buildCommunityAllowanceSingleChartModel(series, {
 }
 
 /**
- * Model series in display order. This page's own charted list is authoritative
- * for its own models; the entries a publication carried metadata for (the only
- * ones with a published `order`) lead, by that order, and may add models the
- * page has never seen. Every other model follows in the page's own order. The
- * input list is never reordered. Without metadata this is the page's own list.
- * `pinned` marks the page's roster models that keep a card even with no
- * estimate, while any other model is charted only when it has one.
+ * Current four-plan metadata defines the complete comparison. Earlier
+ * publications extend the built-in list. Only members of the reviewed
+ * built-in roster keep an empty card once published. A restricted or new
+ * identity also needs an estimate, even when its label is available.
  */
 function modelDefinitions(modelConfig, currentMetadata = false) {
-  return chartedModelsWith(modelConfig.filter(entry => Number.isSafeInteger(entry.order)))
+  const published = modelConfig.filter(entry => Number.isSafeInteger(entry.order));
+  const compiledAndPublished = chartedModelsWith(published);
+  // The current publication controls membership. Retain the compiled page's
+  // pinned-card policy for named models, without adding unlisted models.
+  const pinnedById = new Map(compiledAndPublished.map(entry => [entry.modelId, entry.pinned]));
+  const models = currentMetadata
+    ? published.map(entry => ({ ...entry, pinned: pinnedById.get(entry.modelId) }))
+    : compiledAndPublished;
+  return models
     .map(({ modelId, label, family, order, pinned }, index) => {
       const published = Number.isSafeInteger(order);
       return { tier: published ? 0 : 1, definition: {
@@ -1067,15 +1081,28 @@ export function renderCommunityDailySeries({
   }
   if (retained !== null) container.append(cachedEvidenceNotice(node, t, retained));
   if (series.state !== "published") {
+    summaryContainer?.replaceChildren();
     container.append(node("p", "", t(COMMUNITY_DAILY_STATE_KEYS[series.state])));
     return series.state;
   }
 
+  const corrections = series.catalogDisclosures;
+  const correction = corrections.length === 1
+    ? t("community.daily.catalogCorrectionDay", { date: formatUtcCalendarDay(corrections[0].day) })
+    : corrections.length > 1
+      ? t("community.daily.catalogCorrection", { days: new Intl.NumberFormat(locale).format(corrections.length) })
+      : null;
+
   const latest = series.days[series.days.length - 1];
   const usageEvents = sumSafeCounts(series.days.map((day) => day.totals.usageEvents));
   const tokens = sumSafeCounts(series.days.map((day) => allTokens(day.totals)));
-  const spend = communityDailySpendSummary(series.days);
+  const spend = communityDailySpendSummary(series);
   const historyDays = compact(series.days.length);
+  // Unchanged heads can retain earlier prices after replay completes.
+  // A published descriptor says nothing about the outstanding work.
+  const earlierPrices = ["historical", "mixed"].includes(spend.pricing) && series.publishedCatalogPricing?.length
+    ? t(`community.daily.catalogPricing.${spend.pricing}`) : null;
+  const catalogNote = [earlierPrices, correction].filter(Boolean).join(" ");
   const quality = node("dl", "snapshot-quality-grid");
   for (const [term, value, detail] of [
     [
@@ -1093,7 +1120,7 @@ export function renderCommunityDailySeries({
           days: historyDays,
           pricedDays: compact(spend.pricedDays),
         }),
-        ...(["historical", "mixed", "unknown"].includes(spend.pricing)
+        ...(!earlierPrices && ["historical", "mixed", "unknown"].includes(spend.pricing)
           ? [t(`community.daily.publishedPricing.${spend.pricing}`)] : []),
       ].join(" "),
     ],
@@ -1120,9 +1147,14 @@ export function renderCommunityDailySeries({
   // but a hero node outside it is not, so appending blindly would stack a
   // second copy of the figures under the first on the next refresh.
   if (summaryContainer) {
-    summaryContainer.replaceChildren(quality);
+    if (catalogNote) {
+      summaryContainer.replaceChildren(quality, node("p", "catalog-pricing-note", catalogNote));
+    } else {
+      summaryContainer.replaceChildren(quality);
+    }
   } else {
     container.append(quality);
+    if (catalogNote) container.append(node("p", "catalog-pricing-note", catalogNote));
   }
 
   appendCommunityDailyChart({ documentRef, container, series, t });

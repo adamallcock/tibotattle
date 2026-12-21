@@ -45,6 +45,11 @@ import {
   operationError,
   readOperation,
 } from "../../../scripts/lib/release-operation.mjs";
+import {
+  CatalogPublicationError,
+  assertCatalogFeedNotRegressed,
+} from "../../../scripts/lib/catalog-published.mjs";
+import { PUBLIC_RELEASE_MANIFEST_SCHEMA } from "../../../scripts/public-release-provenance.js";
 import { createProductionDeploymentLock } from "./production-deployment-lock.mjs";
 import { readPrivateProductionInventory } from "./production-reconcile.mjs";
 import { createProductionLiveProvider } from "./production-live-provider.mjs";
@@ -1696,6 +1701,117 @@ export async function recheckFencedPublicSurface({
   return { ok: true, code: null };
 }
 
+/**
+ * Read the live public release manifest's `catalogFeed` block (K-MANIFEST
+ * KC-5b): one content-free GET of the public origin's
+ * `/release-site-manifest.json` without credentials or redirects, bounded in
+ * time and size. A live site without the block returns `catalogFeed: null`.
+ * An unreachable, non-JSON or malformed live manifest is a refusal, never
+ * "no feed": the deploy cannot prove it would not regress a served feed.
+ */
+export async function readProductionLiveCatalogFeed({
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 10_000,
+} = {}) {
+  const manifestURL = new URL(
+    PRODUCTION_PUBLIC_RELEASE_MANIFEST_PATH,
+    DEPLOYMENT_ENDPOINTS.public.origin,
+  ).href;
+  let response;
+  try {
+    response = await fetchImpl(manifestURL, {
+      method: "GET",
+      headers: { accept: "application/json", "cache-control": "no-cache" },
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    return localFailure("PRODUCTION_CATALOG_FEED_LIVE_UNREACHABLE");
+  }
+  if (response?.url !== manifestURL
+      || response.status !== 200
+      || response.headers?.get("content-type")?.split(";", 1)[0]
+        !== "application/json"
+      || typeof response.body?.getReader !== "function") {
+    return localFailure("PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+  }
+  let manifest;
+  try {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > PRODUCTION_PUBLIC_RELEASE_MANIFEST_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        return localFailure("PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+      }
+      chunks.push(Buffer.from(value));
+    }
+    if (size < 1) {
+      return localFailure("PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+    }
+    const bytes = Buffer.concat(chunks, size);
+    manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    return localFailure("PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+  }
+  if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)
+      || manifest.schemaVersion !== PUBLIC_RELEASE_MANIFEST_SCHEMA || !Array.isArray(manifest.files)) {
+    return localFailure("PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+  }
+  return {
+    ok: true,
+    code: null,
+    catalogFeed: Object.hasOwn(manifest, "catalogFeed") ? manifest.catalogFeed : null,
+  };
+}
+
+/**
+ * Deploy monotonicity for the static catalog feed: once the live site serves
+ * a feed, the staged candidate must serve one too, with `latestVersion` at
+ * least the live one and every live `manifest-<N>.json` at the same path with
+ * the same sha256. A live site without a feed admits any candidate.
+ * `candidate` is the staged, verified block (`null` without a feed); any
+ * other value means the staged feed is unknown, which is refused.
+ */
+export async function recheckProductionCatalogFeed({
+  candidate,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 10_000,
+  readLiveCatalogFeed = readProductionLiveCatalogFeed,
+} = {}) {
+  if (candidate === undefined
+      || (candidate !== null && (typeof candidate !== "object" || Array.isArray(candidate)))) {
+    return localFailure("PRODUCTION_CATALOG_FEED_CANDIDATE_UNKNOWN");
+  }
+  let live;
+  try {
+    live = await readLiveCatalogFeed({ fetchImpl, timeoutMs });
+  } catch {
+    return localFailure("PRODUCTION_CATALOG_FEED_LIVE_UNREACHABLE");
+  }
+  if (live?.ok !== true || !Object.hasOwn(live, "catalogFeed")) {
+    return localFailure(typeof live?.code === "string"
+      && live.code.startsWith("PRODUCTION_CATALOG_FEED_LIVE_")
+      ? live.code
+      : "PRODUCTION_CATALOG_FEED_LIVE_INVALID");
+  }
+  try {
+    assertCatalogFeedNotRegressed({ live: live.catalogFeed, candidate });
+  } catch (error) {
+    if (error instanceof CatalogPublicationError) {
+      return localFailure("PRODUCTION_CATALOG_FEED_REGRESSION");
+    }
+    throw error;
+  }
+  return { ok: true, code: null };
+}
+
 async function runProductionDeploymentFromSnapshot({
   confirmedMigrations = null,
   wrangler,
@@ -1721,6 +1837,7 @@ async function runProductionDeploymentFromSnapshot({
   healthRecheck = recheckProductionHealth,
   publicSurfaceRecheck = recheckProductionPublicSurface,
   publicReleaseManifestRecheck = null,
+  catalogFeedRecheck = recheckProductionCatalogFeed,
   typedDeployment = null,
   typedConfigPath = null,
   retainedPublicSourceCommit = null,
@@ -1870,8 +1987,9 @@ async function runProductionDeploymentFromSnapshot({
   } catch {
     return localFailure("DEPLOYMENT_ENDPOINTS_INVALID");
   }
+  let staged;
   try {
-    await stageAssets({
+    staged = await stageAssets({
       repositoryRoot: snapshotRepositoryRoot,
       sourceDirectory: join(
         snapshotRepositoryRoot,
@@ -1941,6 +2059,28 @@ async function runProductionDeploymentFromSnapshot({
       }
     }
   }
+  // Every deploy replaces the live public site with the staged one, so the
+  // static catalog feed may never move backwards: compare the staged, verified
+  // feed block with the live one before any mutation.
+  let catalogFeed;
+  try {
+    catalogFeed = await catalogFeedRecheck({
+      candidate: staged !== null && typeof staged === "object"
+        && Object.hasOwn(staged, "catalogFeed")
+        ? staged.catalogFeed
+        : undefined,
+      fetchImpl,
+      timeoutMs: PRODUCTION_HEALTH_RECHECK_TIMEOUT_MS,
+    });
+  } catch {
+    return localFailure("PRODUCTION_CATALOG_FEED_RECHECK_FAILED");
+  }
+  if (catalogFeed?.ok !== true) {
+    return typeof catalogFeed?.code === "string"
+      && catalogFeed.code.startsWith("PRODUCTION_CATALOG_FEED_")
+      ? localFailure(catalogFeed.code)
+      : localFailure("PRODUCTION_CATALOG_FEED_RECHECK_FAILED");
+  }
   let health;
   try {
     health = await healthRecheck({
@@ -1973,6 +2113,22 @@ async function runProductionDeploymentFromSnapshot({
   if (preDeployDependency) return preDeployDependency;
 
   await beforeMutation();
+  // A different deployment may have completed between the first live read and
+  // acquiring the coordination lock. Recheck the feed while holding it.
+  try {
+    const lockedFeed = await catalogFeedRecheck({
+      candidate: staged !== null && typeof staged === "object" && Object.hasOwn(staged, "catalogFeed")
+        ? staged.catalogFeed : undefined,
+      fetchImpl,
+      timeoutMs: PRODUCTION_HEALTH_RECHECK_TIMEOUT_MS,
+    });
+    if (lockedFeed?.ok !== true) {
+      return typeof lockedFeed?.code === "string" && lockedFeed.code.startsWith("PRODUCTION_CATALOG_FEED_")
+        ? localFailure(lockedFeed.code) : localFailure("PRODUCTION_CATALOG_FEED_RECHECK_FAILED");
+    }
+  } catch {
+    return localFailure("PRODUCTION_CATALOG_FEED_RECHECK_FAILED");
+  }
   const lockedSource = verifySourceSnapshot({ workerDirectory: sourceCheckDirectory,
     expectedSourceCommit: sourceCommit, sourceCommitCheck, sourceTreeCleanCheck });
   if (!lockedSource.ok) return lockedSource;
@@ -2173,6 +2329,7 @@ async function runUncoordinatedProductionDeployment({
   healthRecheck = recheckProductionHealth,
   publicSurfaceRecheck = recheckProductionPublicSurface,
   publicReleaseManifestRecheck = recheckProductionPublicReleaseManifest,
+  catalogFeedRecheck = recheckProductionCatalogFeed,
   typedProduction = null,
   typedOperationPin = null,
   retainedPublicSourceCommit = null,
@@ -2327,6 +2484,7 @@ async function runUncoordinatedProductionDeployment({
       healthRecheck,
       publicSurfaceRecheck,
       publicReleaseManifestRecheck,
+      catalogFeedRecheck,
       typedDeployment: preparedTypedDeployment,
       typedConfigPath: typedProduction
         ? join(snapshot.workerDirectory, "wrangler.jsonc")

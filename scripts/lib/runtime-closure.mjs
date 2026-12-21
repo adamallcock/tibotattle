@@ -109,6 +109,8 @@ export const RUNTIME_TELEMETRY_CONTRACT_FILES = Object.freeze([
   "index.js",
   "package.json",
   "src/admin-model-history.js",
+  "src/catalog-manifest-keys.js",
+  "src/catalog-manifest.js",
   "src/constants.js",
   "src/envelope.js",
   "src/errors.js",

@@ -32,7 +32,8 @@
       "callers": [
         "package.json#scripts.diagnose:desktop-crash",
         "test/offline-crash-doctor.test.js",
-        "docs/reference/cli-reference.md"
+        "docs/reference/cli-reference.md",
+        "scripts/smoke-electron-macos-sparkle-transition.mjs"
       ],
       "decision": "retain_as_explicit_read_only_support_entrypoint",
       "provenance": "docs/decisions/2026-09-21-opt-in-crash-doctor.md",
@@ -202,7 +203,18 @@
         "apps/worker/scripts/typed-forward-migration.check.mjs",
         "apps/worker/scripts/typed-forward-migration.mjs",
         "apps/worker/scripts/production-release-archive.mjs",
-        "apps/worker/scripts/production-release-archive.check.mjs"
+        "apps/worker/scripts/production-release-archive.check.mjs",
+        "apps/worker/scripts/cloudflare-writer-fence.mjs",
+        "apps/worker/scripts/edge-mode-configuration.mjs",
+        "apps/worker/scripts/existing-role-forward-migration.check.mjs",
+        "apps/worker/scripts/existing-role-forward-migration.mjs",
+        "apps/worker/scripts/production-edge-mode.check.mjs",
+        "apps/worker/scripts/production-edge-mode.mjs",
+        "apps/worker/scripts/production-scheduled-analytics-deploy.check.mjs",
+        "apps/worker/scripts/production-scheduled-analytics-deploy.mjs",
+        "apps/worker/scripts/staging-edge-storage.check.mjs",
+        "apps/worker/scripts/staging-edge-storage.mjs",
+        "apps/worker/scripts/staging-edge-target.mjs"
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": "docs/runbooks/agent-release-operations.md",
@@ -389,7 +401,8 @@
         "scripts/prepare-web-release.js",
         "scripts/preview-public-release-site.js",
         "test/public-release-site.test.js",
-        "test/electron-public-site.test.js"
+        "test/electron-public-site.test.js",
+        "scripts/web-release-lane.js"
       ],
       "decision": "retain_and_relocate_after_inventory",
       "provenance": null,
@@ -464,7 +477,9 @@
         "scripts/build-public-release-site.js",
         "scripts/web-release-lane.js",
         "test/public-release-site.test.js",
-        "test/web-release-lane.test.js"
+        "test/web-release-lane.test.js",
+        "apps/worker/scripts/production-deploy.mjs",
+        "test/electron-public-site.test.js"
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": null,
@@ -485,7 +500,8 @@
         "test/web-release-lane.test.js",
         "scripts/reconcile-release-publication.mjs",
         "apps/worker/scripts/production-deploy.mjs",
-        "apps/worker/scripts/production-release-archive.mjs"
+        "apps/worker/scripts/production-release-archive.mjs",
+        "test/electron-public-site.test.js"
       ],
       "decision": "retain_as_release_qualification_entrypoint",
       "provenance": "docs/runbooks/2026-08-17-web-only-release.md",
@@ -728,7 +744,8 @@
         "test/macos-app-bundle.test.js",
         "test/public-release-site.test.js",
         "scripts/web-release-lane.js",
-        "test/web-release-lane.test.js"
+        "test/web-release-lane.test.js",
+        "test/electron-public-site.test.js"
       ],
       "decision": "retain_and_relocate_after_inventory",
       "provenance": null,
@@ -2008,7 +2025,9 @@
         "scripts/release-evidence-descriptor.js",
         "scripts/release-evidence-output.js",
         "scripts/release-evidence.js",
-        "test/release-evidence.test.js"
+        "test/release-evidence.test.js",
+        "scripts/lib/electron-public-site.mjs",
+        "test/electron-public-site.test.js"
       ],
       "decision": "retain_as_checked_in_release_contract",
       "provenance": null,
@@ -3051,7 +3070,8 @@
       "additionalAliases": [],
       "callers": [
         "scripts/build-public-release-site.js",
-        "test/electron-public-site.test.js"
+        "test/electron-public-site.test.js",
+        "scripts/web-release-lane.js"
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": "docs/runbooks/2026-08-17-web-only-release.md",
@@ -3140,6 +3160,45 @@
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": "docs/runbooks/macos-stable-release-runbook.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/lib/catalog-source.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Internal catalog data and verification library shared by reviewed publication tooling.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/web-release-lane.js",
+        "test/web-release-lane.test.js"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/decisions/2026-09-03-astra-pricing-and-model-identity.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/lib/catalog-published.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Internal catalog data and verification library shared by reviewed publication tooling.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/build-public-release-site.js",
+        "scripts/web-release-lane.js",
+        "test/public-release-site.test.js",
+        "test/web-release-lane.test.js",
+        "apps/worker/scripts/stage-production-assets.mjs",
+        "apps/worker/scripts/stage-production-assets.check.mjs",
+        "apps/worker/scripts/production-deploy.mjs",
+        "apps/worker/scripts/production-deploy.check.mjs",
+        "scripts/lib/catalog-source.mjs"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/runbooks/2026-08-17-web-only-release.md",
       "provenanceReason": null,
       "legacyPaths": []
     }

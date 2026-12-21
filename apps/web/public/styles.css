@@ -3325,6 +3325,12 @@ footer p { margin: 0; }
   line-height: 1.4;
   text-transform: uppercase;
 }
+.community-site .hero-contribution .catalog-pricing-note {
+  margin: 12px 0 0;
+  color: rgba(255, 253, 247, .8);
+  font-size: .8rem;
+  line-height: 1.5;
+}
 .community-site .hero-contribution .snapshot-quality-grid {
   grid-template-rows: auto auto auto;
   gap: 16px 18px;

@@ -171,7 +171,7 @@ function speedWireBody() {
 const unpublishedBody={error:{code:'COMMUNITY_MODEL_PERFORMANCE_UNPUBLISHED',message:'Not published.'}};
 const unknownRouteBody={error:{code:'NOT_FOUND',message:'Not found.'}};
 const unavailableBody={error:{code:'SERVICE_UNAVAILABLE',message:'Unavailable.'}};
-const SPEED_PATH='/api/v1/community/model-performance?period=all&speedMode=standard';
+const SPEED_PATH='/api/v1/community/model-performance?period=all&speedMode=standard&format=2';
 
 // One fake fetch: answers by exact path and records every request.
 function publicFetch(answers) {
@@ -384,7 +384,7 @@ test('the tour keeps the labelled synthetic demonstration on 404, 503, unreadabl
 test('a valid publication replaces the demonstration with the measured view, lazily and once',async ()=>{
  const tour=tourDocument();
  const {calls,client}=publicFetch({[SPEED_PATH]:{status:200,body:speedWireBody()},
-  '/api/v1/community/model-performance?period=7&speedMode=standard':{status:404,body:unpublishedBody}});
+  '/api/v1/community/model-performance?period=7&speedMode=standard&format=2':{status:404,body:unpublishedBody}});
  mountExampleInsights(tour.doc,tour.t,undefined,createHostedSpeedLoader(client));
  await tourSettle();
  assert.equal(tour.speeds.mount.dataset.performanceSource,'community');
@@ -398,7 +398,7 @@ test('a valid publication replaces the demonstration with the measured view, laz
  const focus=key=>tour.speeds.mount.all().find(node=>node.dataset.performanceFocus===key);
  focus('period-7').dispatch('click');
  await tourSettle();
- assert.deepEqual(calls.map(call=>call.path),[SPEED_PATH,'/api/v1/community/model-performance?period=7&speedMode=standard']);
+ assert.deepEqual(calls.map(call=>call.path),[SPEED_PATH,'/api/v1/community/model-performance?period=7&speedMode=standard&format=2']);
  assert.equal(status().dataset.state,'none');
  // Returning to the probed slot within the cadence reuses it instead of asking again.
  focus('period-all').dispatch('click');

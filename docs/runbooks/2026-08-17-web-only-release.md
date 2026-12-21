@@ -52,12 +52,10 @@ dependency update, or Wrangler configuration change.
   test or fixture file under `apps/web/test/` is refused until the lane names it.
 - The canonical message catalogue `packages/i18n/index.js`, paired with its
   regenerated browser mirror `apps/web/public/i18n.generated.js`.
-- The canonical model catalogue `packages/telemetry-contract/src/model-catalog.js`,
-  paired with both mirrors regenerated from it:
-  `apps/web/public/model-catalog.generated.js` and
-  `apps/web/public/telemetry-shared.generated.js`.
+- The reviewed catalog source and identity ledger, accompanied by an added
+  owner-signed publication or a separately reviewed promotion receipt. Published records are append-only.
 
-It rejects every other path, including `apps/macos/`, Worker source/runtime
+It rejects every other path, including `apps/electron/`, `apps/macos/`, Worker source/runtime
 code, migrations, package-lock files, and deployment configuration. No other
 file under `packages/` is admitted: not `packages/i18n/index.d.ts`, not
 `packages/telemetry-contract/index.js`, its typings, package manifest, JSON
@@ -96,69 +94,43 @@ to the production guard. A change to i18n runtime code, the package typings, or
 any other workspace package is not a web-only release; take it through the
 normal review and release path.
 
-### Model vocabulary changes
+### Signed catalog changes
 
-Model names shown on the public site come from the reviewed identity
-vocabulary, so a change edits
-`packages/telemetry-contract/src/model-catalog.js` first and then regenerates
-the mirrors with `npm run telemetry:browser:generate`. Never hand-edit
-`apps/web/public/model-catalog.generated.js`.
+Use the [catalog authoring guide](../../config/catalog/README.md) and
+`scripts/catalog-publication.mjs` to prepare, review and accept the owner-signed
+envelope in the normal source checkout. The signed chain starts at version 3.
+The production signing key remains with its owner. Version 3 is the signed
+bootstrap. Later signed versions are staged at their immutable URLs first.
 
-That generator writes two mirrors from the same canonical module. Only
-`model-catalog.generated.js` is a public site asset;
-`telemetry-shared.generated.js` is app-only and is never published - the
-release-site build and the production staging guard both refuse it by name. The
-lane admits it anyway, because a candidate that regenerated only the public
-mirror would leave the shared one stale and fail `telemetry:browser:check`.
-Commit all three files in the same candidate.
+To ship a reviewed label, model or price change through this lane, carry
+`config/catalog/catalog.source.json`, `config/catalog/identities.json`, and
+the new `config/catalog/published/manifest-NNNN.payload.json` and
+`manifest-NNNN.envelope.json` from the reviewed candidate into the isolated
+web-only candidate. If the payload was already in the deployed base, only the
+new envelope is needed. Commit the files together when they differ from the
+base. This publishes `manifest-N.json` without changing `latest.json`. The
+compiled price and model modules and both browser mirrors must remain
+byte-identical to the deployed base. The source checkout used for normal app
+development still runs the catalog generator and its checks.
 
-Admitting an app-only file into a web-only candidate is deliberate, not an
-oversight to tidy away. It is contained: the mirror is admitted only as a proven
-paired regeneration, it moves only alongside a canonical change that is itself
-restricted to literal reviewed rows, its bytes are checked by the generator, and
-it remains unpublishable by two independent guards. It therefore carries nothing
-the canonical module did not already carry. Removing it would not tighten the
-lane - it would only send model-name changes back outside it.
+After the staged version is live, prepare the promotion receipt using the
+catalog publication tool and commit only the new
+`config/catalog/published/manifest-NNNN.promotion.json` in a separate web-only
+candidate. The receipt binds the prior promoted payload, the signed version and
+the reviewed price impact. Promotion changes `latest.json` to the already
+served immutable bytes. The receipt is included in source provenance and is
+never served as a public asset. A candidate cannot promote a version that the
+live site has yet to serve at its immutable URL.
 
-The lane proves that pairing rather than trusting it. It refuses a candidate
-that:
-
-- changes the canonical module without either regenerated mirror, or changes a
-  mirror without a matching canonical change, including a rename away from any
-  of the three paths;
-- ships a mirror that does not match the canonical source, checked by running
-  the telemetry generator's own `--check` against the candidate's canonical
-  source tree - `buildPublicModelCatalogMirror` for the public model mirror and
-  the default build for the shared mirror - not by a restatement of it;
-- changes anything in the canonical module other than literal reviewed identity
-  rows. The catalogue version, the derived exports, the allowance-track and
-  pricing projections, and the reasoning-effort runtime must stay byte-identical
-  to the deployed base, so contract code cannot ride along with a site-visible
-  model name. A label is literal text with no quote or escape, so presentation
-  cannot carry an expression;
-- leaves the reviewed vocabulary incomplete, or moves it at all. Both the
-  candidate and the deployed base are validated with the telemetry-contract
-  package's own exported `assertReviewedModelCatalogCompleteness`, and their
-  identity projections must match exactly.
-
-That last refusal is the boundary of this lane. A **label** is site-visible
-copy and may change. The **vocabulary** - a model id, its provider, allowance
-track, pricing status, price identity, or its position in the catalogue - is
-reviewed against the accounting price cards, `src/export/registries.js` and the
-closed v0.2 `modelId` enum, none of which are in the web-only scope. Adding,
-removing, repricing or re-providering an identity is a normal review and release
-change; it also needs the v0.2 `usage-event.schema.json` enum updated and
-`npm test` run, so the lane refuses it by name rather than letting it ship
-half-bound.
-
-`packages/telemetry-contract/src/model-catalog-contract.js` holds that validator
-and is deliberately *not* an admissible candidate path, so a candidate cannot
-weaken the contract it is judged by. It is mirrored into the app-only
-`telemetry-shared.generated.js`, which carries the whole package contract, but
-deliberately not into the public `model-catalog.generated.js`, which carries the
-vocabulary alone: gate-time validation is never served to the public site. A
-deployed base that predates the contract cannot be used for a model-catalogue
-candidate.
+The lane verifies the entire signed chain using the pinned production keys,
+reprojects the reviewed source against the signed publication, and checks the
+identity ledger against the append-only update of the deployed base. It refuses
+unsigned source or ledger changes, edits or removals of published records,
+untrusted signatures, stale projections and changes to compiled catalog
+outputs. Pending payloads are never served. The site build serves only signed
+envelopes and the deployment guard prevents removal or replacement of any
+previously served version. The generated app modules and the bundled envelope
+list change through the normal app release process.
 
 ### Coordinated product catalog on the production edge line
 

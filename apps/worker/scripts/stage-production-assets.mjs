@@ -18,6 +18,24 @@ import {
   PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN,
   verifyPublicReleaseSourceProvenance,
 } from "../../../scripts/public-release-provenance.js";
+import {
+  CATALOG_FEED_CHANNEL,
+  CATALOG_FEED_LATEST_PATH,
+  CATALOG_FEED_MANIFEST_SCHEMA,
+  CATALOG_FEED_MINIMUM_VERSION,
+  CATALOG_PUBLISHED_DIRECTORY,
+  CATALOG_PUBLISHED_FILE_MAX_BYTES,
+  PRODUCTION_CATALOG_TRUST,
+  catalogFeedManifestPath,
+  catalogPublishedFileName,
+  verifyPublishedCatalog,
+} from "../../../scripts/lib/catalog-published.mjs";
+import {
+  CATALOG_RELEASE_ANCHOR,
+  assertCatalogManifestSuccessor,
+  verifyCatalogEnvelope,
+} from "../../../packages/telemetry-contract/src/catalog-manifest.js";
+import { NODE_CATALOG_CRYPTO } from "../../../src/platform/catalog-manifest-crypto.js";
 import { ADMIN_UI_SHARED_SOURCES } from "./generate-admin-ui-assets.mjs";
 
 const SCRIPT_DIRECTORY = dirname(fileURLToPath(import.meta.url));
@@ -88,6 +106,31 @@ const PUBLIC_RELEASE_ASSET_BASENAMES = Object.freeze([
   "x.svg",
 ]);
 const PUBLIC_RELEASE_ASSET_SET = new Set(PUBLIC_RELEASE_ASSET_BASENAMES);
+/**
+ * The static catalog feed (K-MANIFEST KC-5b) is the only nested public path:
+ * `catalog/v1/latest.json` and `catalog/v1/manifest-<N>.json`, N unpadded.
+ * Each file is an owner-signed envelope, admitted only through a verified
+ * `catalogFeed` block of the release manifest.
+ */
+const CATALOG_FEED_PATH_PATTERN =
+  /^catalog\/v1\/(?:latest|manifest-[1-9][0-9]{0,9})\.json$/u;
+const CATALOG_FEED_BLOCK_KEYS = Object.freeze([
+  "schemaVersion",
+  "channel",
+  "latestVersion",
+  "source",
+  "files",
+]);
+const CATALOG_FEED_ROW_KEYS = Object.freeze([
+  "path",
+  "version",
+  "sourcePath",
+  "bytes",
+  "sha256",
+  "digest",
+  "keyId",
+]);
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const LOCAL_ONLY_BASENAMES = Object.freeze([
   "admin-client.js",
   "admin.css",
@@ -241,7 +284,204 @@ function safeManifestPath(path) {
     && !path.split("/").some((part) => part === "" || part === "." || part === "..");
 }
 
-async function verifiedGeneratedSite(sourceDirectory) {
+function isCatalogFeedPath(path) {
+  return typeof path === "string" && CATALOG_FEED_PATH_PATTERN.test(path);
+}
+
+function hasExactKeys(value, keys) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === keys.length
+    && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function catalogFeedFailure(detail) {
+  return new Error(`Generated public catalog feed is invalid: ${detail}.`);
+}
+
+/**
+ * Verify the static catalog feed of an already byte-verified generated site.
+ * A catalog file requires a `catalogFeed` block and a block requires its
+ * files; the block names exactly `manifest-<N>.json` for N from 3 (historical
+ * versions are never served) to the highest signed version, then `latest.json`, whose bytes are
+ * those of `manifest-<latestVersion>.json`; every row matches the served
+ * bytes, and every file is an envelope that verifies under `catalogTrust`
+ * (the production pins unless a test injects trust) as the row's version,
+ * payload digest and key. Returns the block, or null for a site without one.
+ */
+async function verifiedCatalogFeed({ sourceDirectory, manifest, expectedFiles, catalogTrust }) {
+  const servedPaths = [...expectedFiles.keys()].filter(isCatalogFeedPath);
+  if (!Object.hasOwn(manifest, "catalogFeed")) {
+    if (servedPaths.length > 0) throw catalogFeedFailure("catalog files without a catalogFeed block");
+    return null;
+  }
+  const block = manifest.catalogFeed;
+  if (!hasExactKeys(block, CATALOG_FEED_BLOCK_KEYS)
+      || block.schemaVersion !== CATALOG_FEED_MANIFEST_SCHEMA
+      || block.channel !== CATALOG_FEED_CHANNEL
+      || !Number.isSafeInteger(block.latestVersion)
+      || block.latestVersion < CATALOG_FEED_MINIMUM_VERSION
+      || block.source === null || typeof block.source !== "object"
+      || !Array.isArray(block.files)
+      || block.files.length < 2 || block.files.length > 4096
+      || block.latestVersion > CATALOG_FEED_MINIMUM_VERSION + block.files.length - 2
+      || servedPaths.length !== block.files.length) {
+    throw catalogFeedFailure("unsupported block shape");
+  }
+  const rows = [];
+  const signedHighest = CATALOG_FEED_MINIMUM_VERSION + block.files.length - 2;
+  for (let version = CATALOG_FEED_MINIMUM_VERSION; version <= signedHighest; version += 1) {
+    rows.push({ path: catalogFeedManifestPath(version), version });
+  }
+  rows.push({ path: CATALOG_FEED_LATEST_PATH, version: block.latestVersion });
+  if (block.files.length !== rows.length || servedPaths.length !== rows.length) {
+    throw catalogFeedFailure("versions are not exactly 3 to signedHighest and latest");
+  }
+  const texts = new Map();
+  let previous = null;
+  for (const [index, row] of block.files.entries()) {
+    const expected = rows[index];
+    const file = expectedFiles.get(row?.path);
+    if (!hasExactKeys(row, CATALOG_FEED_ROW_KEYS)
+        || row.path !== expected.path
+        || row.version !== expected.version
+        || row.sourcePath !== catalogPublishedFileName(expected.version, "envelope")
+        || !Number.isSafeInteger(row.bytes)
+        || row.bytes < 1
+        || row.bytes > CATALOG_PUBLISHED_FILE_MAX_BYTES
+        || !SHA256_PATTERN.test(row.sha256)
+        || !SHA256_PATTERN.test(row.digest)
+        || typeof row.keyId !== "string"
+        || file === undefined
+        || file.bytes !== row.bytes
+        || file.sha256 !== row.sha256) {
+      throw catalogFeedFailure(`row ${index}`);
+    }
+    let text;
+    try {
+      text = STRICT_UTF8.decode(await readFile(join(sourceDirectory, ...row.path.split("/"))));
+    } catch {
+      throw catalogFeedFailure(`row ${index} is not UTF-8`);
+    }
+    let verified;
+    try {
+      verified = await verifyCatalogEnvelope(text, {
+        trustedKeys: catalogTrust.trustedKeys,
+        digest: NODE_CATALOG_CRYPTO.digest,
+        verifySignature: NODE_CATALOG_CRYPTO.verifySignature,
+      });
+    } catch (error) {
+      throw catalogFeedFailure(`row ${index} does not verify (${
+        typeof error?.code === "string" ? error.code : "CATALOG_ENVELOPE_INVALID"})`);
+    }
+    if (verified.version !== row.version || verified.digest !== row.digest || verified.keyId !== row.keyId) {
+      throw catalogFeedFailure(`row ${index} does not carry its signed version`);
+    }
+    if (row.version === CATALOG_RELEASE_ANCHOR.version && verified.digest !== CATALOG_RELEASE_ANCHOR.digest) {
+      throw catalogFeedFailure(`row ${index} does not match the catalog anchor`);
+    }
+    if (previous !== null && row.path !== CATALOG_FEED_LATEST_PATH) {
+      try {
+        await assertCatalogManifestSuccessor({ held: previous.manifest, heldDigest: previous.digest,
+          next: verified.manifest, digest: NODE_CATALOG_CRYPTO.digest });
+      } catch {
+        throw catalogFeedFailure(`row ${index} breaks the signed chain`);
+      }
+    }
+    previous = verified;
+    texts.set(row.path, text);
+  }
+  if (texts.get(CATALOG_FEED_LATEST_PATH) !== texts.get(catalogFeedManifestPath(block.latestVersion))) {
+    throw catalogFeedFailure("latest.json is not the latest manifest");
+  }
+  return block;
+}
+
+/**
+ * Prove the feed's source provenance at the public source commit, exactly as
+ * the site's own source closure is proven: every served file is a committed
+ * envelope under `config/catalog/published`, with equal bytes and sha256, and
+ * the provenance names nothing else.
+ */
+async function verifyCatalogFeedSourceProvenance({
+  repositoryRoot,
+  publicSourceCommit,
+  catalogFeed,
+  catalogTrust,
+  pinned,
+}) {
+  await verifyPublicReleaseSourceProvenance({
+    repositoryRoot,
+    expectedSourceCommit: publicSourceCommit,
+    provenance: catalogFeed.source,
+    requiredRoot: CATALOG_PUBLISHED_DIRECTORY,
+    requiredFiles: [],
+    ...(pinned
+      ? {
+        sourceReader: ({ path }) => pinnedSourceDigest({
+          repositoryRoot,
+          sourceCommit: publicSourceCommit,
+          path,
+          root: CATALOG_PUBLISHED_DIRECTORY,
+        }),
+      }
+      : {}),
+  });
+  const proven = new Map(catalogFeed.source.files.map((row) => [row.path, row]));
+  const servedSources = new Set(catalogFeed.files.map((row) => row.sourcePath));
+  if (catalogFeed.files.some((row) => proven.get(row.sourcePath)?.bytes !== row.bytes
+        || proven.get(row.sourcePath)?.sha256 !== row.sha256)) {
+    throw catalogFeedFailure("served files do not match their proven source records");
+  }
+  // Promotion receipts are private source records. Reconstruct the published
+  // chain at the pinned commit so a forged latest pointer cannot pass merely
+  // by naming a valid signed immutable envelope.
+  const signedHighest = Math.max(...catalogFeed.files.map(({ version }) => version));
+  const payloads = new Map();
+  const envelopes = new Map();
+  const promotions = new Map();
+  const readRecord = (name) => {
+    try {
+      return STRICT_UTF8.decode(runGitBytes(repositoryRoot, ["show",
+        `${publicSourceCommit}:${CATALOG_PUBLISHED_DIRECTORY}/${name}`]));
+    } catch {
+      throw catalogFeedFailure("published source record is missing or unreadable");
+    }
+  };
+  for (let version = 1; version <= signedHighest; version += 1) {
+    payloads.set(version, readRecord(catalogPublishedFileName(version, "payload")));
+    if (version < CATALOG_FEED_MINIMUM_VERSION) continue;
+    const name = catalogPublishedFileName(version, "envelope");
+    envelopes.set(version, readRecord(name));
+  }
+  for (const [path] of proven) {
+    if (servedSources.has(path)) continue;
+    const match = /^manifest-([0-9]{4,10})\.promotion\.json$/u.exec(path);
+    const version = match === null ? 0 : Number(match[1]);
+    if (version < 4 || version > signedHighest || path !== catalogPublishedFileName(version, "promotion")) {
+      throw catalogFeedFailure("unexpected promotion source record");
+    }
+    promotions.set(version, readRecord(path));
+  }
+  let verified;
+  try {
+    verified = await verifyPublishedCatalog({ payloads, envelopes, promotions }, { catalogTrust });
+  } catch {
+    throw catalogFeedFailure("published promotion history does not verify");
+  }
+  if (verified.latestVersion !== catalogFeed.latestVersion || verified.signedHighest !== signedHighest
+      || proven.size !== servedSources.size + verified.promotions.length
+      || catalogFeed.files.some((row) => {
+        const entry = verified.versions[row.version - 1];
+        return entry?.digest !== row.digest || entry?.keyId !== row.keyId
+          || entry?.envelopeBytes !== row.bytes || entry?.envelopeSha256 !== row.sha256;
+      })
+      || verified.promotions.some(({ sourcePath, bytes, sha256 }) =>
+        proven.get(sourcePath)?.bytes !== bytes || proven.get(sourcePath)?.sha256 !== sha256)) {
+    throw catalogFeedFailure("latest does not match the proven promotion history");
+  }
+}
+
+async function verifiedGeneratedSite(sourceDirectory, { catalogTrust }) {
   const manifestPath = join(sourceDirectory, RELEASE_MANIFEST_BASENAME);
   await regularFile(
     manifestPath,
@@ -262,7 +502,7 @@ async function verifiedGeneratedSite(sourceDirectory) {
   const expectedFiles = new Map();
   for (const row of manifest.files) {
     if (!safeManifestPath(row?.path)
-        || !PUBLIC_RELEASE_ASSET_SET.has(row.path)
+        || (!PUBLIC_RELEASE_ASSET_SET.has(row.path) && !isCatalogFeedPath(row.path))
         || expectedFiles.has(row.path)
         || !Number.isSafeInteger(row.bytes)
         || row.bytes < 1
@@ -334,17 +574,25 @@ async function verifiedGeneratedSite(sourceDirectory) {
       }
     }
   }
+  const catalogFeed = await verifiedCatalogFeed({
+    sourceDirectory,
+    manifest,
+    expectedFiles,
+    catalogTrust,
+  });
   return Object.freeze({
     files: actualFiles,
     manifest,
+    catalogFeed,
     manifestSha256: createHash("sha256").update(manifestBytes).digest("hex"),
   });
 }
 
 export async function verifyGeneratedCommunityAssetTree(
   sourceDirectory = PRODUCTION_ASSET_SOURCE,
+  { catalogTrust = PRODUCTION_CATALOG_TRUST } = {},
 ) {
-  return (await verifiedGeneratedSite(resolve(sourceDirectory))).files;
+  return (await verifiedGeneratedSite(resolve(sourceDirectory), { catalogTrust })).files;
 }
 
 function checkedOutSourceCommit(repositoryRoot, git) {
@@ -379,8 +627,8 @@ function pinnedSourceCommit(repositoryRoot, value, git) {
   return value;
 }
 
-function pinnedSourceDigest({ repositoryRoot, sourceCommit, path }) {
-  const sourcePath = `apps/web/public/${path}`;
+function pinnedSourceDigest({ repositoryRoot, sourceCommit, path, root = "apps/web/public" }) {
+  const sourcePath = `${root}/${path}`;
   const spec = `${sourceCommit}:${sourcePath}`;
   let treeEntry;
   try {
@@ -485,6 +733,7 @@ export async function stageProductionAssets({
   retainedPublicSourceCommit = null,
   expectedLiveManifestSha256 = null,
   git = runGit,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
 } = {}) {
   await requireCleanReleaseTree(repositoryRoot, git);
   const hasRetainedSourceCommit = retainedPublicSourceCommit !== null;
@@ -503,7 +752,7 @@ export async function stageProductionAssets({
         || !SHA256_PATTERN.test(expectedLiveManifestSha256))) {
     throw new Error("Expected live public release manifest SHA-256 is invalid.");
   }
-  const generated = await verifiedGeneratedSite(sourceDirectory);
+  const generated = await verifiedGeneratedSite(sourceDirectory, { catalogTrust });
   if (expectedLiveManifestSha256 !== null
       && generated.manifestSha256 !== expectedLiveManifestSha256) {
     throw new Error("Generated public release manifest does not match the expected live manifest.");
@@ -525,6 +774,15 @@ export async function stageProductionAssets({
         }),
       }),
   });
+  if (generated.catalogFeed !== null) {
+    await verifyCatalogFeedSourceProvenance({
+      repositoryRoot,
+      publicSourceCommit,
+      catalogFeed: generated.catalogFeed,
+      catalogTrust,
+      pinned: retainedPublicSourceCommit !== null,
+    });
+  }
   const sourceFiles = generated.files;
   const destinationParent = dirname(destinationDirectory);
   await mkdir(destinationParent, { recursive: true, mode: 0o755 });
@@ -551,6 +809,9 @@ export async function stageProductionAssets({
     sourceCommit,
     publicSourceCommit,
     manifestSha256: generated.manifestSha256,
+    // The staged, verified feed block (null without a feed): the production
+    // deploy compares it with the live site's before any mutation.
+    catalogFeed: generated.catalogFeed,
   });
 }
 

@@ -37,6 +37,8 @@ import {
   reconcileProductionDeployment,
   reconcileTypedProductionDeployment,
   parseProductionDeploymentArgs,
+  readProductionLiveCatalogFeed,
+  recheckProductionCatalogFeed,
   recheckProductionHealth,
   recheckProductionPublicSurface,
   resolveProductionCandidateSite,
@@ -49,6 +51,7 @@ import {
   createPublicReleaseSourceProvenance,
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
 } from "../../../scripts/public-release-provenance.js";
+import { CATALOG_FEED_MANIFEST_SCHEMA } from "../../../scripts/lib/catalog-published.mjs";
 
 const HEALTH_URL = `${DEPLOYMENT_ENDPOINTS.public.origin}/api/health`;
 const PUBLIC_ROOT_URL = `${DEPLOYMENT_ENDPOINTS.public.origin}/`;
@@ -330,6 +333,9 @@ function options(overrides = {}) {
     migrationGateCheck: { ok: true, code: null, pending: [] },
     log: () => {},
     publicSurfaceRecheck: async () => ({ ok: true, code: null }),
+    // The catalog-feed monotonicity gate has its own tests below; these
+    // fixtures deploy a site whose feed state is not under test.
+    catalogFeedRecheck: async () => ({ ok: true, code: null }),
     ...overrides,
     fetchImpl,
     spawn: (...args) => {
@@ -2882,4 +2888,216 @@ test("a rollback source commit needs a candidate manifest and a full commit", as
     createSourceSnapshot: () => assert.fail("snapshot must not run"),
   }));
   assert.deepEqual(legacy, { ok: false, code: "PRODUCTION_TYPED_INPUT_INVALID" });
+});
+
+// ---------------------------------------------------------------------------
+// Static catalog feed deploy monotonicity (K-MANIFEST KC-5b). The blocks are
+// synthetic: digests are placeholder hex and no envelope is involved, because
+// this gate compares the staged (already verified) block with the live one.
+// ---------------------------------------------------------------------------
+
+const LIVE_MANIFEST_URL = `${DEPLOYMENT_ENDPOINTS.public.origin}/release-site-manifest.json`;
+
+function syntheticFeedSha(version, salt = "a") {
+  return createHash("sha256").update(`synthetic feed ${salt} ${version}`).digest("hex");
+}
+
+function syntheticFeedBlock(latestVersion, { highest = latestVersion, sha = syntheticFeedSha, omit = [] } = {}) {
+  const row = (path, version) => ({
+    path,
+    version,
+    sourcePath: `manifest-${String(version).padStart(4, "0")}.envelope.json`,
+    bytes: 100 + version,
+    sha256: sha(version),
+    digest: syntheticFeedSha(version, "digest"),
+    keyId: "catalog-prod-2026a",
+  });
+  const files = [];
+  for (let version = 3; version <= highest; version += 1) {
+    if (!omit.includes(version)) files.push(row(`catalog/v1/manifest-${version}.json`, version));
+  }
+  files.push(row("catalog/v1/latest.json", latestVersion));
+  return {
+    schemaVersion: CATALOG_FEED_MANIFEST_SCHEMA,
+    channel: "production",
+    latestVersion,
+    source: { root: "config/catalog/published", files: [] },
+    files,
+  };
+}
+
+function liveManifestResponse(manifest, overrides = {}) {
+  const bytes = Buffer.from(typeof manifest === "string" ? manifest : JSON.stringify(manifest));
+  const response = new Response(bytes, { status: overrides.status ?? 200,
+    headers: overrides.headers ? undefined : { "content-type": "application/json; charset=utf-8" } });
+  Object.defineProperty(response, "url", { value: overrides.url ?? LIVE_MANIFEST_URL });
+  if (overrides.headers) Object.defineProperty(response, "headers", { value: overrides.headers });
+  return response;
+}
+
+function liveSiteManifest(catalogFeed) {
+  return {
+    schemaVersion: PUBLIC_RELEASE_MANIFEST_SCHEMA,
+    source: { root: "apps/web/public" },
+    ...(catalogFeed === null ? {} : { catalogFeed }),
+    files: [],
+  };
+}
+
+test("a candidate feed that lowers latestVersion or drops or changes a live manifest is refused", async () => {
+  const recheck = (live, candidate) => recheckProductionCatalogFeed({
+    candidate,
+    fetchImpl: async () => liveManifestResponse(liveSiteManifest(live)),
+  });
+  const REGRESSION = { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" };
+  const live = syntheticFeedBlock(3, { highest: 4 });
+  for (const [name, candidate] of [
+    ["no feed", null],
+    ["lower latestVersion", syntheticFeedBlock(2)],
+    ["changed live manifest", syntheticFeedBlock(4, {
+      sha: (version) => syntheticFeedSha(version, version === 3 ? "changed" : "a"),
+    })],
+    ["promotion beyond live immutable versions", syntheticFeedBlock(5)],
+    ["dropped staged immutable version", syntheticFeedBlock(3)],
+    ["dropped live manifest", syntheticFeedBlock(4, { omit: [3] })],
+    ["malformed candidate", { ...syntheticFeedBlock(4), latestVersion: "4" }],
+  ]) {
+    assert.deepEqual(await recheck(live, candidate), REGRESSION, name);
+  }
+  assert.deepEqual(await recheck({ ...live, latestVersion: 1 }, syntheticFeedBlock(4)), REGRESSION,
+    "a malformed live block is never read as no feed");
+  for (const [name, candidate] of [
+    ["same feed", syntheticFeedBlock(3, { highest: 4 })],
+    ["one more version", syntheticFeedBlock(4)],
+    ["new staged version", syntheticFeedBlock(3, { highest: 5 })],
+  ]) {
+    assert.deepEqual(await recheck(live, candidate), { ok: true, code: null }, name);
+  }
+});
+
+test("a live site without a feed admits any candidate", async () => {
+  for (const candidate of [null, syntheticFeedBlock(3), syntheticFeedBlock(3, { highest: 7 })]) {
+    const requests = [];
+    const result = await recheckProductionCatalogFeed({
+      candidate,
+      fetchImpl: async (url, request) => {
+        requests.push({ url: String(url), request });
+        return liveManifestResponse(liveSiteManifest(null));
+      },
+    });
+    assert.deepEqual(result, { ok: true, code: null });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, LIVE_MANIFEST_URL);
+    assert.equal(requests[0].request.method, "GET");
+    assert.equal(requests[0].request.credentials, "omit");
+    assert.equal(requests[0].request.redirect, "error");
+    assert.deepEqual(requests[0].request.headers, { accept: "application/json", "cache-control": "no-cache" });
+    assert.equal(requests[0].request.cache, "no-store");
+    assert.ok(requests[0].request.signal instanceof AbortSignal);
+  }
+  assert.deepEqual(await recheckProductionCatalogFeed({
+    candidate: syntheticFeedBlock(4),
+    fetchImpl: async () => liveManifestResponse(liveSiteManifest(null)),
+  }), { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" });
+});
+
+test("the live feed read fails closed and an unknown staged feed is refused before any read", async () => {
+  const candidate = syntheticFeedBlock(3);
+  for (const [name, fetchImpl, code] of [
+    ["unreachable", async () => { throw new Error("offline"); }, "PRODUCTION_CATALOG_FEED_LIVE_UNREACHABLE"],
+    ["not found", async () => liveManifestResponse("{}", { status: 404 }), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["redirected", async () => liveManifestResponse("{}", { url: `${DEPLOYMENT_ENDPOINTS.public.origin}/elsewhere` }),
+      "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["wrong type", async () => liveManifestResponse("{}", {
+      headers: { get: (header) => header === "content-type" ? "text/html" : null },
+    }), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["not JSON", async () => liveManifestResponse("not json"), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["unknown schema", async () => liveManifestResponse("{}"), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["an array", async () => liveManifestResponse("[]"), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["empty", async () => liveManifestResponse(""), "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+    ["oversize", async () => liveManifestResponse(JSON.stringify({ pad: "x".repeat(512 * 1024) })),
+      "PRODUCTION_CATALOG_FEED_LIVE_INVALID"],
+  ]) {
+    assert.deepEqual(await recheckProductionCatalogFeed({ candidate, fetchImpl }), { ok: false, code }, name);
+    assert.deepEqual(await readProductionLiveCatalogFeed({ fetchImpl }), { ok: false, code }, name);
+  }
+  for (const unknown of [undefined, [], "feed", 3]) {
+    assert.deepEqual(await recheckProductionCatalogFeed({
+      candidate: unknown,
+      fetchImpl: async () => assert.fail("the live site must not be read for an unknown staged feed"),
+    }), { ok: false, code: "PRODUCTION_CATALOG_FEED_CANDIDATE_UNKNOWN" });
+  }
+  assert.deepEqual(await recheckProductionCatalogFeed({
+    candidate,
+    readLiveCatalogFeed: async () => ({ ok: false, code: "UNRELATED_CODE" }),
+  }), { ok: false, code: "PRODUCTION_CATALOG_FEED_LIVE_INVALID" });
+});
+
+test("production deployment refuses a feed regression before the lock, health gate or Wrangler", async () => {
+  const live = syntheticFeedBlock(3);
+  for (const [name, candidate, expectedCode] of [
+    ["regressed", syntheticFeedBlock(2), "PRODUCTION_CATALOG_FEED_REGRESSION"],
+    ["unknown", undefined, "PRODUCTION_CATALOG_FEED_CANDIDATE_UNKNOWN"],
+  ]) {
+    const requested = [];
+    const lock = coordinationFixture();
+    const result = await runProductionDeployment(readyOptions({
+      coordinationFactory: () => lock,
+      catalogFeedRecheck: recheckProductionCatalogFeed,
+      stageAssets: async () => (candidate === undefined ? {} : { catalogFeed: candidate }),
+      fetchImpl: async (url) => {
+        requested.push(String(url));
+        if (String(url) === LIVE_MANIFEST_URL) return liveManifestResponse(liveSiteManifest(live));
+        return assert.fail(`${name}: only the live release manifest may be read`);
+      },
+      spawn: () => assert.fail(`${name}: Wrangler must not run`),
+    }));
+    assertDeploymentFailure(result, { ok: false, code: expectedCode });
+    assert.deepEqual(lock.events, [], name);
+    assert.deepEqual(requested, candidate === undefined ? [] : [LIVE_MANIFEST_URL], name);
+  }
+});
+
+test("production deployment reads the live feed and deploys a monotone candidate", async () => {
+  let deployed = false;
+  const requested = [];
+  const result = await runProductionDeployment(readyOptions({
+    catalogFeedRecheck: recheckProductionCatalogFeed,
+    stageAssets: async () => ({ catalogFeed: syntheticFeedBlock(4) }),
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      if (String(url) === LIVE_MANIFEST_URL) return liveManifestResponse(liveSiteManifest(syntheticFeedBlock(3, { highest: 4 })));
+      assert.equal(String(url), HEALTH_URL);
+      return jsonHealthResponse({ ...liveOpenHealth(), deployment: {
+        sourceCommit: deployed ? FIXTURE_SOURCE_COMMIT : FIXTURE_PREVIOUS_COMMIT,
+      } });
+    },
+    spawn: (_command, args) => {
+      if (args[0] === "deploy") deployed = true;
+      return { status: 0, stdout: "deployed", stderr: "" };
+    },
+  }));
+  assert.equal(result.ok, true);
+  assert.equal(result.code, "PRODUCTION_DEPLOYED");
+  assert.equal(requested[0], LIVE_MANIFEST_URL, "the feed is compared before the health gate");
+  assert.equal(requested.filter((url) => url === LIVE_MANIFEST_URL).length, 2);
+});
+
+test("production rechecks the catalog under the deployment lock before Wrangler", async () => {
+  const lock = coordinationFixture();
+  let checks = 0;
+  const result = await runProductionDeployment(readyOptions({
+    coordinationFactory: () => lock,
+    catalogFeedRecheck: async () => {
+      checks += 1;
+      if (checks === 1) return { ok: true, code: null };
+      assert.deepEqual(lock.events, ["acquire"]);
+      return { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" };
+    },
+    spawn: () => assert.fail("Wrangler must not run after a locked feed regression"),
+  }));
+  assertDeploymentFailure(result, { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" },
+    { coordination: "released" });
+  assert.equal(checks, 2);
+  assert.deepEqual(lock.events, ["acquire", "release"]);
 });
