@@ -72,7 +72,8 @@ from the editable source while the application stayed fixed. The same
 synthetic signatures and bytes went through
 immutable staging, the PostgreSQL operator, the refresh job, the public API
 and browser cache, promotion and the running companion. Each rehearsal
-built 15 release sites and served them through the website Worker locally.
+built 15 release sites from separate test commits and served them through
+the website Worker locally. Main and the website agreed on every feed digest.
 Checks covered exact signed JSON, the release manifest, revalidation after
 promotion and missing files. No upstream request was needed.
 

@@ -3,7 +3,7 @@
 // Every shipped entry must be the exact bytes of a published
 // `config/catalog/published/manifest-NNNN.envelope.json`, ascending, verify
 // under the production pins and build a usable context on this binary. The
-// list starts empty (`[]` passes); adding manifest 2 after the owner signs it
+// list starts empty (`[]` passes); adding manifest 3 after the owner signs it
 // is a reviewed release edit. The checker itself is exercised with synthetic,
 // per-run test keys so that it cannot pass vacuously.
 import assert from "node:assert/strict";

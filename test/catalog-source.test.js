@@ -115,14 +115,17 @@ test("a successor can add models, price an unpriced model and correct a card usi
 });
 
 test("source rejects corrupt identities, incomplete display and invalid evidence", () => {
+  // The first historical card may already have been replaced.
   const corrupt = structuredClone(source);
-  corrupt.priceCards[0].components[0].price.amount = "123";
+  activeCatalogCards(corrupt)[0].components[0].price.amount = "invalid";
   assert.throws(() => validateCatalogSource(corrupt), /digest/);
   const missing = structuredClone(source);
-  missing.display.publicHidden.pop();
+  if (missing.display.publicHidden.length) missing.display.publicHidden.pop();
+  else missing.display.publicPins.pop();
   assert.throws(() => validateCatalogSource(missing), /Incomplete public roster/);
   const evidence = structuredClone(source);
-  evidence.registry.sources[0].evidenceUrls.pop();
+  const { evidence_version: version } = activeCatalogCards(evidence)[0].metadata.provenance;
+  evidence.registry.sources.find(row => row.evidenceVersion === version).evidenceUrls.pop();
   assert.throws(() => validateCatalogSource(evidence), /Missing card evidence/);
   const duplicate = structuredClone(source);
   duplicate.models.push(duplicate.models[0]);

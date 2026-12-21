@@ -63,6 +63,7 @@ import {
   catalogSignedMessage,
   encodeBase64Url,
 } from "../packages/telemetry-contract/src/catalog-manifest.js";
+import { writeCatalogBaseline } from "./helpers/catalog-baseline.js";
 import { CATALOG_RELEASE_PAYLOADS as CATALOG_PAYLOADS } from "./helpers/catalog-release-fixtures.js";
 
 function git(root, arguments_) {
@@ -890,17 +891,15 @@ async function writeRecord(root, version, kind, contents) {
 }
 
 /**
- * A deployed base carrying the community entry and published records 1 and 2
- * (both signed), and a candidate made by `edit`, which stages its own changes.
+ * A deployed base with historical payloads 1 and 2 and signed version 3.
+ * The optional staged version 4 precedes the candidate prepared by `edit`.
  */
 async function catalogCandidateFixture(edit, { staged = false } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "usage-monitor-web-release-catalog-")));
   const publicSource = join(root, "apps", "web", "public");
   await mkdir(publicSource, { recursive: true });
   await mkdir(join(root, ...CATALOG_PUBLISHED_DIRECTORY.split("/")), { recursive: true });
-  for (const path of ["config/catalog/catalog.source.json", "config/catalog/identities.json"]) {
-    await copyFile(new URL(`../${path}`, import.meta.url), join(root, path));
-  }
+  await writeCatalogBaseline(root);
   await writeFile(join(root, ".gitignore"), ".release-build/\n");
   await writeFile(join(publicSource, "community.html"),
     '<!doctype html><script type="module" src="./community.js"></script>\n');

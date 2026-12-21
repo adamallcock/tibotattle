@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { buildEdgeBundle, EDGE_E2E_WORKER_ROOT } from "../../apps/worker/scripts/edge-e2e/edge-bundle.mjs";
 import { runCatalogPublication } from "../../scripts/catalog-publication.mjs";
 import {
-  CATALOG_FEED_LATEST_PATH, CATALOG_PUBLISHED_DIRECTORY, PRODUCTION_CATALOG_TRUST,
+  CATALOG_FEED_LATEST_PATH, CATALOG_PUBLISHED_DIRECTORY, PRODUCTION_CATALOG_TRUST, catalogFeedFiles,
 } from "../../scripts/lib/catalog-published.mjs";
 import { createCatalogPublisher } from "./catalog-authoring.js";
 import { grayscalePng } from "./social-preview-png.js";
@@ -23,6 +23,7 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
   const checkout = edge ? resolve(edge) : resolve(EDGE_E2E_WORKER_ROOT, "../..");
   const worker = join(checkout, "apps/worker");
   const { buildPublicReleaseSite } = await import(pathToFileURL(join(checkout, "scripts/build-public-release-site.js")));
+  const lane = await import(pathToFileURL(join(checkout, "scripts/web-release-lane.js")));
   const { verifyGeneratedCommunityAssetTree } = await import(pathToFileURL(join(worker, "scripts/stage-production-assets.mjs")));
   const config = parse(await readFile(join(worker, "wrangler.jsonc"), "utf8"));
   const { assets, vars } = config.env.production;
@@ -40,8 +41,13 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
   let priorVersion;
 
   return async (release) => {
-    await publish(release);
+    const baseCommit = await publish(release);
     const { verified } = release;
+    const scope = lane.inspectWebReleaseScope({ repositoryRoot, baseCommit });
+    const proof = await lane.verifyWebReleaseCatalogPublicationProof({ repositoryRoot, scope, catalogTrust });
+    assert.equal(proof.signedHighest, verified.signedHighest);
+    assert.equal(proof.latestVersion, verified.latestVersion);
+    assert.deepEqual(proof.feed, catalogFeedFiles(verified).map(({ path, version, sha256 }) => ({ path, version, sha256 })));
     const output = join(root, "site-" + verified.signedHighest + "-" + verified.latestVersion);
     await buildPublicReleaseSite({
       output, source: join(checkout, "apps/web/public"), siteUrl: origin + "/", socialImage, replace: false,
