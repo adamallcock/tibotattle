@@ -16,6 +16,7 @@ import {
 } from "@app-usagemonitor/telemetry-contract";
 import { applyPostgresMigrations, readPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
+import { CATALOG_E2E_MODEL, catalogE2eSequence } from "../scripts/catalog-e2e-fixtures.mjs";
 import {
   grantScaleV11, initializeScaleV11, scaleDays, scaleSession, scaleUsage, scaleV11DomainManifest, stageScaleV11Day,
   stageScaleV12Day,
@@ -310,6 +311,119 @@ async function evidence(context, participant, days = { fromDay: DAY_ONE, through
   };
 }
 function only(map, day) { const rows = map.get(day); assert.equal(rows?.length, 1); return rows[0]; }
+
+test("signed catalog advance preserves accepted history and public day across re-key refusal and replay", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const catalogOps = await vite.ssrLoadModule("/src/catalog-operations.ts");
+    const catalogRead = await vite.ssrLoadModule("/src/catalog-store-read.ts");
+    const catalogBinding = await vite.ssrLoadModule("/src/analytics-v2/catalog-binding-request.ts");
+    const kernels = await vite.ssrLoadModule("/src/analytics-v2/kernel.ts");
+    const dailyStore = await vite.ssrLoadModule("/src/analytics-v2/store-run.ts");
+    const { catalogPublicUsageRecord } = await vite.ssrLoadModule("/src/analytics-v2/catalog-observation.ts");
+    const { trustedKeys, envelopes } = await catalogE2eSequence();
+    const kernel = kernels.analyticsV2KernelRegistry().at(-1);
+    const catalog = { schema: context.schema, target: null, channel: "staging",
+      nowMs: Date.parse("2026-12-21T12:00:01.000Z"), kernel, trustedKeys };
+    const loadAndPin = async envelope => {
+      const input = { ...catalog, envelopeText: envelope.envelopeText, expectedVersion: envelope.version,
+        allowEffectiveChange: false };
+      const plan = await catalogOps.planCatalogManifestLoad(pool, input);
+      const loaded = await catalogOps.applyCatalogManifestLoad(pool, { ...input, expectedPlanSha256: plan.planSha256 });
+      assert.equal(loaded.result.status, "loaded");
+      const pin = { ...catalog, request: { mode: "pinned", version: envelope.version, reason: "staging",
+        unfreeze: false, shadow: null, acceptVerdict: null } };
+      const pinPlan = await catalogOps.planCatalogPin(pool, pin);
+      await catalogOps.applyCatalogPin(pool, { ...pin, expectedPlanSha256: pinPlan.planSha256 });
+      const selection = await catalogRead.readCatalogSelectionFromPool({ ...catalog, pool });
+      assert.equal(selection.manifestDigest, envelope.digest);
+      return selection;
+    };
+    const initial = await loadAndPin(envelopes[0]);
+
+    const participant = await seedParticipant(context, "catalog-history");
+    const principal = await seedDevice(context, participant, "catalog-history");
+    const other = await seedDevice(context, participant, "catalog-rekey");
+    const prior = usage({ provider: "openai_codex", modelId: "gpt-6.3-astra", reasoningEffort: "unknown" });
+    const unknown = usage({ eventId: rekeyedId("catalog-unknown"), eventTime: `${DAY_TWO}T12:06:00.000Z`,
+      reasoningEffort: "unknown" });
+    const retained = usage({ eventId: rekeyedId("catalog-retained"), eventTime: `${DAY_TWO}T12:07:00.000Z`,
+      modelId: CATALOG_E2E_MODEL, reasoningEffort: "unknown" });
+    const quota = { schemaVersion: "quota-observation-v1.2", observationId: `quota:v12:${randomUUID()}`,
+      observedTime: `${DAY_THREE}T12:05:00.000Z`, provider: "openai_codex", planType: "pro",
+      planVariant: "unknown", limitId: "codex", slot: "primary", usedPercent: 20, windowDurationMinutes: 10080,
+      resetsAt: `${DAY_THREE}T13:05:00.000Z`, accountPlanAttribution: { accountBasis: "unavailable",
+        accountTrackId: null, planBasis: "same_source_occurrence", planType: "pro", planEraId: null } };
+    const days = [await stage(context, principal, DAY_ONE, "session", session("openai_codex")),
+      await stage(context, principal, DAY_TWO, "usage", [prior, unknown, retained]),
+      await stage(context, principal, DAY_THREE, "quota", quota)];
+    const originals = await immutableOriginals(context, days);
+    const manifest = await prepared(context, principal, days);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, false);
+    const read = async () => ({
+      ...await evidence(context, participant),
+      quota: await modules.occurrences.readOwnerOccurrences({ pool, schema: context.schema, nowMs: Date.now() },
+        { ownerDigest: participant.ownerDigest, fromDay: DAY_ONE, throughDay: DAY_THREE, stream: "quota" }),
+    });
+    const accepted = await read();
+    const records = accepted.usage.get(DAY_TWO).map(row => JSON.parse(row.recordJson));
+    assert.deepEqual(records.map(row => [row.modelId, row.reasoningEffort]),
+      [["gpt-6.3-astra", "unknown"], ["unknown", "unknown"], ["unknown", "unknown"]]);
+    assert.equal(accepted.quota.get(DAY_THREE).length, 1);
+    assert.equal(JSON.parse(accepted.quota.get(DAY_THREE)[0].recordJson).usedPercent, 20);
+
+    // A published historical head is a separate durable contract from the catalog pin.
+    await pool.query(`INSERT INTO ${context.table("analytics_v2_kernels")}
+      (kernel_id,production_commit,vendor_manifest_sha256,compute_closure_sha256,price_registry_sha256,
+       price_registry_version,method_version,registered_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [kernel.kernelId, kernel.productionCommit, kernel.vendorManifestSha256, kernel.computeClosureSha256,
+      kernel.priceRegistrySha256, kernel.priceRegistryVersion, kernel.methodVersion, "2026-12-21T12:00:00.000Z"]);
+    const payload = { day: DAY_TWO, totals: { contributingParticipants: 1, usageEvents: 3,
+      inputUncachedTokens: 300, inputCacheReadTokens: 2700, outputTextTokens: 150, outputReasoningTokens: 75 } };
+    const stamped = dailyStore.stampAnalyticsV2DailyPayload(payload,
+      { day: DAY_TWO, revision: 1, releasedAt: "2026-12-21T12:00:00.000Z" });
+    await pool.query(`INSERT INTO ${context.table("analytics_v2_published_daily")}
+      (day,revision,released_at,payload,payload_sha256,run_id,kernel_id,manifest_version)
+      VALUES ($1,1,$2,$3::jsonb,$4,$5,$6,1)`,
+    [DAY_TWO, "2026-12-21T12:00:00.000Z", JSON.stringify(stamped),
+      await dailyStore.analyticsV2DailyContentSha256(payload), randomUUID(), kernel.kernelId]);
+    const published = async () => (await pool.query(`SELECT * FROM ${context.table("analytics_v2_published_daily")} WHERE day=$1`,
+      [DAY_TWO])).rows;
+    const publicBefore = await published();
+    assert.equal(publicBefore.length, 1);
+    const selection = await loadAndPin(envelopes[1]);
+    assert.ok((await catalogBinding.analyticsV2CatalogDeltaForSelection(selection)).length > 0);
+    // Pinning leaves stored bytes untouched. Apply each signed roster to the
+    // same retained occurrence bytes, as a freshly bound analytics job does.
+    const { telemetryV12AnalyticalProjection } = await vite.ssrLoadModule("/src/telemetry-v12-compatibility.ts");
+    const compiled = new Set(REVIEWED_CODEX_MODEL_IDS);
+    const canonical = originals.canonical.map(([, json]) => JSON.parse(json)).filter(record => record.eventId)
+      .map(record => telemetryV12AnalyticalProjection("usage", record));
+    const project = (catalogSelection) => {
+      const reviewed = new Set(catalogSelection.verified.manifest.models
+        .filter(entry => entry.provider === "openai_codex").map(entry => entry.id));
+      return canonical.map(json => JSON.parse(catalogPublicUsageRecord(json, compiled, reviewed)))
+        .sort((a, b) => a.eventTime.localeCompare(b.eventTime));
+    };
+    assert.deepEqual(project(initial), records);
+    assert.deepEqual(project(selection), [records[0], records[1], { ...records[2],
+      provider: "openai_codex", modelId: CATALOG_E2E_MODEL }], "only the retained name can resolve, never its effort");
+    assert.deepEqual(await published(), publicBefore, "pinning does not rewrite a public day");
+    assert.deepEqual(await read(), accepted, "catalog advance preserves accepted evidence and quota");
+    const journal = await journalCount(context);
+    assert.equal((await context.domain.activate(principal, manifest)).replay, true);
+    assert.equal(await journalCount(context), journal, "replay adds no ingestion journal entry");
+    assert.deepEqual(await read(), accepted);
+    const changed = await stage(context, other, DAY_TWO, "usage",
+      [{ ...prior, eventId: rekeyedId("catalog-rekey") }, unknown, retained]);
+    await refused(context, other, await prepared(context, other, [changed]), "rekey");
+    assert.deepEqual(await read(), accepted, "refusal preserves previously accepted totals and quota");
+    assert.deepEqual(await immutableOriginals(context, days), originals);
+    assert.deepEqual(await published(), publicBefore, "refusal leaves the public day intact");
+  });
+});
+
 async function refused(context, principal, manifest, expectedPhase) {
   const before = await snapshot(context);
   const events = [];
