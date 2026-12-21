@@ -140,6 +140,7 @@ export async function createW2SealCluster({ socket, port, user, password, databa
       } else {
         await applyPostgresMigrations({ role: "primary", schema: PRIMARY_SCHEMA, pool: ownerPrimary });
       }
+      await applyPostgresMigrations({ role: "primary", series: "catalog", schema: PRIMARY_SCHEMA, pool: ownerPrimary });
       const contract = {
         contractId: `w2-seal-target-${index}`,
         mode: "production",
