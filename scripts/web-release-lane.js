@@ -19,6 +19,7 @@ import {
 import {
   CATALOG_SOURCE_PATH,
   CATALOG_IDENTITIES_PATH,
+  catalogIdentities,
   projectCatalogManifestFromSource,
   updateCatalogIdentities,
   validateCatalogSource,
@@ -479,7 +480,7 @@ function runGitBytes(repositoryRoot, arguments_, maximumBytes) {
  * The candidate commit's published directory, read from Git with the same
  * rules as the checkout reader: only canonical record names, regular blobs of
  * at most 1 MiB, strict UTF-8 (a BOM is kept, so the canonical-JSON check
- * refuses it). Returns `{ payloads, envelopes }`, version to exact text.
+ * refuses it). Returns payload, envelope and promotion maps keyed by version.
  */
 function publishedCatalogAtCommit({ repositoryRoot, commit, git }) {
   const listing = git(repositoryRoot, [
@@ -582,12 +583,61 @@ export async function verifyWebReleaseCatalogPublicationProof({
       throw new Error(`Web-only release added ${path}, which is not in the verified published catalog.`);
     }
   }
+  return catalogPublicationProof(verified);
+}
+
+function catalogPublicationProof(verified) {
   return Object.freeze({
     signedHighest: verified.signedHighest,
     latestVersion: verified.latestVersion,
     feed: Object.freeze(catalogFeedFiles(verified).map(({ path, version, sha256 }) =>
       Object.freeze({ path, version, sha256 }))),
   });
+}
+
+/**
+ * Read-only PR check. A pull request is checked out at its merge commit.
+ * Keep the release proof bound to the actual Git base and candidate. A
+ * successful comparison says nothing about the deployment currently live.
+ */
+export async function verifyWebReleaseCatalogChange({
+  repositoryRoot,
+  baseCommit,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
+}) {
+  if (typeof baseCommit !== "string" || !/^[a-f0-9]{40}$/u.test(baseCommit)) {
+    throw new Error("Catalog comparison requires a full base commit.");
+  }
+  const root = resolve(repositoryRoot);
+  const sourceCommit = resolveGitCommit(root, "HEAD", "Catalog candidate", runGit);
+  assertBaseIsAncestor(root, baseCommit, sourceCommit);
+  const inputs = [CATALOG_SOURCE_PATH, CATALOG_IDENTITIES_PATH, CATALOG_PUBLISHED_DIRECTORY];
+  const changed = runGit(root, ["diff", "--name-only", "-z", "--no-renames", baseCommit, sourceCommit, "--", ...inputs]);
+  if (!changed) return null;
+  if (runGit(root, ["ls-tree", "-z", baseCommit, "--", ...inputs])) {
+    const scope = inspectWebReleaseScope({ repositoryRoot: root, baseCommit, sourceCommit });
+    const proof = await verifyWebReleaseCatalogPublicationProof({ repositoryRoot: root, scope, catalogTrust });
+    if (proof === null) throw new Error("Changed catalog files must prove a signed release.");
+    return proof;
+  }
+
+  // A full code change installs the verifier on a branch without a
+  // publication history. Anchor it to v3, with or without its signature.
+  const read = (path) => JSON.parse(runGit(root, ["show", sourceCommit + ":" + path]));
+  const source = read(CATALOG_SOURCE_PATH);
+  const ledger = read(CATALOG_IDENTITIES_PATH);
+  if (JSON.stringify(catalogIdentities(source)) !== JSON.stringify(ledger)) {
+    throw new Error("Initial catalog identity ledger differs from the baseline.");
+  }
+  const published = publishedCatalogAtCommit({ repositoryRoot: root, commit: sourceCommit, git: runGit });
+  const verified = await verifyPublishedCatalog(published, {
+    catalogTrust,
+    projectNext: (release, previous) => projectCatalogManifestFromSource(source, { release, previous }),
+  });
+  if (verified.versions.length !== 3 || verified.unpublishedChanges !== false) {
+    throw new Error("Initial catalog differs from the pinned version 3 baseline.");
+  }
+  return catalogPublicationProof(verified);
 }
 
 /**

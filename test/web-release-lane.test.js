@@ -34,6 +34,7 @@ import {
   assertCatalogPublicationScope,
   assertI18nCatalogScope,
   isAllowedWebReleasePath,
+  verifyWebReleaseCatalogChange,
   verifyWebReleaseCatalogPublicationProof,
   verifyWebReleaseI18nProof,
   verifyWebReleaseReceipt,
@@ -63,6 +64,7 @@ import {
   catalogSignedMessage,
   encodeBase64Url,
 } from "../packages/telemetry-contract/src/catalog-manifest.js";
+import { writeCatalogBaseline } from "./helpers/catalog-baseline.js";
 import { CATALOG_RELEASE_PAYLOADS as CATALOG_PAYLOADS } from "./helpers/catalog-release-fixtures.js";
 
 function git(root, arguments_) {
@@ -951,17 +953,15 @@ async function writeRecord(root, version, kind, contents) {
 }
 
 /**
- * A deployed base carrying the community entry and published records 1 and 2
- * (both signed), and a candidate made by `edit`, which stages its own changes.
+ * A deployed base with historical payloads 1 and 2 and signed version 3.
+ * The optional staged version 4 precedes the candidate prepared by `edit`.
  */
 async function catalogCandidateFixture(edit, { staged = false } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "usage-monitor-web-release-catalog-")));
   const publicSource = join(root, "apps", "web", "public");
   await mkdir(publicSource, { recursive: true });
   await mkdir(join(root, ...CATALOG_PUBLISHED_DIRECTORY.split("/")), { recursive: true });
-  for (const path of ["config/catalog/catalog.source.json", "config/catalog/identities.json"]) {
-    await copyFile(new URL(`../${path}`, import.meta.url), join(root, path));
-  }
+  await writeCatalogBaseline(root);
   await writeFile(join(root, ".gitignore"), ".release-build/\n");
   await writeFile(join(publicSource, "community.html"),
     '<!doctype html><script type="module" src="./community.js"></script>\n');
@@ -1124,6 +1124,47 @@ test("web-only release admits an added envelope and payload and proves the feed 
   }
 });
 
+test("catalog CI compares actual Git inputs and only bootstraps at the pinned baseline", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "catalog-git-change-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(root, ["init", "--quiet"]);
+  git(root, ["config", "user.email", "test@example.invalid"]);
+  git(root, ["config", "user.name", "Catalog comparison"]);
+  const commit = (message) => {
+    git(root, ["add", "."]);
+    git(root, ["commit", "--quiet", "--allow-empty", "-m", message]);
+    return git(root, ["rev-parse", "HEAD"]);
+  };
+  const check = (baseCommit, catalogTrust) => verifyWebReleaseCatalogChange({ repositoryRoot: root, baseCommit, catalogTrust });
+  const empty = commit("before catalog support");
+  await assert.rejects(check("HEAD"), /full base commit/u);
+  await assert.rejects(check("0".repeat(40)), /ancestor/u);
+  await mkdir(join(root, CATALOG_PUBLISHED_DIRECTORY), { recursive: true });
+  await writeCatalogBaseline(root);
+  for (const v of [1, 2, 3]) await writeRecord(root, v, "payload", CATALOG_PAYLOADS[v]);
+  const baseline = commit("initial baseline");
+  assert.equal((await check(empty)).signedHighest, 0);
+  assert.equal(await check(baseline), null);
+  await writeRecord(root, 3, "envelope", signedCatalogEnvelope(CATALOG_PAYLOADS[3]));
+  const signed = commit("bootstrap envelope");
+  await assert.rejects(check(baseline), /CATALOG_KEY_UNTRUSTED/u);
+  assert.equal((await check(baseline, GOLDEN_TRUST)).latestVersion, 3);
+  assert.equal((await check(empty, GOLDEN_TRUST)).latestVersion, 3);
+  await addSignedVersionFour(root);
+  const staged = commit("one immutable addition");
+  const proof = await check(signed, GOLDEN_TRUST);
+  assert.equal(proof.signedHighest, 4);
+  assert.equal(proof.latestVersion, 3);
+  await assert.rejects(check(empty, GOLDEN_TRUST), /initial catalog/iu);
+  await addPromotion(root);
+  const promoted = commit("promote");
+  assert.equal((await check(staged, GOLDEN_TRUST)).latestVersion, 4);
+  await assert.rejects(check(signed, GOLDEN_TRUST), /already staged signed version/u);
+  await writeRecord(root, 5, "payload", "{}");
+  commit("unsigned candidate");
+  await assert.rejects(check(promoted, GOLDEN_TRUST), /without its signed envelope/u);
+});
+
 test("web-only release promotes an already staged signed version without changing source", async (t) => {
   const value = await catalogCandidateFixture(addPromotion, { staged: true });
   t.after(() => rm(value.root, { recursive: true, force: true }));
@@ -1206,6 +1247,9 @@ test("catalog state requires a signed publication and an exact append-only ledge
   const scope = inspectWebReleaseScope({ repositoryRoot: tampered.root, baseCommit: tampered.baseCommit });
   await assert.rejects(verifyWebReleaseCatalogPublicationProof({
     repositoryRoot: tampered.root, scope, catalogTrust: GOLDEN_TRUST,
+  }), /identity ledger/u);
+  await assert.rejects(verifyWebReleaseCatalogChange({
+    repositoryRoot: tampered.root, baseCommit: tampered.baseCommit, catalogTrust: GOLDEN_TRUST,
   }), /identity ledger/u);
 });
 

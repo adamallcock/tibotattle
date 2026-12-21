@@ -113,6 +113,23 @@ compiled price and model modules and both browser mirrors must remain
 byte-identical to the deployed base. The source checkout used for normal app
 development still runs the catalog generator and its checks.
 
+The read-only release trust job checks catalog pull requests against their
+Git base. It verifies the initial version 3 baseline or runs the publication
+proof on the submitted changes. It also runs the release-site tests, including
+the web-only lane. To repeat the comparison from a clean, committed checkout,
+set `CATALOG_BASE_COMMIT` to the full SHA of the pull request base and run
+
+```sh
+node --input-type=module <<'JS'
+import { verifyWebReleaseCatalogChange } from "./scripts/web-release-lane.js";
+await verifyWebReleaseCatalogChange({ repositoryRoot: process.cwd(), baseCommit: process.env.CATALOG_BASE_COMMIT });
+JS
+npm run product:release-site:test
+```
+
+Continue to prepare the actual release against the deployed source. The Git
+comparison alone cannot establish which version the website serves.
+
 After the staged version is live, prepare the promotion receipt using the
 catalog publication tool and commit only the new
 `config/catalog/published/manifest-NNNN.promotion.json` in a separate web-only

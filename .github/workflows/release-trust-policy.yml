@@ -5,6 +5,20 @@ on:
     paths:
       - ".github/**"
       - "CHANGELOG.md"
+      - "config/catalog/**"
+      - "scripts/lib/catalog-*"
+      - "scripts/web-release-lane.js"
+      - "scripts/prepare-web-release.js"
+      - "scripts/deploy-web-release.js"
+      - "scripts/public-release-provenance.js"
+      - "scripts/preview-public-release-site.js"
+      - "apps/worker/scripts/stage-production-assets.mjs"
+      - "packages/telemetry-contract/src/catalog-manifest*.js"
+      - "src/platform/catalog-manifest-crypto.js"
+      - "test/helpers/catalog-*.js"
+      - "test/web-release-lane.test.js"
+      - "test/public-release-site-preview.test.js"
+      - "test/electron-public-site.test.js"
       - "config/release-evidence.js"
       - "release-notes/**"
       - "scripts/check-release-notes.mjs"
@@ -40,6 +54,20 @@ on:
     paths:
       - ".github/**"
       - "CHANGELOG.md"
+      - "config/catalog/**"
+      - "scripts/lib/catalog-*"
+      - "scripts/web-release-lane.js"
+      - "scripts/prepare-web-release.js"
+      - "scripts/deploy-web-release.js"
+      - "scripts/public-release-provenance.js"
+      - "scripts/preview-public-release-site.js"
+      - "apps/worker/scripts/stage-production-assets.mjs"
+      - "packages/telemetry-contract/src/catalog-manifest*.js"
+      - "src/platform/catalog-manifest-crypto.js"
+      - "test/helpers/catalog-*.js"
+      - "test/web-release-lane.test.js"
+      - "test/public-release-site-preview.test.js"
+      - "test/electron-public-site.test.js"
       - "config/release-evidence.js"
       - "release-notes/**"
       - "scripts/check-release-notes.mjs"
@@ -107,6 +135,18 @@ jobs:
 
       - name: Enforce immutable workflow dependencies and runner policy
         run: node ./scripts/check-release-workflow-policy.mjs
+
+      - name: Verify the catalog change against its Git base
+        env:
+          CATALOG_BASE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --input-type=module <<'JS'
+          import { verifyWebReleaseCatalogChange } from "./scripts/web-release-lane.js";
+          await verifyWebReleaseCatalogChange({ repositoryRoot: process.cwd(), baseCommit: process.env.CATALOG_BASE_COMMIT });
+          JS
+
+      - name: Test the release site and web-only publication lane
+        run: npm run product:release-site:test
 
       - name: Check pull-request release documentation against its ancestry
         if: github.event_name == 'pull_request'

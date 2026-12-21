@@ -80,6 +80,48 @@ test("the release trust job installs only its pinned locked dependency graph", a
   assert.match(workflow, /pnpm install --frozen-lockfile --ignore-scripts/u);
 });
 
+function assertCatalogReleaseWorkflow(workflow, siteTests) {
+  const [pr, push] = workflow.split("  workflow_dispatch:", 1)[0].split("\n  push:");
+  for (const section of [pr, push]) {
+    for (const path of [
+      "config/catalog/**", "scripts/lib/catalog-*", "scripts/web-release-lane.js",
+      "scripts/build-public-release-site.js", "apps/worker/scripts/stage-production-assets.mjs",
+      "packages/telemetry-contract/src/catalog-manifest*.js", "src/platform/catalog-manifest-crypto.js",
+      "test/helpers/catalog-*.js", "test/web-release-lane.test.js", "test/public-release-site.test.js",
+    ]) assert.ok(section.includes(`      - "${path}"\n`), path + " must trigger both events");
+  }
+  assert.match(workflow, /^permissions:\n  contents: read$/mu);
+  assert.doesNotMatch(workflow, /^\s+(?:[a-z-]+: write|continue-on-error:|environment:)/mu);
+  assert.match(workflow, /fetch-depth: 0\n\s+persist-credentials: false/u);
+  const steps = workflow.split("\n      - name: ");
+  const at = steps.findIndex(step => step.startsWith("Verify the catalog change against its Git base\n"));
+  assert.ok(at > 0 && steps.slice(0, at).some(step => step.includes("pnpm install --frozen-lockfile --ignore-scripts")));
+  assert.equal(steps[at].trim(), `Verify the catalog change against its Git base
+        env:
+          CATALOG_BASE_COMMIT: \${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --input-type=module <<'JS'
+          import { verifyWebReleaseCatalogChange } from "./scripts/web-release-lane.js";
+          await verifyWebReleaseCatalogChange({ repositoryRoot: process.cwd(), baseCommit: process.env.CATALOG_BASE_COMMIT });
+          JS`);
+  assert.equal(steps[at + 1].trim(), "Test the release site and web-only publication lane\n        run: npm run product:release-site:test");
+  assert.equal(siteTests, "node --test test/public-release-site.test.js test/public-release-site-preview.test.js test/web-release-lane.test.js test/electron-public-site.test.js");
+}
+
+test("release trust checks the selected Git catalog and both publication lanes without credentials", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/release-trust-policy.yml", import.meta.url), "utf8");
+  const { scripts } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const siteTests = scripts["product:release-site:test"];
+  assertCatalogReleaseWorkflow(workflow, siteTests);
+  for (const mutate of [
+    text => text.replace('- "config/catalog/**"', '- "config/unrelated/**"'),
+    text => text.replace("github.event.pull_request.base.sha", "github.sha"),
+    text => text.replace("          await verifyWebReleaseCatalogChange", "          // await verifyWebReleaseCatalogChange"),
+    text => text.replace("        run: npm run product:release-site:test", "        if: false\n        run: npm run product:release-site:test"),
+  ]) assert.throws(() => assertCatalogReleaseWorkflow(mutate(workflow), siteTests));
+  assert.throws(() => assertCatalogReleaseWorkflow(workflow, siteTests.replace(" test/web-release-lane.test.js", "")));
+});
+
 test("workflow policy accepts local actions and full immutable action SHAs", () => {
   assert.deepEqual(inspectWorkflowSource(`
 steps:
