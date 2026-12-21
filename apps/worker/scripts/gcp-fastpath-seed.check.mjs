@@ -11,12 +11,15 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { DIGEST_ONLY_GOLDEN_NOW, DIGEST_ONLY_GOLDEN_SOURCE,
   withDigestOnlyGolden } from "../analytics-v2-test/fixtures/digest-only-golden.mjs";
+import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { CATALOG_MIGRATION_HISTORY_TABLE, MIGRATION_HISTORY_TABLE } from "../cloud-run/postgres-runtime-grants.mjs";
 import { localFastpathTcpHost, withLocalFastpathCloudDatabase } from "../postgres-test/fixtures/fastpath-cloud-database.mjs";
 import { GCP_FASTPATH_CLOUD_TARGET, GCP_FASTPATH_CLOUD_TARGET_REFUSALS,
   gcpFastpathCloudTargetRefusal } from "./gcp-fastpath-cloud-target.mjs";
 import { createGcpFastpathPool, fastpathInstanceConnectionName, GCP_FASTPATH_CONNECTION,
   validateTarget } from "./gcp-fastpath-connection.mjs";
 import { fastpathRehearsalSchemas } from "./gcp-fastpath-rehearsal.mjs";
+import { inspectRuntimePrivileges, readQualificationManifest } from "./gcp-test-database.mjs";
 import {
   corpusGolden,
   defaultSuffix,
@@ -26,6 +29,7 @@ import {
   loadSeedStages,
   loadStage,
   planSeed,
+  readBackAsRuntime,
   readSeedGolden,
   runGcpFastpathSeed,
   SEALED_CORPUS_STAGE,
@@ -111,6 +115,8 @@ test("seed runs only from a checkout equal to the commit in stages, migrations a
   const present = [...ALL_STAGES, GOLDEN_MANIFEST];
   assert.equal(planSeed(COMMIT, { spawn: fakeGit({ present }) }).decision, "run");
   for (const dirty of [stagePath("v12"), stagePath("rehearsal-loader"), "apps/worker/postgres/migrations", GOLDEN,
+    "apps/worker/postgres/catalog-migrations", "apps/worker/cloud-run/postgres-runtime-grants.mjs",
+    "apps/worker/cloud-run/test-migrations.mjs", "apps/worker/scripts/postgres-transfer-target.mjs",
     "apps/worker/scripts/gcp-fastpath-cloud-target.mjs"]) {
     const plan = planSeed(COMMIT, { spawn: fakeGit({ present, dirty: [dirty] }) });
     assert.equal(plan.decision, "refuse", dirty);
@@ -135,7 +141,8 @@ test("a --sealed-corpus seed has no golden: its importer files must exist at the
     sealedCorpus: true });
   assert.equal(missing.decision, "skip");
   assert.match(missing.reason, /sealed-corpus importer \(apps\/worker\/scripts\/gcp-fastpath-prod-shape\/import-corpus\.mjs\)/u);
-  for (const dirty of [...corpusPaths, stagePath("v12"), "apps/worker/postgres/migrations"]) {
+  for (const dirty of [...corpusPaths, stagePath("v12"), "apps/worker/postgres/migrations",
+    "apps/worker/postgres/catalog-migrations"]) {
     const refused = planSeed(COMMIT, { spawn: fakeGit({ present, dirty: [dirty] }), sealedCorpus: true });
     assert.equal(refused.decision, "refuse", dirty);
   }
@@ -296,6 +303,43 @@ test("the connection targets only the disposable fast-path database", () => {
   assert.deepEqual(Object.keys(GCP_FASTPATH_CONNECTION.identities).sort(), ["migrator", "runtime"]);
 });
 
+test("runtime readback rejects incomplete or changed histories and discards failed transactions", async () => {
+  const schema = seededSchemas("1234abcd").target;
+  const primary = await readPostgresMigrations({ role: "primary" });
+  const catalog = await readPostgresMigrations({ role: "primary", series: "catalog" });
+  for (const table of [MIGRATION_HISTORY_TABLE, CATALOG_MIGRATION_HISTORY_TABLE]) {
+    for (const defect of ["short", "ahead", "checksum", "name", "version", "query"]) {
+      const closed = [];
+      const client = {
+        async query(sql) {
+          if (sql.startsWith("BEGIN") || sql.startsWith("SET LOCAL")) return {};
+          if (sql.includes("has_schema_privilege")) {
+            return { rows: [{ schema_create: false, readable: true, writable: false }] };
+          }
+          if (!sql.startsWith("SELECT version")) throw new Error("unexpected query");
+          const rows = (sql.includes(CATALOG_MIGRATION_HISTORY_TABLE) ? catalog : primary)
+            .map(({ version, name, sha256 }) => ({ version, name, checksum_sha256: sha256 }));
+          if (sql.includes(table)) {
+            if (defect === "query") throw new Error("synthetic driver detail");
+            if (defect === "short") rows.pop();
+            if (defect === "ahead") rows.push(rows.at(-1));
+            if (defect === "checksum") rows[0].checksum_sha256 = "0".repeat(64);
+            if (defect === "name") rows[0].name += ".changed";
+            if (defect === "version") rows[0].version += 1;
+          }
+          return { rows };
+        },
+        release(discard) { closed.push(discard); },
+      };
+      const code = defect === "query" ? "GCP_FASTPATH_SEED_READBACK_FAILED" : "GCP_FASTPATH_SEED_MIGRATION_HISTORY_MISMATCH";
+      await assert.rejects(readBackAsRuntime(schema, { createPool: async () => ({
+        pool: { connect: async () => client }, close: async () => { closed.push("closed"); },
+      }) }), error => error.code === code && !error.message.includes("synthetic driver detail"));
+      assert.deepEqual(closed, [true, "closed"]);
+    }
+  }
+});
+
 test("--meas-instance dials the same database on a measurement instance and names no other instance", async () => {
   assert.equal(fastpathInstanceConnectionName(undefined), GCP_FASTPATH_CONNECTION.instanceConnectionName);
   assert.equal(fastpathInstanceConnectionName("tibotattle-meas-prodtier-20261003"),
@@ -441,20 +485,32 @@ test("PG17: the seed runs the rehearsal's chain into one schema, is idempotent a
     }
   });
 
-// Importer run-control rows name the run (transfer ids carry the schema
-// suffix) or the clock (migration history; publication_state's migration
-// seed), so two seeds can only agree on their counts.
-const RUN_STAMPED_TABLES = new Set(["_tibotattle_migration_history", "_storage_ingestion_journal_transfer_runs_v1",
+// Transfer IDs include the schema suffix and publication_state includes a
+// seed time. Independent runs can only agree on counts for these tables.
+const RUN_STAMPED_TABLES = new Set(["_storage_ingestion_journal_transfer_runs_v1",
   "_storage_ingestion_journal_transfer_checkpoints_v1", "postgres_usage_correction_transfer_runs",
   "postgres_usage_correction_transfer_checkpoints", "postgres_usage_correction_transfer_table_receipts",
   "publication_state"]);
 
-/** Per-table row counts and content digests of every table in a seeded schema. */
+/** Compare both migration series with source, then fingerprint the rest of the seeded schema. */
 async function seededFingerprint(pool, schema) {
+  const fingerprint = {};
+  // Each seed has its own application times. Validate them independently
+  // and require every other field to match the ordered, checked-in migrations.
+  for (const [name, series] of [[MIGRATION_HISTORY_TABLE, "primary"], [CATALOG_MIGRATION_HISTORY_TABLE, "catalog"]]) {
+    const migrations = await readPostgresMigrations({ role: "primary", series });
+    const { rows } = await pool.query(`SELECT to_jsonb(t) - 'applied_at' AS migration,
+        isfinite(applied_at) AND applied_at <= clock_timestamp() AS stamped
+      FROM "${schema}"."${name}" t ORDER BY version`);
+    assert.deepEqual(rows, migrations.map(({ version, name, sha256 }) => ({
+      migration: { version, name, checksum_sha256: sha256 }, stamped: true,
+    })), series);
+    fingerprint[name] = rows;
+  }
   const tables = await pool.query(`SELECT relname::text AS name FROM pg_catalog.pg_class
     WHERE relnamespace = $1::regnamespace AND relkind IN ('r', 'p') ORDER BY 1`, [schema]);
-  const fingerprint = {};
   for (const { name } of tables.rows) {
+    if (Object.hasOwn(fingerprint, name)) continue;
     const { rows: [row] } = await pool.query(`SELECT count(*)::int AS n,
         md5(COALESCE(string_agg(t::text, E'\\n' ORDER BY t::text COLLATE "C"), '')) AS digest
       FROM "${schema}"."${name}" t`);
@@ -552,6 +608,43 @@ test("PG17: as a Cloud SQL-like migrator (not a superuser) the seed equals the s
       for (const { pool, schemas } of [superuser, migrator]) {
         const transfer = await pool.query(`SELECT "${schemas.target}".storage_journal_transfer_session() AS session`);
         assert.equal(transfer.rows[0].session, false);
+      }
+
+      // In the superuser's database this role owns no application objects.
+      // Use it as the reader and prove that even a column grant is detected.
+      const schema = superuser.schemas.target;
+      const reader = poolFor({ user: roles.migrator, database: options.database, max: 1 });
+      const read = () => readBackAsRuntime(schema, { createPool: async ({ as }) => {
+        assert.equal(as, "runtime");
+        return { pool: reader, identity: roles.migrator, close: async () => {} };
+      } });
+      await admin.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${roles.migrator}"`);
+      await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA "${schema}" TO "${roles.migrator}"`);
+      await admin.query(`GRANT INSERT, UPDATE, DELETE ON "${schema}".telemetry_v1_chunks TO "${roles.migrator}"`);
+      const manifest = await readQualificationManifest();
+      const qualify = () => inspectRuntimePrivileges(admin, { schema, role: "primary", database: options.database },
+        roles.migrator, manifest);
+      const qualified = await qualify();
+      const receipt = await read();
+      assert.equal(receipt.runtimeCanCreateInSchema, false);
+      assert.equal(receipt.runtimeCanWriteMigrationHistory, false);
+      assert.equal(qualified.migrations.applied, receipt.migrations.applied);
+      assert.equal(qualified.migrations.catalog.applied, receipt.catalogMigrations.applied);
+      for (const [name, series, proof] of [[MIGRATION_HISTORY_TABLE, "primary", receipt.migrations],
+        [CATALOG_MIGRATION_HISTORY_TABLE, "catalog", receipt.catalogMigrations]]) {
+        const expected = await readPostgresMigrations({ role: "primary", series });
+        assert.deepEqual(proof, { applied: expected.length, latest: expected.at(-1).version });
+        const relation = `"${schema}"."${name}"`;
+        await admin.query(`GRANT UPDATE (name) ON ${relation} TO "${roles.migrator}"`);
+        await assert.rejects(read, { code: "GCP_FASTPATH_SEED_RUNTIME_HISTORY_ACCESS_INVALID" });
+        await assert.rejects(qualify, { code: "PRIMARY_RUNTIME_PRIVILEGES_INVALID" });
+        await admin.query(`REVOKE UPDATE (name) ON ${relation} FROM "${roles.migrator}"`);
+        await admin.query(`REVOKE SELECT ON ${relation} FROM "${roles.migrator}"`);
+        await assert.rejects(read, { code: "GCP_FASTPATH_SEED_RUNTIME_HISTORY_ACCESS_INVALID" });
+        await assert.rejects(qualify, { code: "PRIMARY_RUNTIME_PRIVILEGES_INVALID" });
+        await admin.query(`GRANT SELECT ON ${relation} TO "${roles.migrator}"`);
+        assert.deepEqual(await read(), receipt);
+        assert.deepEqual(await qualify(), qualified);
       }
     } finally {
       const superuserSeed = seeds.superuser?.schemas;

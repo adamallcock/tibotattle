@@ -475,6 +475,15 @@ provisioned operator job may append to them. The schema owner applies
 `postgres/catalog-operator-grants.sql` after the runtime grant checks.
 Keep this identity separate from the web service and scheduled refreshes.
 
+The database qualification image includes both the primary and catalog
+migration series. A fresh or resumed transfer checks both histories against
+the ordered filenames and checksums in that checkout. Only verified history
+tables are exempt from the application data check on a fresh target.
+Qualification and fast-path seed readback require read-only runtime access
+to both histories. Independently seeded databases can record different
+migration times. The comparison validates each timestamp and requires
+identical versions, filenames and checksums.
+
 See [hosted review and recovery](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md)
 for the deployment lineage, operator commands and proof limits. Run
 `npm run catalog:manifest:check` here to check signing, then use
