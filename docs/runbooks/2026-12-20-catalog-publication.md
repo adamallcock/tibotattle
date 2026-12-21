@@ -92,6 +92,20 @@ payload it copies the exact prepared bytes. Without one it produces a
 time-specific preview of the next candidate. Prepare and review the actual
 payload before requesting a signature.
 
+### Check the size before signing
+
+`check` reports the newest prepared payload's `payloadLimitBytes` and
+`remainingPayloadBytes`. `preview` reports the same figures for the exact
+UTF-8 file it writes. Version 3 uses 564,390 of 778,240 bytes, leaving
+213,850 bytes. This is a full snapshot including prior cards. The room
+for another change depends on its sources, cards and retractions.
+The signed envelope also has a separate 1,048,576-byte limit.
+
+If the next reviewed change approaches either limit, plan a compatible
+reader and format upgrade before exhausting the space. Preserve immutable
+predecessors and pricing history. A higher version number cannot raise a
+limit in an installed reader.
+
 ## Sign and accept
 
 The authorized owner signs the exact prepared bytes using the existing

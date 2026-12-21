@@ -7,7 +7,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  CATALOG_ENVELOPE_FORMAT, activeCatalogPriceCards, canonicalCatalogPayloadText, catalogSignedMessage, encodeBase64Url,
+  CATALOG_ENVELOPE_FORMAT, CATALOG_MAX_PAYLOAD_BYTES,
+  activeCatalogPriceCards, canonicalCatalogPayloadText, catalogSignedMessage, encodeBase64Url,
 } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
 import { DEPLOYMENT_ENDPOINTS } from "../config/deployment-endpoints.js";
 import { catalogPublicationReview, parseCatalogPublicationArgs, runCatalogPublication } from "../scripts/catalog-publication.mjs";
@@ -144,22 +145,33 @@ test("publication prepares, reviews, accepts and verifies a signed successor off
 
   const sourcePath = join(f.root, "config/catalog/catalog.source.json");
   const source = JSON.parse(await readFile(sourcePath, "utf8"));
-  source.models[0].label = "Reviewed publication test";
+  source.models[0].label = "Reviewed publication × test";
   await writeFile(sourcePath, JSON.stringify(source));
   await assert.rejects(f.run(["check"]), refuses("CATALOG_PUBLISHED_IDENTITY_CONFLICT"));
   source.modelCatalogVersion = "reviewed-model-catalog-test-1";
   await writeFile(sourcePath, JSON.stringify(source));
   const preview = join(f.temporary, "preview.json");
-  await f.run(["preview", "--out", preview]);
+  const projected = await f.run(["preview", "--out", preview]);
+  const projectedBytes = (await readFile(preview)).byteLength;
+  assert.equal(projected.bytes, projectedBytes);
+  assert.equal(projected.size, projectedBytes);
+  assert.equal(projected.payloadLimitBytes, CATALOG_MAX_PAYLOAD_BYTES);
+  assert.equal(projected.remainingPayloadBytes, CATALOG_MAX_PAYLOAD_BYTES - projectedBytes);
   await assert.rejects(f.run(["preview", "--out", preview]), refuses("CATALOG_PUBLICATION_EXISTS"));
   const prepared = await f.run(["prepare", "--version", "4"]);
   const payload = await readFile(join(f.root, catalogPublishedPath(4, "payload")), "utf8");
   assert.equal(prepared.digest, sha(payload));
-  assert.equal((await f.run(["check"])).pending[0], 4);
+  const checked = await f.run(["check"]);
+  assert.equal(checked.pending[0], 4);
+  for (const receipt of [prepared, checked]) {
+    assert.equal(receipt.versions.at(-1).payloadBytes, Buffer.byteLength(payload));
+    assert.equal(receipt.payloadLimitBytes, CATALOG_MAX_PAYLOAD_BYTES);
+    assert.equal(receipt.remainingPayloadBytes, CATALOG_MAX_PAYLOAD_BYTES - Buffer.byteLength(payload));
+  }
   await assert.rejects(f.run(["prepare", "--version", "5"]), refuses("CATALOG_PUBLICATION_PENDING"));
   const review = await f.run(["review", "--version", "4"]);
   assert.equal(review.models.length, 1);
-  assert.equal(review.models[0].after.label, "Reviewed publication test");
+  assert.equal(review.models[0].after.label, "Reviewed publication × test");
   assert.equal(review.prices.length, 0);
   assert.deepEqual(await f.run(["review", "--version", "4"]), review);
 
