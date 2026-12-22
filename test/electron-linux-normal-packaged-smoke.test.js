@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
 import { createProductionDistributionMetadata } from "../apps/electron/desktop-updater.js";
@@ -945,6 +945,52 @@ test("exact ASAR snapshot uses the production startup store and fixed failure co
           ? "SNAPSHOT_COLLECTOR_PROJECTION_WORKER_FAILED" : "SNAPSHOT_UNKNOWN_FAILED");
       assert.equal(JSON.stringify(receipt).includes("private"), false);
     }
+  } finally { await rm(runtime, { recursive: true, force: true }); }
+});
+
+test("exact ASAR diagnostic isolates Electron home cache from the empty snapshot root", async () => {
+  const runtime = await realpath(await mkdtemp(join(tmpdir(), "linux-snapshot-home-")));
+  let home, snapshotRoot, proof, tampered, homeMode, parentMode, snapshotMode;
+  try {
+    await runExactAsarSnapshot({ sourceRevision: SOURCE_REVISION, artifactSha256: ARTIFACT_SHA256 }, {
+      appPath: APP_PATH, environment: { XDG_RUNTIME_DIR: runtime },
+      spawnChild: (_app, args, spec) => {
+        home = spec.env.HOME;
+        snapshotRoot = args.at(-1);
+        const child = new EventEmitter();
+        child.stdout = new PassThrough(); child.stderr = new PassThrough();
+        child.exitCode = null; child.signalCode = null;
+        queueMicrotask(async () => {
+          // Electron may initialize its cache before executing the snapshot script.
+          homeMode = (await stat(home)).mode & 0o777;
+          parentMode = (await stat(dirname(snapshotRoot))).mode & 0o777;
+          snapshotMode = (await stat(snapshotRoot)).mode & 0o777;
+          await mkdir(join(home, ".cache"), { recursive: true, mode: 0o700 });
+          const options = { appPath: APP_PATH, sourceRevision: SOURCE_REVISION,
+            artifactSha256: ARTIFACT_SHA256, snapshotRoot };
+          const adapters = { assertRuntime: async () => {}, loadModule: async () => { throw new Error(); } };
+          proof = await runExactAsarSnapshotInside(options, adapters);
+          await writeFile(join(snapshotRoot, "unexpected"), "synthetic");
+          tampered = await runExactAsarSnapshotInside(options, adapters);
+          child.exitCode = 0;
+          child.stdout.end(JSON.stringify({
+            schemaVersion: "tibotattle-electron-linux-normal-packaged-snapshot-diagnostic-v1",
+            status: "passed", scope: "candidate_only", target: "linux-x64",
+            execution: "packaged_electron_run_as_node", sourceRevision: SOURCE_REVISION,
+            artifactSha256: ARTIFACT_SHA256, errorCode: null,
+          }));
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+    });
+    assert.notEqual(home, snapshotRoot);
+    assert.equal(dirname(home), dirname(snapshotRoot));
+    assert.deepEqual([homeMode, parentMode, snapshotMode], [0o700, 0o700, 0o700]);
+    assert.equal(proof.errorCode, "SNAPSHOT_MODULE_LOAD_FAILED");
+    assert.equal(tampered.errorCode, "SNAPSHOT_FIXTURE_INVALID");
+    await assert.rejects(stat(dirname(snapshotRoot)), { code: "ENOENT" });
   } finally { await rm(runtime, { recursive: true, force: true }); }
 });
 
