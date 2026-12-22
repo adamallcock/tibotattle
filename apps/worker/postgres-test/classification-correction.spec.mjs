@@ -646,6 +646,9 @@ test("K2.8 a catalogued re-key is refused before pair work across v1.1 and v1.2"
     const principal = await seedDevice(context, participant, "k2-rekey-v11", { v12: false });
     const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
     await v1Ready(context, participant);
+    // Legacy intake establishes owner authority before the one-way v1.1 floor.
+    await appendSyntheticJournal(context, participant, "owner-active");
+    const head = await journalOwnerHead(context, participant);
     const legacy = [0, 1, 2].map(index => v11At(today, index));
     const project = record => JSON.parse(modules.compatibility.telemetryV11LegacyProjection("usage", record).canonicalRecord);
     const v1 = await seedTypedV1Chunk(modules, pool, context.schema, { ...principal, principal },
@@ -675,6 +678,8 @@ test("K2.8 a catalogued re-key is refused before pair work across v1.1 and v1.2"
     assert.deepEqual(historyProbes(proof.statements), []);
     assert.deepEqual(proof.links.map(row => [row.method_version, row.kind, Number(row.before_format), Number(row.after_format)]),
       legacy.map(() => [k2V2, "usage-model-provider", 10, 11]));
+    assert.deepEqual(proof.links.map(row => [row.owner_revision, row.authority_epoch]),
+      legacy.map(() => [head.revision, head.authority_epoch]));
     assert.equal((await domain([k2Catalogued]).activate(principal, control.manifest)).replay, false);
     assert.deepEqual(await k2Usage(context, participant, today), k2Sort(legacy.map(record =>
       ["compatible", record.eventId, "openai_codex", k2Catalogued])));
@@ -777,6 +782,63 @@ test("K3 journal authority binds compiled and signed corrections to each pre-act
     assert.equal(retry.generationId, secondResult.generationId);
     assert.deepEqual(await snapshot(context), quiet, "replay does not advance journal or proofs");
   }));
+});
+
+test("K3 signed correction binds an existing owner to the journal while analytics delivery lags", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
+    const participant = await seedParticipant(context, "journal-stale");
+    const principal = await seedDevice(context, participant, "journal-stale");
+    const domain = modules.createPostgresTypedV12Domain(pool,
+      { ...context.options, classificationCatalog: catalog.classificationCatalog });
+    const scoped = { ...context, domain };
+    await appendSyntheticJournal(context, participant, "owner-active");
+    const original = await stage(scoped, principal, DAY_TWO, "usage", usage());
+    assert.equal((await domain.activate(principal, await prepared(scoped, principal, [original]))).replay, false);
+    const head = await journalOwnerHead(context, participant);
+    const delivered = async () => (await pool.query(`SELECT revision::text,authority_epoch::text,state
+      FROM ${context.table("analytics_owner_state")} WHERE source_id=$1 AND owner_digest=$2`,
+      [SOURCE_ID, participant.ownerDigest])).rows;
+    const stale = [{ revision: "1", authority_epoch: "1", state: "active" }];
+    assert.deepEqual(await delivered(), stale);
+    assert.ok(BigInt(head.revision) > 1n && BigInt(head.authority_epoch) > 1n);
+    assert.equal((await catalog.pin(5)).effectiveVersion, 5);
+    const changed = await stage(scoped, principal, DAY_TWO, "usage",
+      usage({ provider: "openai_codex", modelId: CATALOG_E2E_MODEL }));
+    const manifest = await prepared(scoped, principal, [changed]);
+    const result = await domain.activate(principal, manifest);
+    assert.equal(result.replay, false);
+    await assertProofOwner(context, participant, result.generationId, head, k2V2);
+    assert.deepEqual(await delivered(), stale, "classification does not advance analytics delivery");
+    const quiet = await snapshot(context);
+    assert.equal((await domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await snapshot(context), quiet);
+  }));
+});
+
+test("K3 an active link and journal cannot authorize a participant entering deletion", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "journal-deleting");
+    const principal = await seedDevice(context, participant, "journal-deleting");
+    const initial = await stage(context, principal, DAY_TWO, "usage", usage());
+    await context.domain.activate(principal, await prepared(context, principal, [initial]));
+    const changed = await stage(context, principal, DAY_TWO, "usage", usage(KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [changed]);
+    const prove = () => k2Proof(context, 12, principal, manifest, predecessor.token);
+    assert.equal((await prove()).outcome, ACCEPTED);
+    const head = await journalOwnerHead(context, participant);
+    const result = await pool.query(`UPDATE ${context.table("participants")} SET state='deleting'
+      WHERE id=$1 AND state='active'`, [participant.participantId]);
+    assert.equal(result.rowCount, 1);
+    assert.deepEqual(await journalOwnerHead(context, participant), head);
+    const denied = await prove();
+    assert.equal(denied.outcome, REFUSED);
+    assert.deepEqual(denied.links, []);
+  });
 });
 
 test("K3 journal authority holds both pending bridges through correction publication", {
@@ -2134,15 +2196,25 @@ test("v1.2 activation refuses a same-instant re-key of this device's accepted v1
     assert.equal((await evidence(context, participant, range)).usage.get(today).length, 4,
       "the absent legacy event and the new event each count once");
 
-    // (c) Every id preserved: identical to the frozen proof, and the union
-    // still counts each event once.
+    // (c) Analytics delivery catches up after v1.2 publication. The frozen
+    // implementation reads analytics_owner_state. Give it the same authority
+    // as the live writer so the full link rows and digests must still match.
+    const head = await journalOwnerHead(context, participant);
+    assert.ok(BigInt(head.revision) > 1n && BigInt(head.authority_epoch) > 1n);
+    const delivery = await pool.query(`UPDATE ${context.table("analytics_owner_state")}
+      SET revision=$3, authority_epoch=$4
+      WHERE source_id=$1 AND owner_digest=$2 AND state='active' AND revision=1 AND authority_epoch=1`,
+      [SOURCE_ID, head.owner_digest, head.revision, head.authority_epoch]);
+    assert.equal(delivery.rowCount, 1);
     const preserved = await fresh([await v12Day([...legacy, v11At(today, 3)].map(known))]);
     const kept = await proofParity(context, 12, principal, preserved.manifest, preserved.predecessor.token, ACCEPTED,
       "all ids preserved");
     assert.equal(guardStatement(kept.live.statements), guard);
     assert.equal(kept.live.links.length, 1, "the last unknown v1.1 original takes its exact link");
     assert.ok(kept.live.links.every(row => Number(row.before_format) === 11));
-    assert.equal((await context.domain.activate(principal, preserved.manifest)).replay, false);
+    const activation = await context.domain.activate(principal, preserved.manifest);
+    assert.equal(activation.replay, false);
+    await assertProofOwner(context, participant, activation.generationId, head, k2V1);
     const accepted = await evidence(context, participant, range);
     assert.equal(accepted.usage.get(today).length, 4, "each preserved occurrence counts once");
     assert.ok(accepted.usage.get(today).every(row => JSON.parse(row.recordJson)?.modelId === MODEL));
