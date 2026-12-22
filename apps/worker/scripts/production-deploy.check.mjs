@@ -4,7 +4,7 @@
 // migrations the deploy carries.
 // See docs/governance/2026-08-07-production-deploy-migration-gate.md.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import {
@@ -51,7 +51,14 @@ import {
   createPublicReleaseSourceProvenance,
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
 } from "../../../scripts/public-release-provenance.js";
-import { CATALOG_FEED_MANIFEST_SCHEMA } from "../../../scripts/lib/catalog-published.mjs";
+import {
+  CATALOG_ANCHORED_PAYLOAD_DIGESTS, CATALOG_FEED_MANIFEST_SCHEMA, catalogFeedManifestBlock,
+  readPublishedCatalog, verifyPublishedCatalog,
+} from "../../../scripts/lib/catalog-published.mjs";
+import { inspectWebReleaseScope, verifyWebReleaseReceipt, writeWebReleaseReceipt } from "../../../scripts/web-release-lane.js";
+import { CATALOG_ENVELOPE_FORMAT, catalogSignedMessage, encodeBase64Url } from "../../../packages/telemetry-contract/src/catalog-manifest.js";
+import { writeCatalogBaseline } from "../../../test/helpers/catalog-baseline.js";
+import { CATALOG_RELEASE_PAYLOADS } from "../../../test/helpers/catalog-release-fixtures.js";
 
 const HEALTH_URL = `${DEPLOYMENT_ENDPOINTS.public.origin}/api/health`;
 const PUBLIC_ROOT_URL = `${DEPLOYMENT_ENDPOINTS.public.origin}/`;
@@ -2975,7 +2982,92 @@ test("a candidate feed that lowers latestVersion or drops or changes a live mani
   }
 });
 
-test("a live site without a feed admits any candidate", async () => {
+test("first catalog installation retains the old site while installing code, then releases the signed v3 child", async (t) => {
+  const fixture = await immutableSnapshotFixture();
+  const { root, workerDirectory, sourceDirectory } = fixture;
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const catalogDirectory = join(root, "config/catalog/published");
+  await mkdir(catalogDirectory, { recursive: true });
+  await writeCatalogBaseline(root);
+  for (const version of [1, 2, 3]) {
+    await writeFile(join(catalogDirectory, `manifest-000${version}.payload.json`), CATALOG_RELEASE_PAYLOADS[version]);
+  }
+  git(root, ["add", "config/catalog"]);
+  git(root, ["commit", "--quiet", "-m", "public baseline"]);
+  const publicSource = git(root, ["rev-parse", "HEAD"]).trim();
+  const manifestPath = join(sourceDirectory, "release-site-manifest.json");
+  const retainedManifest = await readFile(manifestPath);
+  const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const retainedDigest = digest(retainedManifest);
+
+  await writeFile(join(workerDirectory, "wrangler.jsonc"), '{"bootstrap":true}\n');
+  git(root, ["add", "apps/worker/wrangler.jsonc"]);
+  git(root, ["commit", "--quiet", "-m", "install worker code"]);
+  const installed = git(root, ["rev-parse", "HEAD"]).trim();
+  assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit: publicSource }),
+    /changed an unsupported path: apps\/worker\/wrangler\.jsonc/u);
+  const staged = await stageProductionAssets({ repositoryRoot: root, sourceDirectory,
+    destinationDirectory: join(root, ".release-build/worker-assets"), expectedSourceCommit: installed,
+    retainedPublicSourceCommit: publicSource, expectedLiveManifestSha256: retainedDigest });
+  assert.equal(staged.sourceCommit, installed);
+  assert.equal(staged.publicSourceCommit, publicSource);
+  assert.equal(staged.manifestSha256, retainedDigest);
+  assert.equal(staged.catalogFeed, null);
+  await assert.rejects(stageProductionAssets({ repositoryRoot: root, sourceDirectory,
+    destinationDirectory: join(root, ".release-build/worker-assets"), expectedSourceCommit: installed,
+    retainedPublicSourceCommit: publicSource, expectedLiveManifestSha256: "0".repeat(64) }),
+  /does not match the expected live manifest/u);
+
+  // The same deterministic test key used by the web lane fixtures never enters production trust.
+  const seed = createHash("sha256").update("tibotattle-catalog-golden-test-key-v1").digest();
+  const privateKey = createPrivateKey({ key: Buffer.concat([
+    Buffer.from("302e020100300506032b657004220420", "hex"), seed,
+  ]), format: "der", type: "pkcs8" });
+  const publicKey = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+  const keyId = "catalog-test-golden-a";
+  const catalogTrust = { trustedKeys: [{ keyId, publicKey }], anchors: CATALOG_ANCHORED_PAYLOAD_DIGESTS };
+  const payload = Buffer.from(CATALOG_RELEASE_PAYLOADS[3]);
+  const envelopePath = join(catalogDirectory, "manifest-0003.envelope.json");
+  await writeFile(envelopePath, JSON.stringify({ format: CATALOG_ENVELOPE_FORMAT, keyId,
+    payload: encodeBase64Url(payload), signature: encodeBase64Url(sign(null, catalogSignedMessage(payload), privateKey)) }));
+  git(root, ["add", "config/catalog/published/manifest-0003.envelope.json"]);
+  git(root, ["commit", "--quiet", "-m", "publish signed v3 envelope"]);
+  const scope = inspectWebReleaseScope({ repositoryRoot: root, baseCommit: installed });
+  assert.deepEqual(scope.changes, [{ path: "config/catalog/published/manifest-0003.envelope.json", status: "A" }]);
+  const verified = await verifyPublishedCatalog(await readPublishedCatalog({ directory: realpathSync(catalogDirectory) }), { catalogTrust });
+  const provenance = await createPublicReleaseSourceProvenance({ repositoryRoot: realpathSync(root),
+    sourceRoot: realpathSync(catalogDirectory), sourceFiles: [realpathSync(envelopePath)] });
+  const catalogFeed = catalogFeedManifestBlock(verified, provenance);
+  assert.equal(catalogFeed.latestVersion, 3);
+  const manifest = JSON.parse(retainedManifest);
+  manifest.catalogFeed = catalogFeed;
+  const candidateManifest = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  await writeFile(manifestPath, candidateManifest);
+  const receipt = await writeWebReleaseReceipt({ repositoryRoot: root, scope, catalogTrust });
+  const options = parseProductionDeploymentArgs([
+    "--confirm", "DEPLOY_PRODUCTION", "--expected-previous-source", installed,
+    "--inventory", "/private/inventory.json", "--inventory-sha256", "1".repeat(64),
+    "--candidate-public-manifest-sha256", digest(candidateManifest), "--web-release-receipt", receipt.path,
+    "--replaced-public-source", publicSource, "--replaced-live-manifest-sha256", retainedDigest,
+    "--edge-mode", "worker",
+  ]);
+  const resolveSite = (overrides = {}) => resolveProductionCandidateSite({ options, workerDirectory,
+    verifyReceipt: (args) => verifyWebReleaseReceipt({ ...args, catalogTrust }), ...overrides });
+  const resolved = await resolveSite();
+  assert.equal(resolved.ok, true, resolved.code);
+  assert.equal(resolved.options.expectedSourceCommit, scope.sourceCommit);
+  assert.equal(resolved.options.expectedPreviousSourceCommit, installed);
+  assert.equal(resolved.options.retainedPublicSourceCommit, publicSource);
+  assert.equal(resolved.options.expectedLiveManifestSha256, retainedDigest);
+  assert.deepEqual(await resolveSite({ options: { ...options, expectedPreviousSourceCommit: publicSource } }),
+    { ok: false, code: "PRODUCTION_CANDIDATE_RECEIPT_STALE" });
+  const recheck = (candidate) => recheckProductionCatalogFeed({ candidate,
+    fetchImpl: async () => liveManifestResponse(liveSiteManifest(null)) });
+  assert.deepEqual(await recheck(catalogFeed), { ok: true, code: null });
+  assert.deepEqual(await recheck(syntheticFeedBlock(4)), { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" });
+});
+
+test("a live site without a feed admits no feed or a v3 latest with staged versions", async () => {
   for (const candidate of [null, syntheticFeedBlock(3), syntheticFeedBlock(3, { highest: 7 })]) {
     const requests = [];
     const result = await recheckProductionCatalogFeed({
