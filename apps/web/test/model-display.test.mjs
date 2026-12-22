@@ -45,6 +45,23 @@ function element(tag, className = "", text = "") {
 }
 const contents = (node) => node.textContent + node.children.map(contents).join("");
 
+test("component bars and model details use the same labels in every language", async () => {
+  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const definitions = source.slice(source.indexOf("const MODEL_COMPONENT_ROWS ="), source.indexOf("function modelShareCell("));
+  const label = source.slice(source.indexOf("function componentLabel("), source.indexOf("function setGlobalState("));
+  for (const locale of SUPPORTED_LOCALES) {
+    const t = key => translate(key, {}, locale);
+    const { rows, format } = Function("t", "humanize",
+      `${definitions}\n${label}\nreturn { rows: MODEL_COMPONENT_ROWS, format: componentLabel };`)(t, () => "other");
+    assert.equal(rows.length, 6);
+    for (const [name, key] of rows) {
+      assert.equal(format(name), t(key));
+      assert.doesNotMatch(format(name), /accounting[.]/u);
+    }
+    assert.equal(format("unknown"), "other");
+  }
+});
+
 async function modelTable(locale) {
   const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
   const body = element("tbody");

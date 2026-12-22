@@ -773,17 +773,9 @@ function informationLabel(label, explanation, accessibleLabel = label) {
   return fragment;
 }
 
-const COMPONENT_LABELS = Object.freeze({
-  input_uncached_tokens: "Uncached input",
-  input_cache_read_tokens: "Cached input",
-  input_cache_write_tokens: "Cache writes",
-  output_text_tokens: "Output text",
-  output_reasoning_tokens: "Reasoning output",
-  output_combined_tokens: "Output (split unavailable)"
-});
-
 function componentLabel(value) {
-  return COMPONENT_LABELS[value] ?? humanize(value);
+  const row = MODEL_COMPONENT_ROWS.find(([key]) => key === value);
+  return row ? t(row[1]) : humanize(value);
 }
 
 function setGlobalState(state, { companionReachable = false } = {}) {
