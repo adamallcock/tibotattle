@@ -498,10 +498,24 @@ export function addUsageToPeriod(period, projection) {
     // table reads the same whichever source produced the period.
     components: emptyComponents(),
     componentCosts: emptyComponentCosts(),
+    pricingCoverage: {
+      fullyPricedEvents: 0,
+      partiallyPricedEvents: 0,
+      unpricedEvents: 0,
+    },
   };
   modelSummary.events += 1;
   modelSummary.totalTokens += projection.totalTokens;
   modelSummary.apiPriceEquivalentUsd += projection.apiPriceEquivalentUsd;
+  // Catalog recognition is current. Coverage follows the event's price at
+  // the time it occurred, with the same classification in both summaries.
+  const coverageField = projection.pricingCoverageStatus === "fully_priced"
+    ? "fullyPricedEvents"
+    : projection.pricingCoverageStatus === "partially_priced"
+      ? "partiallyPricedEvents"
+      : "unpricedEvents";
+  modelSummary.pricingCoverage[coverageField] += 1;
+  period.pricingCoverage[coverageField] += 1;
   addComponents(modelSummary.components, projection.components);
   addComponentCosts(
     modelSummary.componentCosts,
@@ -543,12 +557,6 @@ export function addUsageToPeriod(period, projection) {
   } else {
     period.accountAttribution.unattributedEvents += 1;
   }
-  if (projection.pricingCoverageStatus === "fully_priced") {
-    period.pricingCoverage.fullyPricedEvents += 1;
-  } else if (projection.pricingCoverageStatus === "partially_priced") {
-    period.pricingCoverage.partiallyPricedEvents += 1;
-  }
-  else period.pricingCoverage.unpricedEvents += 1;
 }
 
 function finalizeDimension(dimension) {
