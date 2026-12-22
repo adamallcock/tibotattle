@@ -310,6 +310,17 @@ edge mode; [Production edge modes](production-edge-modes.md#changing-the-public-
 lists every refusal. Once it is verified,
 [archive the release](#5-archive-the-release).
 
+If the upload completes but the public manifest check fails, keep the
+deployment lock. Compare normal and cache-busted reads with the candidate
+manifest and signed files. After confirming the original executor stopped,
+capture a fresh private inventory of the **active** Worker and check its
+revision and configuration against the operation. The inventory from before
+the upload describes its predecessor. Follow
+[typed reconciliation](production-operations.md#guarded-deployment-wrapper)
+with the recorded operation and, for GCP, the pinned edge plan. Reconciliation
+rechecks the deployment without uploading again. Archive only after it
+verifies the operation and releases the lock.
+
 ## 5. Archive the release
 
 Every production deploy is typed, so a verified deploy leaves an operation

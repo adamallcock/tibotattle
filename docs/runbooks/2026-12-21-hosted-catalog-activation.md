@@ -328,6 +328,12 @@ recovery review. The operator refuses new automatic pins. Only the exact
 versioned HTTPS path is accepted. Production rejects file imports, schema,
 clock and channel overrides. The bundled map starts empty.
 
+Check that no full analytics refresh is running before applying either a
+load or a pin. Both writes try to acquire the refresh lock before writing
+catalog data. A read or a successful plan can still run while that lock is
+held. Allow time between the last refresh and the next scheduled run for
+the load, comparison and pin.
+
 For an authorized write, repeat the reviewed command with
 `--mode=apply --expected-plan-sha256=<planSha256> --confirm-target=production`
 using the exact plan hash for that action. The target must match the job.
@@ -340,6 +346,14 @@ or inconsistent receipts cannot qualify the operation. Resolve any uncertain
 lock release, then read status, verify the head and selection, and re-plan
 against the observed state. Do not infer that a missing receipt means a
 write failed.
+
+For example, the launcher can report `CATALOG_JOB_OUTCOME_UNKNOWN` for a
+failed execution. Check the exact execution and its structured error.
+`CATALOG_OPS_REFRESH_RUNNING` means the apply transaction refused the lock
+before writing. Confirm that the deployment lock was released, verify the
+store, selection and queue through a new status read, then wait for the
+refresh to finish and review a new plan. A commit error or a missing log
+does not establish the same outcome.
 
 ## Review and pin
 
@@ -382,11 +396,18 @@ together. A successful pin does not establish completed replay.
 ## Verify replay and promote
 
 Run the normal full refresh with the reviewed image and job settings.
-Check `run_catalog_operator --execute -- status` between runs. A refresh
-attempts at most 64 queued dates. `recompute.days` equals `completed` plus
-`pending`. `attemptedPending` counts pending days already tried. A missing
-summary is not completion evidence. Investigate persistent pending work
-before promotion. A missing source, exclusion change or erasure must never
+Verify the expected kernel, manifest version and completed full run in the
+terminal receipt. A successful process exit with `LOCK_HELD` means the job
+did no work. A refresh attempts at most 64 queued dates. Budget at least
+one full run per 64 dates, rounded up, using observed full-run durations.
+
+Keep the runs serial. Use `run_catalog_operator --execute -- status` to
+verify progress before each additional run. `recompute.days` equals
+`completed` plus `pending`. `attemptedPending` counts outstanding dates the
+job already tried. A missing summary cannot establish completion.
+Investigate persistent pending work before promotion.
+
+A missing source, exclusion change or erasure must never
 be replaced with a zero. Preserve earlier published amounts and their
 verified identity while replacements are pending. A retained day may name
 a prior signed manifest or the exact compiled price registry and method.
@@ -419,12 +440,16 @@ a different catalog cannot authorize a write.
 Confirm the selected version, digest and registry, zero pending days, and a
 successful refresh. Check daily totals, coverage, prior-price attribution,
 historical correction disclosures, the bounded allowance preview and the
-API performance view separately. An oversized preview is withheld. Only
-reviewed public labels with the required evidence may appear. Existing
-performance upload rules are unchanged. The unseen-name probe compares
-against the selected catalog and is a review signal only.
+API performance view separately. Count numeric estimates separately from
+the presence of a spend record. A null cost remains unavailable. A retained
+historical estimate alone does not tell you whether replay is pending.
+An oversized preview is withheld. Only reviewed public labels with the
+required evidence may appear. Performance upload rules are unchanged.
+The unseen-name probe compares against the selected catalog and is a
+review signal only.
 
-Promote the reviewed version and deploy the second signed website change
+Version 3 is already the latest public catalog. For version 4 and later,
+promote the reviewed version and deploy the second signed website change
 as described in [catalog publication](2026-12-20-catalog-publication.md).
 Verify both immutable paths and the changed latest file. Offline clients
 may lag. Record version, digests, release revisions, aggregate counts and
