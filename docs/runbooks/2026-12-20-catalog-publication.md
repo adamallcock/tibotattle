@@ -9,8 +9,9 @@ status: current
 
 This runbook covers offline preparation and verification of the reviewed
 model and API-price catalog, followed by owner-controlled signing and release-site
-publication. The checkout contains historical payloads 1 and 2 and the
-prepared, unsigned baseline 3. A prepared payload is not a published feed.
+publication. Versions 1 and 2 are historical payloads. Version 3 is the first
+production-signed catalog. The checked-in envelope verifies its contents.
+Use the live checks below to confirm what the website serves.
 The production and staging signing trust sets are separate. This workflow
 accepts only production signatures.
 
@@ -60,9 +61,9 @@ The serving website also checks each catalog change against its Git base.
 
 ## Prepare and review
 
-For the first release, review the existing version 3. For a later release,
-first ensure the preceding version has an accepted production envelope, then
-prepare exactly the next version. The example below uses version 4.
+Run `check` first. Preserve the accepted version 3 envelope and every later
+signed record. Ensure the preceding version has an accepted production
+envelope, then prepare exactly the next version. This example uses version 4.
 
 ```sh
 node scripts/catalog-publication.mjs prepare --version 4
@@ -122,19 +123,19 @@ supplies the key for this one process from the owner’s approved secret store.
 Use an existing owner-controlled directory outside the checkout for output.
 Never put a private key in an argument, file, log or repository.
 
-For version 3, first obtain and approve the review digest. The staging and
+For the version 4 example, first obtain approval for the review digest. The staging and
 production channels use separate keys. To exercise staging signing, the owner
 can run
 
 ```sh
-node scripts/catalog-publication.mjs review --version 3
+node scripts/catalog-publication.mjs review --version 4
 secret run tibotattle-catalog-staging-2026a --env TIBOTATTLE_CATALOG_SIGNING_KEY -- \
   node apps/worker/scripts/catalog-manifest.mjs sign \
-  --payload config/catalog/published/manifest-0003.payload.json \
-  --channel staging --out /absolute/owner-directory/staging-3.envelope.json \
+  --payload config/catalog/published/manifest-0004.payload.json \
+  --channel staging --out /absolute/owner-directory/staging-4.envelope.json \
   --review-digest <approved-review-digest>
 node apps/worker/scripts/catalog-manifest.mjs verify \
-  --envelope /absolute/owner-directory/staging-3.envelope.json --channel staging
+  --envelope /absolute/owner-directory/staging-4.envelope.json --channel staging
 ```
 
 A staging envelope stays outside the production publication directory. For
@@ -144,11 +145,11 @@ the resulting envelope
 ```sh
 secret run tibotattle-catalog-prod-2026a --env TIBOTATTLE_CATALOG_SIGNING_KEY -- \
   node apps/worker/scripts/catalog-manifest.mjs sign \
-  --payload config/catalog/published/manifest-0003.payload.json \
-  --channel production --out /absolute/owner-directory/manifest-3.envelope.json \
+  --payload config/catalog/published/manifest-0004.payload.json \
+  --channel production --out /absolute/owner-directory/manifest-4.envelope.json \
   --review-digest <approved-review-digest>
-node scripts/catalog-publication.mjs accept --version 3 \
-  --envelope /absolute/owner-directory/manifest-3.envelope.json \
+node scripts/catalog-publication.mjs accept --version 4 \
+  --envelope /absolute/owner-directory/manifest-4.envelope.json \
   --review-digest <approved-review-digest>
 node scripts/catalog-publication.mjs check
 ```
