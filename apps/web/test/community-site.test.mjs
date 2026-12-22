@@ -1804,16 +1804,16 @@ test("published spend pricing provenance preserves original totals, dates and ve
   });
   for (const [label, days, value, title, notice] of [
     ["historical", [day("2026-08-06", historical)], "$1.25", "Total published API-equivalent estimates",
-      "Published estimates use earlier pricing. Repricing pending."],
+      "Published estimates use earlier pricing."],
     ["current", [day("2026-08-06", current)], "$2.5", "Total API-equivalent spend", ""],
     ["mixed", [day("2026-08-06", historical), day("2026-08-07", current)], "$3.75",
-      "Total published API-equivalent estimates", "Some published estimates use earlier pricing. Repricing pending."],
+      "Total published API-equivalent estimates", "Some published estimates use earlier pricing."],
     ["historical and absent", [day("2026-08-06", historical), publishedDailyDay("2026-08-07", 1)], "$1.25",
-      "Total published API-equivalent estimates", "Published estimates use earlier pricing. Repricing pending."],
+      "Total published API-equivalent estimates", "Published estimates use earlier pricing."],
     ["unknown pair", [day("2026-08-06", unknown)], "$2.5", "Total published API-equivalent estimates",
       "Published estimates include an unrecognized pricing version."],
     ["historical and unknown", [day("2026-08-06", historical), day("2026-08-07", unknown)], "$3.75",
-      "Total published API-equivalent estimates", "Some published estimates use earlier pricing. Repricing pending."],
+      "Total published API-equivalent estimates", "Some published estimates use earlier pricing. Published estimates include an unrecognized pricing version."],
     ["all unavailable", [day("2026-08-06", unavailable)], "—", "Total API-equivalent spend", ""],
   ]) {
     const payload = publishedDailySeries({ days });
@@ -1823,8 +1823,12 @@ test("published spend pricing provenance preserves original totals, dates and ve
     const card = container.descendants().find(element => element.className === "snapshot-quality-grid").children[1];
     assert.equal(card.children[0].textContent, title, label);
     assert.equal(card.children[1].textContent, value, label);
-    assert.equal(card.children[2].textContent.endsWith(notice), true, label);
-    assert.equal(card.children[2].textContent.includes("Repricing pending."), notice.includes("Repricing pending."), label);
+    const notices = () => container.descendants().filter(element => element.className === "catalog-pricing-note")
+      .map(element => element.text);
+    assert.deepEqual(notices(), notice ? [notice] : [], label);
+    assert.doesNotMatch(container.text, /Repricing pending/u, label);
+    assert.equal(container.text.includes("unrecognized pricing version"),
+      notice.includes("unrecognized pricing version"), label);
     assert.match(card.children[2].textContent, /not an actual bill/u, label);
     assert.doesNotMatch(container.text, /9,999/u, label);
     const normalized = normalizeCommunityDailySeries(payload);
@@ -1838,6 +1842,7 @@ test("published spend pricing provenance preserves original totals, dates and ve
       cache: { fetchedAt: "2026-08-08T02:00:00.000Z", ageMs: 3600000 } });
     const restoredCard = container.descendants().find(element => element.className === "snapshot-quality-grid").children[1];
     assert.equal(restoredCard.text, card.text, `${label}: cache reload retains the original estimate and pricing notice`);
+    assert.deepEqual(notices(), notice ? [notice] : [], label);
     const restored = normalizeCommunityDailySeries(cached).days[0];
     assert.deepEqual(restored.apiEquivalentSpend, normalized.days[0].apiEquivalentSpend, label);
     assert.equal(restored.releasedAt, normalized.days[0].releasedAt, label);
@@ -1852,10 +1857,75 @@ test("published spend pricing provenance preserves original totals, dates and ve
   assert.equal(card.children[2].textContent, "API-equivalent spend unavailable; not an actual bill");
 });
 
+test("retained kernel prices keep their provenance before a pin, with a signed catalog and after rollback", () => {
+  const kernel10 = {
+    pricingMethodVersion: "server-api-price-equivalent-v0.5",
+    registrySha256: "48119389ecbcaced58837bc24fa852c3c4a99835289b417e69f34fb0166a63b9",
+  };
+  const kernel28 = {
+    pricingMethodVersion: "server-api-price-equivalent-v0.6",
+    registrySha256: "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77",
+  };
+  const compiled = {
+    pricingMethodVersion: kernel28.pricingMethodVersion,
+    registrySha256: "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+  };
+  const signed = { ...compiled, manifestVersion: 3, manifestDigest: "c".repeat(64),
+    catalogVersion: "reviewed-3", publishedAt: "2026-08-01T00:00:00Z" };
+  const check = (fields, identities, notice) => {
+    const days = identities.map((identity, index) => publishedDailyDay(`2026-08-0${index + 5}`, 2, {
+      payload: { apiEquivalentSpend: {
+        basis: "reported_usage_event_time_api_price_equivalent_v1", currency: "USD", knownCostUsd: 2,
+        coverage: "complete", usageEvents: 120, fullyPricedUsageEvents: 120, partiallyPricedUsageEvents: 0,
+        unpricedUsageEvents: 0, ...identity,
+      } },
+    }));
+    const payload = publishedDailySeries({ ...fields, days });
+    const original = structuredClone(payload);
+    const persisted = JSON.parse(JSON.stringify(projectCommunityDailyPayloadForCache(payload)));
+    assert.deepEqual(normalizeCommunityDailySeries(persisted, { retained: true }), normalizeCommunityDailySeries(payload));
+    for (const input of [payload, persisted]) {
+      const documentRef = fakeDocument(), container = documentRef.createElement("div");
+      renderCommunityDailySeries({ documentRef, container, payload: input });
+      const card = container.descendants().find(element => element.className === "snapshot-quality-grid").children[1];
+      assert.equal(card.children[1].textContent, `$${2 * days.length}`);
+      assert.equal(card.children[0].textContent, notice ? "Total published API-equivalent estimates" : "Total API-equivalent spend");
+      const notes = container.descendants().filter(element => element.className === "catalog-pricing-note");
+      assert.deepEqual(notes.map(element => element.text), notice ? [notice] : []);
+      assert.equal(container.text.includes("unrecognized pricing version"), notice.includes("unrecognized pricing version"));
+      assert.equal(container.text.includes("earlier pricing"), notice.includes("earlier pricing"));
+      assert.doesNotMatch(container.text, /Repricing pending/u);
+    }
+    assert.deepEqual(payload, original);
+  };
+  const earlier = "Published estimates use earlier pricing.";
+  const mixed = "Some published estimates use earlier pricing.";
+  const unknown = "Published estimates include an unrecognized pricing version.";
+  for (const fields of [{}, { catalogPricing: signed }, { compiledCatalogPricing: compiled }]) {
+    check(fields, [kernel10], earlier);
+    check(fields, [kernel28], earlier);
+    check(fields, [kernel10, kernel28, compiled], mixed);
+    check(fields, [compiled], "");
+    check(fields, [{ ...kernel28, pricingMethodVersion: kernel10.pricingMethodVersion }], unknown);
+    check(fields, [kernel28, { ...compiled, registrySha256: "a".repeat(64) }], `${mixed} ${unknown}`);
+  }
+  const terra = { ...compiled, registrySha256: "206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab" };
+  check({}, [terra], "");
+  check({}, [{ ...terra, pricingMethodVersion: kernel10.pricingMethodVersion }], unknown);
+  check({ catalogPricing: signed }, [terra], unknown);
+  check({ catalogPricing: signed, publishedCatalogPricing: [{ ...terra, manifestVersion: 1, days: ["2026-08-05"] }] },
+    [terra], earlier);
+  // Active and malformed descriptors must never fall back to a static claim of current pricing.
+  check({ catalogPricing: { ...signed, registrySha256: "a".repeat(64) } }, [compiled], unknown);
+  check({ catalogPricing: { ...signed, manifestDigest: "malformed" } }, [compiled], unknown);
+  check({ compiledCatalogPricing: { ...compiled, registrySha256: null } }, [kernel28], unknown);
+  check({ catalogPricing: { ...signed, ...kernel28 } }, [kernel28], "");
+});
+
 test("published pricing notices retain their meaning in every shipped language", () => {
   for (const locale of SUPPORTED_LOCALES) {
     for (const identity of ["historical", "mixed", "unknown"]) {
-      const key = `community.daily.publishedPricing.${identity}`;
+      const key = identity === "unknown" ? "community.daily.publishedPricing.unknown" : `community.daily.catalogPricing.${identity}`;
       const notice = translate(key, {}, locale);
       assert.notEqual(notice, key, `${locale}: ${identity}`);
       assert.ok(notice.length > 0);
