@@ -303,7 +303,7 @@ test("the checked-in inventory classifies every retained tool entry point and np
     true,
     formatToolInventoryReport(result),
   );
-  // 177 records / 178 executable paths: release-documentation, Codex contract,
+  // 178 records cover 179 executable paths. Release-documentation, Codex contract,
   // documentation governance, repository-layout, macOS bundle-version, and
   // local index-recovery gates are reviewed repository operations invoked by
   // CI, release runbooks, or supported internal product tooling.
@@ -341,8 +341,10 @@ test("the checked-in inventory classifies every retained tool entry point and np
   // The controlled AppArmor comparison helper owns exact-profile generation and
   // cleanup; the final host owns the same-profile installed lifecycle handoff.
   // Two catalog entrypoints and their shared generation and chain-verification libraries.
-  assert.equal(result.records, 177);
-  assert.equal(result.candidates.length, 178);
+  // The disposable Mac catalog check has a separate internal verification helper.
+  assert.equal(result.records, 178);
+  assert.equal(result.candidates.length, 179);
+  assert.ok(result.candidates.includes("scripts/lib/macos-installed-catalog.mjs"));
   // Integration also retains the reviewed GCP operation tools.
   assert.ok(result.aliases >= 25);
 });

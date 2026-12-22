@@ -1,4 +1,4 @@
-// Disposable hosted-Mac credential qualification only. Preserve the signed
+// Disposable hosted Mac credential and catalog checks only. Preserve the signed
 // app's ordinary launch while blocking new external sockets for the runner UID.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { lookup } from 'node:dns/promises';

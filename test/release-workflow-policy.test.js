@@ -110,6 +110,24 @@ test("historical Mac repair inputs trigger read-only qualification tests on PRs 
     /run: node --test --test-concurrency=1 test\/macos-historical-sol-qualification\.test\.mjs test\/smoke-electron-macos-credentials\.test\.mjs test\/tool-inventory\.test\.js/u);
 });
 
+test("the installed catalog harness runs offline tests on PRs and main", async () => {
+  const workflow = await readFile(new URL(
+    "../.github/workflows/release-trust-policy.yml", import.meta.url,
+  ), "utf8");
+  const events = workflow.split("  workflow_dispatch:", 1)[0];
+  for (const path of [
+    "scripts/smoke-electron-macos-empty-profile.mjs",
+    "scripts/lib/macos-installed-catalog.mjs",
+    "scripts/lib/macos-pf-credential-qualification.mjs",
+    "test/macos-installed-catalog.test.mjs",
+    "test/smoke-electron-macos-empty-profile.test.mjs",
+  ]) {
+    assert.equal(events.split(`- "${path}"`).length - 1, 2);
+  }
+  assert.ok(workflow.includes("run: node --test --test-concurrency=1 test/macos-installed-catalog.test.mjs test/smoke-electron-macos-empty-profile.test.mjs"));
+  assert.doesNotMatch(workflow, /RUN_DISPOSABLE_EMPTY_PROFILE/u);
+});
+
 function assertCatalogWorkflow(workflow) {
   const events = workflow.split("  workflow_dispatch:", 1)[0];
   for (const path of [
