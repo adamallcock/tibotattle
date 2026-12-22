@@ -26,13 +26,14 @@ source-snapshot production guard.
 
 ## 1. Establish the source boundary
 
-Find the full, 40-character Git commit recorded for the currently deployed
-site from the prior deployment receipt or deployment log. Do not infer it from
-the current branch, page contents, or a local generated directory. If the
-deployed source commit cannot be established, stop and reconstruct that release
-evidence before attempting a web-only deployment.
+Identify the current Worker source commit from the verified deployment
+record. Separately identify the public site's source from its release
+receipt and compare its manifest digest with the live site. A code deploy
+can retain an older site. Use full 40-character Git commits. If either
+identity is uncertain, reconstruct the deployment evidence before proceeding.
 
-Create a clean, isolated candidate worktree from that commit. Apply only the
+Create a clean, isolated candidate worktree from the live Worker commit.
+Use that commit as `--base` when preparing the receipt. Apply only the
 reviewed public-site changes, run the focused checks, and commit them. Do not
 include a macOS app bump, Worker runtime change, migration, lockfile,
 dependency update, or Wrangler configuration change.
@@ -89,11 +90,36 @@ normal review and release path.
 
 ### Signed catalog changes
 
-Use the [catalog authoring guide](../../config/catalog/README.md) and
-`scripts/catalog-publication.mjs` to prepare, review and accept the owner-signed
-envelope in the normal source checkout. The signed chain starts at version 3.
-The production signing key remains with its owner. Version 3 is the signed
-bootstrap. Later signed versions are staged at their immutable URLs first.
+Follow the [catalog guide](../../config/catalog/README.md). Run
+`scripts/catalog-publication.mjs` in the main application checkout to
+prepare, review and accept the owner-signed envelope. Keep the production
+signing key with its owner. Use the serving edge checkout for both releases
+below. Each production deploy requires explicit authorization.
+
+**First installation on the GCP edge**
+
+1. Install the Worker code and feed checks while keeping the exact live site.
+   The full code change is outside web-only scope. Restore the verified
+   site archive to `.release-build/public-release-site` and verify its
+   original web-release receipt against that tree. Use the
+   [typed GCP deploy](#once-production-runs-the-edge-entry) with the current
+   Worker as `--expected-previous-source`, the reviewed inventory and edge
+   plan, and the independently verified origin revision and verifier account.
+   For this step use only the retained site pins, `--retained-public-source`
+   and `--expected-live-manifest-sha256`. Verify the new Worker revision and
+   the unchanged live manifest, then [archive the operation](#5-archive-the-release).
+2. Check that the installed source contains exactly the reviewed ledger,
+   catalog source and version 3 payload. From that Worker commit create a
+   child containing only `config/catalog/published/manifest-0003.envelope.json`.
+   Prepare its web-only receipt with the **installed Worker** as `--base`,
+   preserving the approved installer and social assets. Refresh the inventory
+   and edge evidence. Use the changed-site command below with that same base as
+   `--expected-previous-source` and the **retained website** as
+   `--replaced-public-source` and `--replaced-live-manifest-sha256`.
+   Verify that `latest.json` and `manifest-3.json` match the approved
+   envelope. A site without a feed can start only at version 3.
+
+**Subsequent releases**
 
 To ship a reviewed label, model or price change through this lane, carry
 `config/catalog/catalog.source.json`, `config/catalog/identities.json`, and
@@ -134,7 +160,7 @@ bump the macOS app. The social image must be an approved, absolute-path
 1200×630 PNG outside `.release-build/public-release-site`.
 
 ```bash
-DEPLOYED_SOURCE_COMMIT="<full deployed source SHA>"
+DEPLOYED_SOURCE_COMMIT="<full live Worker source SHA>"
 RELEASED_DMG_PATH="/absolute/path/to/TiboTattle-X.Y.Z-macOS-arm64.dmg"
 RELEASED_RELEASE_MANIFEST_PATH="${RELEASED_DMG_PATH}.release.json"
 SOCIAL_IMAGE_PATH="/absolute/path/to/approved-1200x630.png"
