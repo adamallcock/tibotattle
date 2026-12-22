@@ -41,12 +41,12 @@ databases remain separate operations.
   contracts separately on `codex/remote-model-catalog-api` from `2272e70e7`
   and `codex/remote-model-catalog-edge` from `3358cc6fb`. Recheck the deployed
   revisions before any rollout. Do not replace either service with main.
-- The separate `codex/catalog-refresh-rehearsal` branch tests the case where
+- The separate `codex/catalog-refresh-rehearsal` branch tested the case where
   the refresh work at `fdc4287c2` ships before the API change. The two
   candidates allocate overlapping analytics registry entries after 35.
   The rehearsal preserves the refresh entries through 38 and records the
-  combined inputs at 39. Recompute this against the actual serving history
-  if the order or either source changes.
+  combined inputs at 39. The agreed catalog-first order below supersedes this
+  experiment. Keep its registry out of the release candidates.
 - Prepared version 3 preserves the compiled 58 models and 226 price cards.
   Its canonical payload occupies 564,390 of 778,240 bytes. Verification starts
   at its pinned digest following the historical version 2. All rehearsal
@@ -167,21 +167,40 @@ both new social and accountless owners with local trust keys and a
 production-mode origin. The separate reconciliation tests cover both
 owner cohorts, changed identifiers and changed quantities.
 
-Use the following order for the independent local rehearsals. Match
-the exact source to the release evidence before any rollout.
+The December 22 handoff adds two test changes and three runbook updates
+to each earlier checkpoint. Runtime files and migration histories stayed
+unchanged. Pair the service with edge `8c6926fa8`. Qualify the catalog
+first, then use the path corresponding to the actual rollout. The two
+refresh candidates are alternatives. Verify the deployed ancestry and
+the exact release evidence before proceeding.
 
-| Service source | Kernel | Scope |
-| --- | --- | --- |
-| `34e7d7a38` | 37 | Catalog on the production API source from PR 343 |
-| `0b052d4fc` | 37 | Catalog followed by scoped history reconciliation from `e69af3dc2` |
-| `52b8012a0` | 38 | Optional refresh after catalog alone |
-| `a7ea2d9e7` | 38 | Optional refresh after catalog and scoped history |
+| Earlier checkpoint | Handoff | Kernel | Scope |
+| --- | --- | --- | --- |
+| `34e7d7a38` | `c21d6e1af` | 37 | Catalog on the production API source from PR 343 |
+| `0b052d4fc` | `d84ac306f` | 37 | Catalog followed by scoped history reconciliation from `e69af3dc2` |
+| `52b8012a0` | `e7f0f7374` | 38 | Optional refresh after catalog alone |
+| `a7ea2d9e7` | `f902fba8c` | 38 | Optional refresh after catalog and scoped history |
 
 The scoped PostgreSQL test on both history branches held an earlier
 disputed day unchanged. One later event became eligible after activation.
 The owner watermark changed once. Rollback and replay preserved the
 proof and added no journal entry. These checks use synthetic history.
 Applying a recovery to actual participants is a separate owner decision.
+
+## Desktop price coverage on 2026-12-22
+
+A model can be recognized today while an earlier event has no matching
+rate. In the Linux ARM64 development app at `fd5e6411b`, a synthetic
+100,000-token Astra 6.3 input on December 10 showed “No matching price”.
+The same input on December 11 showed $0.80. The combined period kept
+200,000 tokens and showed the $0.80 subtotal with 50% coverage. These
+checks used the bundled rates and local fixtures.
+
+The [display tests](../../apps/web/test/price-coverage-client.test.mjs)
+distinguish an actual zero rate from missing prices and partially priced
+usage. When only a previous version's Standard-rate subtotal is available,
+the app labels the missing coverage and withholds component detail. The
+catalog and price calculation are unchanged.
 
 ## Remaining release work
 
