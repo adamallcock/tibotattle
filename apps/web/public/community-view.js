@@ -117,27 +117,22 @@ function allTokens(totals) {
   ]);
 }
 
-// Presentation identities only: the API owns admission and preserves the original
-// publication. Unknown pairs must never imply current repricing.
-const PUBLISHED_SPEND_PRICING_IDENTITIES = Object.freeze({
-  historical: Object.freeze({
-    method: "server-api-price-equivalent-v0.5",
-    registries: Object.freeze([
-      "48119389ecbcaced58837bc24fa852c3c4a99835289b417e69f34fb0166a63b9",
-    ]),
-  }),
-  current: Object.freeze({
-    method: "server-api-price-equivalent-v0.6",
-    // Retain the reviewed v0.6 registry alongside its Terra catalog successor.
-    // Recognizing either publication never restamps or reprices its evidence.
-    registries: Object.freeze([
-      "d57a7443bb43a756f1458872897dfcfcafdde0893433fc83b1036d58184de78d",
-      "206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab",
-    ]),
-  }),
+// The API verifies these two retained publications separately from signed
+// catalog groups. A method alone never identifies a price table.
+const HISTORICAL_SPEND_REGISTRIES = Object.freeze({
+  "server-api-price-equivalent-v0.5": "48119389ecbcaced58837bc24fa852c3c4a99835289b417e69f34fb0166a63b9",
+  "server-api-price-equivalent-v0.6": "eca860219a79a24a2cc1ba07471e2ecc321281508dc7e8d48412deef77609c77",
 });
 
+// Before the first pin, older responses omit an active descriptor.
+const UNPINNED_V06_REGISTRIES = Object.freeze([
+  "d57a7443bb43a756f1458872897dfcfcafdde0893433fc83b1036d58184de78d",
+  "206544769b43e4b9645284258edd38f7c07a226022db10f5ec0181335df236ab",
+  "831a2bceaec118f1d29a4e2c81d9c5b807598075860a50b3efe80541b36b5b3f",
+]);
+
 function publishedSpendPricingIdentity(spend, day, series) {
+  const historical = HISTORICAL_SPEND_REGISTRIES[spend.pricingMethodVersion] === spend.registrySha256;
   if (Object.hasOwn(series, "catalogPricing") || Object.hasOwn(series, "compiledCatalogPricing")
       || Object.hasOwn(series, "publishedCatalogPricing")) {
     const matches = descriptor => descriptor !== null && descriptor !== undefined
@@ -145,14 +140,12 @@ function publishedSpendPricingIdentity(spend, day, series) {
       && spend.registrySha256 === descriptor.registrySha256;
     if (matches(series.catalogPricing) || matches(series.compiledCatalogPricing)) return "current";
     if (series.publishedCatalogPricing?.some(group => group.days.includes(day) && matches(group))) return "historical";
+    if (historical && (series.catalogPricing || series.compiledCatalogPricing)) return "historical";
     return "unknown";
   }
-  for (const [identity, pair] of Object.entries(PUBLISHED_SPEND_PRICING_IDENTITIES)) {
-    if (spend.pricingMethodVersion === pair.method && pair.registries.includes(spend.registrySha256)) {
-      return identity;
-    }
-  }
-  return "unknown";
+  if (historical) return "historical";
+  return spend.pricingMethodVersion === "server-api-price-equivalent-v0.6"
+    && UNPINNED_V06_REGISTRIES.includes(spend.registrySha256) ? "current" : "unknown";
 }
 
 function communityDailySpendSummary(series) {
@@ -174,6 +167,7 @@ function communityDailySpendSummary(series) {
   return {
     knownCostUsd: pricedDays > 0 ? knownCostUsd : null,
     pricedDays,
+    hasUnknownPricing: pricingIdentities.has("unknown"),
     pricing: pricedDays === 0 ? "unavailable"
       : pricingIdentities.has("historical")
         ? pricingIdentities.size === 1 ? "historical" : "mixed"
@@ -1098,11 +1092,12 @@ export function renderCommunityDailySeries({
   const tokens = sumSafeCounts(series.days.map((day) => allTokens(day.totals)));
   const spend = communityDailySpendSummary(series);
   const historyDays = compact(series.days.length);
-  // Unchanged heads can retain earlier prices after replay completes.
-  // A published descriptor says nothing about the outstanding work.
-  const earlierPrices = ["historical", "mixed"].includes(spend.pricing) && series.publishedCatalogPricing?.length
+  // A prior price does not establish that a reprice is pending. Show both
+  // notices if the series also contains unrecognized prices.
+  const earlierPrices = ["historical", "mixed"].includes(spend.pricing)
     ? t(`community.daily.catalogPricing.${spend.pricing}`) : null;
-  const catalogNote = [earlierPrices, correction].filter(Boolean).join(" ");
+  const unknownPrices = spend.hasUnknownPricing ? t("community.daily.publishedPricing.unknown") : null;
+  const catalogNote = [earlierPrices, unknownPrices, correction].filter(Boolean).join(" ");
   const quality = node("dl", "snapshot-quality-grid");
   for (const [term, value, detail] of [
     [
@@ -1115,14 +1110,10 @@ export function renderCommunityDailySeries({
         ? "community.daily.apiEquivalentSpend"
         : "community.daily.publishedApiEquivalentEstimates"),
       spend.knownCostUsd === null ? compact(null) : usdFormatter(2).format(spend.knownCostUsd),
-      [
-        t(`community.daily.apiEquivalentSpendDetail.${spend.coverage}`, {
-          days: historyDays,
-          pricedDays: compact(spend.pricedDays),
-        }),
-        ...(!earlierPrices && ["historical", "mixed", "unknown"].includes(spend.pricing)
-          ? [t(`community.daily.publishedPricing.${spend.pricing}`)] : []),
-      ].join(" "),
+      t(`community.daily.apiEquivalentSpendDetail.${spend.coverage}`, {
+        days: historyDays,
+        pricedDays: compact(spend.pricedDays),
+      }),
     ],
     [
       t("community.daily.turnsCounted"),
