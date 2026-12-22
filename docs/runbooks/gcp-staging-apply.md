@@ -405,6 +405,33 @@ at STG-PREP's base; take exact flags from the line you run.
 | Migrate: `node scripts/gcp-production-rollout.mjs migrate --environment=staging --commit=<commit> --digest=<digest> --backup-audit=<file> --migrate-receipt=<new file> --authorize=migrate:staging:<digest> --execute` | A clean readback (needs pass 2: the service, the verifier grant and the staging maintenance job), the staging lock as for the bootstrap image (the dry run's `lockRef` is `refs/heads/codex/staging-deployment-lock`), and quiescence: OPS-10 counts every Cloud Run job trigger in `us-east1`, so a running test-estate trigger refuses it |
 | Roll: `gcp-production-rollout.mjs capture-edge --environment=staging --inventory=<file> --inventory-sha256=<sha256> --output=<new file> --execute`, then within 15 minutes `gcp-production-rollout.mjs roll ... --edge-live=<that file>` | A migrate receipt and a fresh capture of the staging edge Worker `app-usagemonitor-staging-edge` on `staging.tibotattle.com` and `admin.staging.tibotattle.com` (pinned in the rollout; `wrangler.jsonc`'s workers.dev `env.staging` is no longer the staging edge). The inventory is the staging-edge driver's private inventory of that Worker, and `CLOUDFLARE_API_TOKEN` is set. `capture-edge` is built and tested locally only; it has not read the live staging edge. In `gcp` mode the roll also requires the edge's `EDGE_UPSTREAM_ORIGIN` to equal the service's `HOST_ORIGIN`, which is the service's own `run.app` origin, not `https://staging.tibotattle.com` (the service's `PUBLIC_ORIGIN`) |
 
+### First migration on an empty staging database
+
+Keep the edge fenced, admission closed, collection contained and schedules
+paused. Verify the exact database, a successful backup, IAM identities and
+schema ownership. On a fresh database the migrator may lack database
+`CREATE`. The migration job needs it to create the application schema and
+migration 0056 needs it to install the separate transfer schema. With owner
+authorization, grant just that database privilege to the staging migrator
+for the migration window. Remove a temporary grant on success or failure.
+Verify that the runtime and catalog operator never acquired it. Leave the
+transfer schema to migration 0056.
+
+A fresh database has no transferred telemetry namespace. After both
+migration histories match, verify the absence of participants, owner links,
+chunks, typed records, namespaces and admission state before initialization.
+Use the staging service's committed `telemetryStorageNamespace` and
+`encodeTypedTelemetryId` for the namespace row. In one transaction bind
+both `typed_v1_admission_state` and `typed_v11_admission_state` to that row,
+each with singleton ID 1, runtime contract 1 and first source row ID 1.
+Read both joins back before committing. Stop on any existing data or pin.
+Never use empty-database initialization for a restore or for production.
+
+Run maintenance and verify both health and readiness through the origin
+verifier. A successful maintenance pass with `BACKEND_STORAGE_UNAVAILABLE`
+on readiness warrants checking both namespace joins as well as the migration,
+retention and reconciliation records. Recheck the public fence independently.
+
 ## Backup-restore rehearsal (E-OPS7)
 
 `scripts/gcp-backup-restore-rehearsal.mjs` restores the staging primary
