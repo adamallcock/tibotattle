@@ -1972,9 +1972,12 @@ function retainedPriceSummary(period) {
   const label = t("accounting.projection.lastVerifiedPeriod", {
     period: localAccountingPeriodLabel(period.periodLabel),
   });
-  const qualifier = noMatch ? t("accounting.pricing.noMatch")
-    : coverage?.unpricedEvents > 0 || coverage?.partiallyPricedEvents > 0
-      ? t("accounting.pricing.pricedOnly") : null;
+  let qualifier = null;
+  if (coverage == null) qualifier = t("accounting.pricing.coverageUnknown");
+  else if (noMatch) qualifier = t("accounting.pricing.noMatch");
+  else if (coverage.unpricedEvents > 0 || coverage.partiallyPricedEvents > 0) {
+    qualifier = t("accounting.pricing.pricedOnly");
+  }
   return { amount, label: qualifier === null ? label : `${label} · ${qualifier}` };
 }
 

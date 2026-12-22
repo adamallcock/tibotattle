@@ -80,12 +80,21 @@ test("the overview and exported card agree on dated prices, missing evidence and
     [coverage(2, 0, 0), .8, retained, formatApiMoney(.8)],
     [coverage(2, 0, 0), 0, t("accounting.projection.periodUnavailable"), "—"],
     [null, 0, t("accounting.projection.periodUnavailable"), "—"],
-    [null, .8, retained, formatApiMoney(.8)],
+    [null, .8, retained + " · " + t("accounting.pricing.coverageUnknown"), formatApiMoney(.8)],
   ]) {
     api.renderPricing({ accounting: { ...period, pricingCoverage: counts, apiPriceEquivalentUsd: cost } });
     assert.equal(elements.get("#cost-period").textContent, label);
     assert.equal(elements.get("#cost-total").textContent, expected);
   }
+  // A previous-version cache serves only scalar totals. In particular the
+  // current period's price coverage cannot qualify the old subtotal.
+  const prior = { periodId: "all", periodLabel: period.periodLabel, events: 2,
+    totalTokens: 200_000, apiPriceEquivalentUsd: .8 };
+  api.renderPricing({ accounting: { ...period, pricingCoverage: coverage(2, 0, 0),
+    apiPriceEquivalentUsd: 99, staleServe: { stale: true, periods: [prior] } } });
+  assert.equal(elements.get("#cost-total").textContent, formatApiMoney(.8));
+  assert.equal(elements.get("#cost-period").textContent,
+    retained + " · " + t("accounting.pricing.coverageUnknown"));
   api.renderPricing({ accounting: { ...period, projection: { status: "unavailable" } } });
   assert.equal(elements.get("#cost-total").textContent, "—");
 });

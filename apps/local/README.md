@@ -78,6 +78,11 @@ evidence without advancing retained history. Manual **Refresh** updates quota
 and detailed accounting together, replacing retained or unavailable details
 only after its generation-bound full projection completes.
 
+When a previous version can supply only a positive Standard-rate subtotal,
+the dashboard marks its price coverage as unknown. It never borrows a newer
+period’s coverage or speed weighting to qualify that amount. A retained zero
+without a matching rate stays unavailable.
+
 To let the personal loopback dashboard read central-service health and use the
 fixed hosted identity/participation relay:
 
