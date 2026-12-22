@@ -447,6 +447,17 @@ before any user-facing read switches to it.
   and as `unknown` otherwise; a stored name never becomes a key, cache field
   or DTO value by itself. The dashboard receives the confirmed catalog's
   reviewed model rows and price status through the local catalog route.
+- **Coverage at the time of use.** A recognized model can have usage before
+  its first rate or during a gap between rates. The companion reports fully
+  priced, partially priced and unpriced event counts for each model and
+  period. Amounts sum the priced portion. The dashboard withholds the
+  amount and cost share when no price applies, labels mixed subtotals and
+  preserves a priced zero at the existing six-decimal reporting precision.
+  The standard-price chart leaves a gap when an interval lacks complete
+  pricing. Token and event counts remain visible. Trends reports the count
+  of partially priced events separately from wholly unpriced events for
+  each window, model and speed. Both the dashboard and the share card
+  qualify estimates when only some components have a price.
 - **Quarantine.** A candidate whose refresh run fails three times (typed
   accounting failures, or a run still open when the process died) is
   quarantined: reads never leave the confirmed catalog and that digest is not

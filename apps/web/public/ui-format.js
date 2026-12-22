@@ -735,6 +735,28 @@ export function createDomHelpers(documentRef) {
   };
 }
 
+// An aggregate is the sum of its priced entries. The empty sum and a real
+// zero price are both 0 on the wire. Only coverage distinguishes them.
+function coveredAmount(amount, priced) {
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  // Legacy snapshots without counts can still carry a positive subtotal.
+  if (priced == null) return amount > 0 ? amount : null;
+  return priced > 0 ? amount : null;
+}
+
+export function eventPriceForDisplay(amount, coverage) {
+  return coveredAmount(amount, coverage == null
+    ? null
+    : coverage.fullyPricedEvents + coverage.partiallyPricedEvents);
+}
+
+export function componentPriceForDisplay(component) {
+  return {
+    amount: coveredAmount(component?.costUsd, component?.pricedTokens),
+    partial: component?.pricedTokens > 0 && component?.unpricedTokens > 0,
+  };
+}
+
 // Shared accounting-table formats: fixed precision and honest endpoint bounds.
 export function formatApiMoney(value) {
   // Decimal accounting strings stay exact through Intl display rounding.

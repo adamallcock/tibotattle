@@ -132,6 +132,7 @@ export const WEB_MESSAGES = Object.freeze({
       || key.startsWith("performanceConsent.")
       || key === "dashboard.pricing.speedNote"
       || key === "accounting.pricingDisclosure"
+      || key.startsWith("accounting.pricing.")
       || key === "accounting.model.separateMainAllowanceTitle"
       || key === "accounting.model.separateMainAllowanceLabel"
       || key === "accounting.model.separateAllowanceFootnote"
@@ -989,6 +990,7 @@ export const WEB_MESSAGES = Object.freeze({
   "share.caveat.noWeighted": ["No usage could be speed-weighted, so this is the unchanged Standard-rate total.", "没有使用量可按速度加权，因此这是未变动的 Standard 费率总额。", "No se pudo ponderar ningún uso por velocidad, por lo que este es el total sin cambios a tarifa Standard."],
   "share.caveat.fastPartial": ["Speed-mode attribution is partial: some turns lack explicit speed evidence in the retained logs.", "速度模式归因不完整：保留日志中的部分轮次缺少明确的速度证据。", "La atribución del modo de velocidad es parcial: algunos turnos no tienen evidencia explícita de velocidad en los registros conservados."],
   "share.caveat.coverage": ["{percent} of recorded usage changes have a reviewed public price; the remainder is omitted from the estimate.", "记录的使用变化中有 {percent} 具备经审核的公开价格；其余部分不纳入估算。", "El {percent} de los cambios de uso registrados tiene un precio público revisado; el resto queda fuera de la estimación."],
+  "share.caveat.partialPrice": ["The activity estimate includes only the parts of usage with a matching price.", "活动估算仅涵盖有适用价格的使用量。", "La estimación de actividad solo incluye las partes del uso con una tarifa aplicable."],
   "share.title": ["What my Codex allowance is really worth", "我的 Codex 额度到底值多少", "Lo que realmente vale mi asignación de Codex"],
   "share.subtitle.demo": ["Illustrative demo data. Not a measurement.", "示例性演示数据。不是测量结果。", "Datos de demostración ilustrativos. No son una medición."],
   "share.badge.demo": ["DEMO DATA", "演示数据", "DATOS DEMO"],

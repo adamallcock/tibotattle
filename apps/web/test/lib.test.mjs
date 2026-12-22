@@ -101,6 +101,7 @@ import {
   CHART_DAY_OPTIONS,
   CHART_MONTH_OPTIONS,
   classifyTimelineEvidence,
+  eventPriceForDisplay,
   dateTimeFormatter,
   finite,
   formatChartTimeLabel,
@@ -811,6 +812,26 @@ test("deviation detector attaches exact per-period contributor totals from bucke
   assert.equal(priced.contributors.pricedEvents, 12);
   assert.ok(Math.abs(priced.contributors.unpricedEventShare - 4 / 16) < 1e-9);
   assert.equal(priced.contributors.bucketCount, 2);
+  assert.equal(priced.contributors.partiallyPricedEvents, null);
+  function contributors(a, b) {
+    return detectDeviationPeriods(series, { usageBuckets: [
+      { ...usageBuckets[1], pricingCoverage: a }, { ...usageBuckets[2], pricingCoverage: b },
+    ] }).periods[0].contributors;
+  }
+  const partial = { unpricedEvents: 0, partiallyPricedEvents: 1 };
+  const mixed = contributors(partial, { unpricedEvents: 4, partiallyPricedEvents: 2 });
+  assert.equal(mixed.costUsd, 10);
+  assert.equal(mixed.partiallyPricedEvents, 3);
+  assert.equal(mixed.unpricedEvents, 4);
+  assert.equal(mixed.pricedEvents, 12);
+  assert.equal(mixed.unpricedEventShare, .25);
+  for (const gap of [null, {}, { unpricedEvents: 7 }, { unpricedEvents: 6, partiallyPricedEvents: 1 }]) {
+    const unknown = contributors(partial, gap);
+    assert.equal(unknown.unpricedEvents, null);
+    assert.equal(unknown.partiallyPricedEvents, null);
+    assert.equal(unknown.pricedEvents, null);
+    assert.equal(unknown.unpricedEventShare, null);
+  }
 });
 
 test("deviation detector retains the full ranked set by default", () => {
@@ -7167,6 +7188,7 @@ test("the model table separates allowance tracks and never conflates zero with u
     "formatNumber",
     "formatApiMoney",
     "formatCount",
+    "eventPriceForDisplay",
     `${appSource.slice(start, end)}\nreturn { modelUsageRows, modelApiEquivalentCell };`,
   )(
     () => ({ title: "", textContent: "" }),
@@ -7183,6 +7205,7 @@ test("the model table separates allowance tracks and never conflates zero with u
       maximumFractionDigits: 2,
     }).format(value),
     formatCount,
+    eventPriceForDisplay,
   );
 
   const row = (model, extra) => ({
@@ -7229,7 +7252,10 @@ test("the model table separates allowance tracks and never conflates zero with u
     cellText(row("gpt-5.4", { apiPriceEquivalentUsd: null })),
     "accounting.model.notReported",
   );
-  assert.equal(cellText(row("gpt-5.5")), "$0.00");
+  assert.equal(cellText(row("gpt-5.5")), "accounting.model.notReported");
+  assert.equal(cellText(row("gpt-5.5", {
+    pricingCoverage: { fullyPricedEvents: 1, partiallyPricedEvents: 0, unpricedEvents: 0 },
+  })), "$0.00");
 
   // One formatter for the count columns: "154,900" beside "74", never
   // "154.9K" beside "74".
@@ -7487,6 +7513,9 @@ test("a posted results card can carry only fixed copy and formatted figures", as
       "data?.pricing?.coveragePercent",
       "data?.pricing?.fastMode?.unweightedUnknownApiPriceEquivalentUsd",
       "data?.pricing?.fastMode?.weightingStatus",
+      "data?.pricing?.pricingCoverage?.fullyPricedEvents",
+      "data?.pricing?.pricingCoverage?.partiallyPricedEvents",
+      "data?.pricing?.pricingCoverage?.unpricedEvents",
       "data?.pricing?.quotaWeightedTotalCostUsd",
       "data?.pricing?.registryVersion",
       "data?.pricing?.totalCostUsd",
@@ -7975,6 +8004,9 @@ test("a posted results card always carries a diagnostic-format reference", async
     "finite(data?.pricing?.quotaWeightedTotalCostUsd)",
     "finite(data?.pricing?.totalCostUsd)",
     "finite(data?.pricing?.coveragePercent)",
+    "finite(data?.pricing?.pricingCoverage?.fullyPricedEvents)",
+    "finite(data?.pricing?.pricingCoverage?.partiallyPricedEvents)",
+    "finite(data?.pricing?.pricingCoverage?.unpricedEvents)",
     "finite(data?.weekly?.summary?.median_weekly_value_usd",
     "trend,",
   ]) {
@@ -9226,6 +9258,8 @@ test("divergence window-breakdown normalizer sanitizes to content-free numbers",
   assert.equal(normalized.from, 1_000);
   assert.equal(normalized.to, 2_000);
   assert.equal(normalized.costUsd, 12.5);
+  assert.equal(normalized.unpricedShare, 0.1);
+  assert.equal(normalized.unpricedEvents, null);
   assert.equal(normalized.byModel.length, 1);
   assert.equal(normalized.byModel[0].model, "gpt-5.6-sol");
   assert.equal(normalized.byModel[0].fastModeMultiplier, 2.5);

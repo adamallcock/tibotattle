@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { SUPPORTED_LOCALES, translate } from "../public/localization.js";
+import { eventPriceForDisplay } from "../public/ui-format.js";
 
 const appSource = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 
@@ -16,16 +17,42 @@ function appFunction(name, nextName, dependencies) {
 
 function localizedDependencies(locale = "en-US") {
   return {
+    eventPriceForDisplay,
     t: (key, values) => translate(key, values, locale),
     formatCount: String,
     formatApiMoney: (value) => `$${value.toFixed(2)}`,
   };
 }
 
+test("the price headline distinguishes unpriced usage, a genuine zero and a mixed subtotal", () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    const deps = localizedDependencies(locale);
+    const headline = appFunction("accountingPriceHeadline", "renderAccounting", deps);
+    const render = (priced, partial, missing, amount) => headline({
+      fastMode: { metricShortLabel: "API" }, periodLabel: "Period",
+      events: priced + partial + missing,
+      pricingCoverage: { fullyPricedEvents: priced, partiallyPricedEvents: partial, unpricedEvents: missing },
+      quotaWeightedApiPriceEquivalentUsd: amount, apiPriceEquivalentUsd: amount,
+    });
+    const unpriced = render(0, 0, 1, 0);
+    assert.equal(unpriced[2], "—");
+    assert.doesNotMatch(unpriced[1], /\$0/u);
+    assert.equal(unpriced[3], deps.t("accounting.pricing.noMatch"));
+    assert.equal(render(1, 0, 0, 0)[2], "$0.00");
+    for (const mixed of [render(1, 0, 1, .8), render(0, 1, 0, .8)]) {
+      assert.equal(mixed[2], "$0.80");
+      assert.ok(mixed[3].includes(deps.t("accounting.pricing.pricedOnly")));
+      assert.doesNotMatch(mixed[3], /accounting[.]/u);
+    }
+  }
+});
+
 test("the live price headline shows one amount and moves its Standard comparison into help", () => {
   const headline = appFunction("accountingPriceHeadline", "renderAccounting", localizedDependencies());
   const period = Object.freeze({
     fastMode: { metricShortLabel: "Speed-priced API equivalent" },
+    events: 1,
+    pricingCoverage: { fullyPricedEvents: 1, partiallyPricedEvents: 0, unpricedEvents: 0 },
     quotaWeightedApiPriceEquivalentUsd: 6_200,
     apiPriceEquivalentUsd: 5_929.64,
     periodLabel: "Last 7 days",

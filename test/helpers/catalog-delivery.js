@@ -13,7 +13,7 @@ import { CATALOG_RELEASE_ANCHOR } from "@app-usagemonitor/telemetry-contract/cat
 import { createCatalogManifestFeed } from "../../apps/local/catalog-feed.js";
 import { startLocalCompanionServer } from "../../apps/local/server.js";
 import { LocalCompanionClient } from "../../apps/web/public/data-client.js";
-import { localModelDisplayLabel } from "../../apps/web/public/ui-format.js";
+import { eventPriceForDisplay, localModelDisplayLabel } from "../../apps/web/public/ui-format.js";
 import {
   CATALOG_E2E_BOUNDARY, CATALOG_E2E_COMPILED_MODEL as NANO, CATALOG_E2E_MODEL as NOVA,
   CATALOG_RETAINED_BOUNDARY, catalogE2eSequence, retainedCatalogSequence,
@@ -291,6 +291,14 @@ async function installation(t, site, historical) {
             if (model === NOVA && version < 4) { assert.equal(row, undefined); continue; }
             assert.equal(row.events, 3);
             assert.equal(row.apiPriceEquivalentUsd ?? row.costUsd, Number(amount.toFixed(6)), model);
+            const missing = model === NOVA && version === 4 ? 3 : 0;
+            if (period === window) {
+              assert.equal(row.unpricedEvents, missing);
+            } else {
+              assert.equal(row.pricingCoverage.unpricedEvents, missing);
+              assert.equal(eventPriceForDisplay(row.apiPriceEquivalentUsd, row.pricingCoverage),
+                missing ? null : Number(amount.toFixed(6)));
+            }
           }
         }
         const before = await breakdown(boundary - 2, boundary - 1);

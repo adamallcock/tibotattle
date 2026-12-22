@@ -1279,13 +1279,34 @@ export function normalizeLocalContributionPreparation(payload) {
 
 export const LOCAL_WINDOW_BREAKDOWN_SCHEMA_VERSION = "local-window-breakdown-v0.1";
 
-function windowBreakdownSpeedRow(value) {
+function normalizeWindowCost(value) {
+  const events = Number.isSafeInteger(value?.events) && value.events >= 0 ? value.events : null;
+  const unpriced = Number.isSafeInteger(value?.unpricedEvents)
+    && value.unpricedEvents >= 0 && events !== null && value.unpricedEvents <= events
+    ? value.unpricedEvents : null;
+  // Older companions counted wholly unpriced events only. A missing count
+  // is distinct from an impossible partition supplied by a newer companion.
+  const partial = value?.partiallyPricedEvents;
+  const validCounts = partial === undefined || (unpriced !== null
+    && Number.isSafeInteger(partial) && partial >= 0 && partial <= events - unpriced);
+  const unpricedEvents = validCounts ? unpriced : null;
+  const cost = nonNegative(value?.costUsd, null);
+  // A summary can carry a positive subtotal and share without an event
+  // count for gaps. Keep the reported amount without inferring counts.
+  const legacyShare = nonNegative(value?.unpricedShare, null);
+  const legacy = validCounts && value?.unpricedEvents === undefined
+    && legacyShare !== null && legacyShare <= 1;
+  const hasPrice = unpricedEvents !== null
+    ? unpricedEvents < events
+    : legacy && legacyShare < 1 && cost > 0;
   return {
-    costUsd: nonNegative(value?.costUsd, 0),
+    costUsd: events > 0 && hasPrice ? cost : null,
     tokens: count(value?.tokens, 0),
-    events: count(value?.events, 0),
-    unpricedEvents: count(value?.unpricedEvents, 0),
-    unpricedShare: nonNegative(value?.unpricedShare, 0),
+    events: events ?? 0,
+    unpricedEvents,
+    partiallyPricedEvents: validCounts ? partial ?? null : null,
+    unpricedShare: events !== null && events > 0 && unpricedEvents !== null
+      ? unpricedEvents / events : legacy ? legacyShare : null,
   };
 }
 
@@ -1302,7 +1323,7 @@ export function normalizeWindowBreakdown(payload) {
     to: null,
     events: 0,
     unpricedShare: 0,
-    costUsd: 0,
+    costUsd: null,
     tokens: 0,
     fastCostUsd: 0,
     fastEvents: 0,
@@ -1326,11 +1347,7 @@ export function normalizeWindowBreakdown(payload) {
     .filter((row) => typeof row?.model === "string" && row.model.length > 0)
     .map((row) => ({
       model: row.model,
-      costUsd: nonNegative(row.costUsd, 0),
-      tokens: count(row.tokens, 0),
-      events: count(row.events, 0),
-      unpricedEvents: count(row.unpricedEvents, 0),
-      unpricedShare: nonNegative(row.unpricedShare, 0),
+      ...normalizeWindowCost(row),
       fastModeMultiplier: finite(row.fastModeMultiplier, null),
     }));
   const bySpeed = {};
@@ -1338,17 +1355,14 @@ export function normalizeWindowBreakdown(payload) {
   if (rawSpeed && typeof rawSpeed === "object" && !Array.isArray(rawSpeed)) {
     for (const [speed, value] of Object.entries(rawSpeed)) {
       if (typeof speed !== "string" || speed.length === 0) continue;
-      bySpeed[speed] = windowBreakdownSpeedRow(value);
+      bySpeed[speed] = normalizeWindowCost(value);
     }
   }
   return {
     status: "available",
     from: count(breakdown.from, null),
     to: count(breakdown.to, null),
-    events: count(breakdown.events, 0),
-    unpricedShare: nonNegative(breakdown.unpricedShare, 0),
-    costUsd: nonNegative(breakdown.costUsd, 0),
-    tokens: count(breakdown.tokens, 0),
+    ...normalizeWindowCost(breakdown),
     fastCostUsd: nonNegative(breakdown.fastCostUsd, 0),
     fastEvents: count(breakdown.fastEvents, 0),
     ultrafastCostUsd: nonNegative(breakdown.ultrafastCostUsd, null),
@@ -2471,12 +2485,36 @@ function normalizeLocalComponents(value) {
   ]));
 }
 
+// Coverage is useful only as a complete partition of the reported events.
+// Older projections can omit it. Keep that absence distinct from a real zero.
+function normalizeLocalPricingCoverage(value, events) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || !Number.isSafeInteger(events) || events < 0) return null;
+  const { fullyPricedEvents, partiallyPricedEvents, unpricedEvents } = value;
+  const counts = [fullyPricedEvents, partiallyPricedEvents, unpricedEvents];
+  if (!counts.every(count => Number.isSafeInteger(count) && count >= 0)
+      || !Number.isSafeInteger(fullyPricedEvents + partiallyPricedEvents + unpricedEvents)
+      || fullyPricedEvents + partiallyPricedEvents + unpricedEvents !== events) return null;
+  return { fullyPricedEvents, partiallyPricedEvents, unpricedEvents };
+}
+
+function localComponentTokenCoverage(row) {
+  const { tokens, pricedTokens, unpricedTokens } = row ?? {};
+  const covered = Number.isSafeInteger(tokens) && tokens >= 0
+    && Number.isSafeInteger(pricedTokens) && pricedTokens >= 0
+    && Number.isSafeInteger(unpricedTokens) && unpricedTokens >= 0
+    && Number.isSafeInteger(pricedTokens + unpricedTokens)
+    && pricedTokens + unpricedTokens === tokens;
+  return { pricedTokens: covered ? pricedTokens : null, unpricedTokens: covered ? unpricedTokens : null };
+}
+
 function normalizeLocalComponentCosts(value) {
   return Object.fromEntries(LOCAL_COMPONENT_KEYS.map((key) => {
     const row = value?.[key] ?? {};
     return [key, {
       tokens: count(row.tokens, 0),
-      costUsd: nonNegative(row.costUsd, 0)
+      costUsd: nonNegative(row.costUsd, null),
+      ...localComponentTokenCoverage(row)
     }];
   }));
 }
@@ -3979,11 +4017,7 @@ function normalizeLocalUsageTimeline(value, weightingEncoding = undefined, maxim
       apiPriceEquivalentUsd: cost,
       allowanceWeighting,
       components: normalizeLocalComponents(row.components),
-      pricingCoverage: {
-        fullyPricedEvents: count(row?.pricingCoverage?.fullyPricedEvents, 0),
-        partiallyPricedEvents: count(row?.pricingCoverage?.partiallyPricedEvents, 0),
-        unpricedEvents: count(row?.pricingCoverage?.unpricedEvents, 0)
-      }
+      pricingCoverage: normalizeLocalPricingCoverage(row.pricingCoverage, usageEvents),
     });
   }
   return rows;
@@ -4606,6 +4640,7 @@ function normalizeLocalModelUsage(rows) {
       pricingStatus: LOCAL_MODEL_PRICING_STATUSES.has(row.pricingStatus)
         ? row.pricingStatus
         : (row.model === "unknown" ? "unrecognized" : "priced"),
+      pricingCoverage: normalizeLocalPricingCoverage(row.pricingCoverage, row.events),
       allowanceTrack,
       // A separate allowance is not substitutable for the primary pool, so no
       // dollar comparison against it is honest. Keep the raw API quote while
@@ -5563,7 +5598,7 @@ function normalizeLocalAccounting(value = {}, {
     periodLabel: text(value.periodLabel, "Recorded period"),
     events: count(value.events, 0),
     totalTokens: count(value.totalTokens, 0),
-    apiPriceEquivalentUsd: nonNegative(value.apiPriceEquivalentUsd, 0),
+    apiPriceEquivalentUsd: nonNegative(value.apiPriceEquivalentUsd, null),
     priceCardIds: normalizeLocalPriceCardIds(value.priceCardIds),
     priceCardBreakdown: normalizeLocalPriceCardBreakdown(value.priceCardBreakdown),
     quotaWeightedApiPriceEquivalentUsd: nonNegative(
@@ -5572,11 +5607,7 @@ function normalizeLocalAccounting(value = {}, {
     ),
     fastMode: normalizeFastMode(value.fastMode),
     speedWeighting: normalizeSpeedWeighting(value.speedWeighting),
-    pricingCoverage: {
-      fullyPricedEvents: count(value?.pricingCoverage?.fullyPricedEvents, 0),
-      partiallyPricedEvents: count(value?.pricingCoverage?.partiallyPricedEvents, 0),
-      unpricedEvents: count(value?.pricingCoverage?.unpricedEvents, 0)
-    },
+    pricingCoverage: normalizeLocalPricingCoverage(value.pricingCoverage, value.events),
     components: normalizeLocalComponents(value.components),
     componentCosts: normalizeLocalComponentCosts(value.componentCosts),
     cacheSwitchImpact: normalizeCacheSwitchImpact(value.cacheSwitchImpact),
@@ -5907,15 +5938,18 @@ function normalizePricing(pricing = {}) {
     : Object.entries(source).map(([name, value]) => ({
         name,
         tokens: value?.tokens ?? value?.tokenCount ?? value,
-        costUsd: value?.costUsd ?? value?.estimatedCostUsd
+        costUsd: value?.costUsd ?? value?.estimatedCostUsd,
+        pricedTokens: value?.pricedTokens,
+        unpricedTokens: value?.unpricedTokens
       }));
   return {
-    totalCostUsd: finite(pricing?.totalCostUsd ?? pricing?.estimatedApiCostUsd ?? pricing?.total_usd, null),
+    totalCostUsd: nonNegative(pricing?.totalCostUsd ?? pricing?.estimatedApiCostUsd ?? pricing?.total_usd, null),
     quotaWeightedTotalCostUsd: nonNegative(pricing?.quotaWeightedTotalCostUsd, null),
     fastMode: normalizeFastMode(pricing?.fastMode),
     periodLabel: text(pricing?.periodLabel ?? pricing?.label, "Recorded period"),
     coveragePercent: finite(pricing?.coveragePercent ?? pricing?.pricedCoveragePercent ?? pricing?.pricedEventCoveragePercent, null),
     eventCount: finite(pricing?.eventCount ?? pricing?.pricedEventCount, null),
+    pricingCoverage: normalizeLocalPricingCoverage(pricing?.pricingCoverage, pricing?.eventCount),
     apiTier: text(pricing?.apiTier ?? pricing?.tier, "standard"),
     basis: text(pricing?.basis, "api_price_equivalent"),
     apiServiceTier: text(pricing?.apiServiceTier, "unknown"),
@@ -5943,7 +5977,8 @@ function normalizePricing(pricing = {}) {
     components: componentRows.slice(0, 12).map((row) => ({
       name: text(row?.name ?? row?.component, "Unknown"),
       tokens: finite(row?.tokens ?? row?.value, 0),
-      costUsd: finite(row?.costUsd, null)
+      costUsd: nonNegative(row?.costUsd, null),
+      ...localComponentTokenCoverage({ ...row, tokens: row?.tokens ?? row?.value })
     })),
     accountingSource: text(pricing?.accountingSource, "unknown"),
     accountingCacheStatus: text(pricing?.accountingCacheStatus, "unknown"),
@@ -6465,7 +6500,8 @@ export function normalizeDashboardPayload(payload = {}, fragments = {}) {
       label: text(period?.label, "Recorded period"),
       events: count(period?.events, 0),
       totalTokens: count(period?.totalTokens, 0),
-      apiPriceEquivalentUsd: nonNegative(period?.apiPriceEquivalentUsd, 0),
+      apiPriceEquivalentUsd: nonNegative(period?.apiPriceEquivalentUsd, null),
+      pricingCoverage: normalizeLocalPricingCoverage(period?.pricingCoverage, period?.events),
       pricedEventFraction: finite(period?.pricedEventFraction, null)
     })),
     pricing: normalizePricing({
@@ -6478,6 +6514,7 @@ export function normalizeDashboardPayload(payload = {}, fragments = {}) {
           : Number((selectedUsage.pricedEventFraction * 100).toFixed(6))
       ),
       eventCount: pricing?.eventCount ?? selectedUsage?.events,
+      pricingCoverage: pricing?.pricingCoverage ?? selectedUsage?.pricingCoverage,
       components: pricing?.components ?? selectedUsage?.components
     }),
     coverage: overview?.coverage ?? {},
