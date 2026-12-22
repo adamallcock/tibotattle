@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -28,6 +28,8 @@ function digestFromTar(bytes) {
     const name = decode(header.subarray(0, 100));
     const prefix = decode(header.subarray(345, 500));
     const path = prefix ? `${prefix}/${name}` : name;
+    const mode = Number.parseInt(decode(header.subarray(100, 108)), 8);
+    assert.equal(mode, 0o644, "runtime-readable source member " + path);
     const size = Number.parseInt(decode(header.subarray(124, 136)), 8);
     assert.equal(Number.isSafeInteger(size) && size >= 0, true);
     const start = offset + 512;
@@ -115,6 +117,28 @@ test("archive helper proves digest from tar members and returns shell-safe argum
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+});
+
+test("private checkout modes cannot make either migration history unreadable to the image user", async () => {
+  const normal = await createCloudRunBuildArchive();
+  const restricted = await createCloudRunBuildArchive({
+    spawn(command, args, options) {
+      const result = spawnSync(command, args, options);
+      assert.equal(result.status, 0);
+      const output = args.find((argument) => argument.startsWith("--output=")).slice("--output=".length);
+      for (const history of ["migrations", "catalog-migrations"]) {
+        const directory = join(output, "apps/worker/postgres", history, "primary");
+        const files = readdirSync(directory).filter((name) => name.endsWith(".sql"));
+        assert.ok(files.length > 0);
+        for (const name of files) chmodSync(join(directory, name), 0o600);
+      }
+      chmodSync(join(output, "apps/worker/cloud-run/assets/index.html"), 0o600);
+      return result;
+    },
+  });
+  const members = digestFromTar(gunzipSync(restricted.bytes));
+  assert.equal(members.digest, normal.sourceContentDigest);
+  assert.equal(restricted.sourceArchiveSha256, normal.sourceArchiveSha256);
 });
 
 test("archive helper rejects a same-size staged source mutation after context receipt", async () => {
