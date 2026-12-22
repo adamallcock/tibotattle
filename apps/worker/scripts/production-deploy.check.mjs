@@ -20,7 +20,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import { DEPLOYMENT_ENDPOINTS } from "../../../config/deployment-endpoints.js";
 import {
@@ -52,11 +52,11 @@ import {
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
 } from "../../../scripts/public-release-provenance.js";
 import {
-  CATALOG_ANCHORED_PAYLOAD_DIGESTS, CATALOG_FEED_MANIFEST_SCHEMA, catalogFeedManifestBlock,
+  CATALOG_ANCHORED_PAYLOAD_DIGESTS, CATALOG_FEED_MANIFEST_SCHEMA, catalogFeedFiles, catalogFeedManifestBlock,
   readPublishedCatalog, verifyPublishedCatalog,
 } from "../../../scripts/lib/catalog-published.mjs";
 import { inspectWebReleaseScope, verifyWebReleaseReceipt, writeWebReleaseReceipt } from "../../../scripts/web-release-lane.js";
-import { CATALOG_ENVELOPE_FORMAT, catalogSignedMessage, encodeBase64Url } from "../../../packages/telemetry-contract/src/catalog-manifest.js";
+import { CATALOG_ENVELOPE_FORMAT, catalogSignedMessage, encodeBase64Url } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
 import { writeCatalogBaseline } from "../../../test/helpers/catalog-baseline.js";
 import { CATALOG_RELEASE_PAYLOADS } from "../../../test/helpers/catalog-release-fixtures.js";
 
@@ -3006,17 +3006,17 @@ test("first catalog installation retains the old site while installing code, the
   const installed = git(root, ["rev-parse", "HEAD"]).trim();
   assert.throws(() => inspectWebReleaseScope({ repositoryRoot: root, baseCommit: publicSource }),
     /changed an unsupported path: apps\/worker\/wrangler\.jsonc/u);
-  const staged = await stageProductionAssets({ repositoryRoot: root, sourceDirectory,
-    destinationDirectory: join(root, ".release-build/worker-assets"), expectedSourceCommit: installed,
-    retainedPublicSourceCommit: publicSource, expectedLiveManifestSha256: retainedDigest });
+  const destinationDirectory = join(root, ".release-build/worker-assets");
+  const stage = (options) => stageProductionAssets({ repositoryRoot: root, sourceDirectory, destinationDirectory, ...options });
+  const retained = { expectedSourceCommit: installed, retainedPublicSourceCommit: publicSource,
+    expectedLiveManifestSha256: retainedDigest };
+  const staged = await stage(retained);
   assert.equal(staged.sourceCommit, installed);
   assert.equal(staged.publicSourceCommit, publicSource);
   assert.equal(staged.manifestSha256, retainedDigest);
   assert.equal(staged.catalogFeed, null);
-  await assert.rejects(stageProductionAssets({ repositoryRoot: root, sourceDirectory,
-    destinationDirectory: join(root, ".release-build/worker-assets"), expectedSourceCommit: installed,
-    retainedPublicSourceCommit: publicSource, expectedLiveManifestSha256: "0".repeat(64) }),
-  /does not match the expected live manifest/u);
+  await assert.rejects(stage({ ...retained, expectedLiveManifestSha256: "0".repeat(64) }),
+    /does not match the expected live manifest/u);
 
   // The same deterministic test key used by the web lane fixtures never enters production trust.
   const seed = createHash("sha256").update("tibotattle-catalog-golden-test-key-v1").digest();
@@ -3041,6 +3041,12 @@ test("first catalog installation retains the old site while installing code, the
   assert.equal(catalogFeed.latestVersion, 3);
   const manifest = JSON.parse(retainedManifest);
   manifest.catalogFeed = catalogFeed;
+  for (const { path, text, bytes, sha256 } of catalogFeedFiles(verified)) {
+    const target = join(sourceDirectory, path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, text);
+    manifest.files.push({ path, bytes, sha256 });
+  }
   const candidateManifest = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
   await writeFile(manifestPath, candidateManifest);
   const receipt = await writeWebReleaseReceipt({ repositoryRoot: root, scope, catalogTrust });
@@ -3049,7 +3055,8 @@ test("first catalog installation retains the old site while installing code, the
     "--inventory", "/private/inventory.json", "--inventory-sha256", "1".repeat(64),
     "--candidate-public-manifest-sha256", digest(candidateManifest), "--web-release-receipt", receipt.path,
     "--replaced-public-source", publicSource, "--replaced-live-manifest-sha256", retainedDigest,
-    "--edge-mode", "worker",
+    "--edge-mode", "gcp", "--edge-plan", "/private/plan.json", "--origin-commit", "d".repeat(40),
+    "--origin-verifier-account", "verifier@synthetic-project.iam.gserviceaccount.com",
   ]);
   const resolveSite = (overrides = {}) => resolveProductionCandidateSite({ options, workerDirectory,
     verifyReceipt: (args) => verifyWebReleaseReceipt({ ...args, catalogTrust }), ...overrides });
@@ -3059,11 +3066,17 @@ test("first catalog installation retains the old site while installing code, the
   assert.equal(resolved.options.expectedPreviousSourceCommit, installed);
   assert.equal(resolved.options.retainedPublicSourceCommit, publicSource);
   assert.equal(resolved.options.expectedLiveManifestSha256, retainedDigest);
+  assert.equal(resolved.options.originCommit, "d".repeat(40));
   assert.deepEqual(await resolveSite({ options: { ...options, expectedPreviousSourceCommit: publicSource } }),
     { ok: false, code: "PRODUCTION_CANDIDATE_RECEIPT_STALE" });
   const recheck = (candidate) => recheckProductionCatalogFeed({ candidate,
     fetchImpl: async () => liveManifestResponse(liveSiteManifest(null)) });
-  assert.deepEqual(await recheck(catalogFeed), { ok: true, code: null });
+  const candidate = await stage({ expectedSourceCommit: resolved.options.expectedSourceCommit, catalogTrust });
+  assert.equal(candidate.manifestSha256, resolved.options.candidatePublicManifestSha256);
+  for (const { path } of catalogFeed.files) {
+    assert.deepEqual(await readFile(join(destinationDirectory, path)), await readFile(envelopePath));
+  }
+  assert.deepEqual(await recheck(candidate.catalogFeed), { ok: true, code: null });
   assert.deepEqual(await recheck(syntheticFeedBlock(4)), { ok: false, code: "PRODUCTION_CATALOG_FEED_REGRESSION" });
 });
 
