@@ -133,6 +133,7 @@ syncBuiltinESMExports();
       "0003_catalog_manifest_anchor.sql",
       "0004_catalog_recompute_queue.sql",
       "0005_catalog_daily_guard.sql",
+      "0006_classification_correction_v2.sql",
     ]);
     for (const { name } of catalogMigrations) {
       const path = `apps/worker/postgres/catalog-migrations/primary/${name}`;

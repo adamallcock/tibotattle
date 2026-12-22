@@ -487,11 +487,11 @@ export function createLifecyclePassMaintenance({ pool, objectStore, primarySchem
 /** The same owner maintenance composition is exercised by the PostgreSQL
  * HTTP test. Optional tasks belong inside maintenance, not route options. */
 export function createPostgresOwnerMaintenance({ pool, objectStore, primarySchema,
-  cursorSecret, clock = Date.now, observeActivation, distributionEnabled = false, fetcher = fetch } = {}) {
+  classificationCatalog, cursorSecret, clock = Date.now, observeActivation, distributionEnabled = false, fetcher = fetch } = {}) {
   return Object.freeze({
     ...createLifecyclePassMaintenance({ pool, objectStore, primarySchema, distributionEnabled, fetcher, clock }),
     v11EvidenceAdoption: createPostgresV11EvidenceAdoption({ pool, schema: { primarySchema },
-      cursorSecret, clock, observeActivation }),
+      cursorSecret, clock, classificationCatalog, observeActivation }),
   });
 }
 
@@ -1023,6 +1023,9 @@ export async function createPostgresProductionRuntime({
         clock,
       }),
     });
+    // Share the live binding. Both paths consult the current snapshot on
+    // activation and require duplicate checks before accepting a correction.
+    const classificationCatalog = originClassificationCatalog(catalogBinding);
     const adminHandlers = adminOpen
       ? createAdminConsoleHandlers({
         requestContext,
@@ -1032,7 +1035,7 @@ export async function createPostgresProductionRuntime({
         schemaOptions: { primarySchema },
         catalogBinding,
         maintenance: createPostgresOwnerMaintenance({ pool: dataPool, objectStore, primarySchema,
-          cursorSecret: env.POSTGRES_RATE_LIMIT_SECRET, clock,
+          classificationCatalog, cursorSecret: env.POSTGRES_RATE_LIMIT_SECRET, clock,
           observeActivation: (invoke) => observeActivation("v1.1", invoke),
           distributionEnabled: configuration.plane === "production" }),
       })
@@ -1056,8 +1059,7 @@ export async function createPostgresProductionRuntime({
         factory: createAnalyticsRoute, pool: dataPool, primarySchema, admissionEnv: env, catalogBinding,
         catalogKeyChannel: PRODUCTION_HOST_MODES[hostMode],
       })],
-      // Correction-v2 intake reads the same binding: the pinned Codex ids when bound.
-      classificationCatalog: originClassificationCatalog(catalogBinding),
+      classificationCatalog,
       routeModuleContext: (request) => Object.freeze({
         origin: configuration.origins.public,
         hostMode,

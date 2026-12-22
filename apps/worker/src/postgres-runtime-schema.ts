@@ -117,5 +117,6 @@ export const POSTGRES_RUNTIME_MIGRATIONS: Readonly<{
     ["0003_catalog_manifest_anchor.sql", "9bebc1b17679abc99066d2863cdc827cf92de80118188dc097cc02822f2cc251"],
     ["0004_catalog_recompute_queue.sql", "9166a28d4dd76ac4e4feac638b26e10886e25aeb4e9b6f2fb337d055786d19f0"],
     ["0005_catalog_daily_guard.sql", "d23a79824c167015eebf1f2aca3abb5aec76e7688f8780176f91db0c809b84b1"],
+    ["0006_classification_correction_v2.sql", "e3e1f83ae9d49357c67332a35c397d2e896dd27d530a23d7a42418fcd137b681"],
   ] as readonly MigrationEntry[]).map((entry, index) => receipt(entry, index + 1))),
 });

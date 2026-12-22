@@ -21,26 +21,31 @@ digests before planning any change. Match them to the reviewed sources.
 | Surface | Integration base | What to check before the first update |
 | --- | --- | --- |
 | Desktop and main | `cec142203` | Ship a compatible app with the pinned v3 digest. Released 0.1.33 retains eligible names and does not poll. |
-| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus six catalog migrations. |
+| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus seven catalog migrations. |
 | Website and edge | `3358cc6fb` | Use the edge integration, including the typed GCP proxy, new comparison readers and monotonic feed checks. Preserve the coordinated installer descriptor. |
 
 ### Catalog first, then the optional refresh change
 
 1. Keep the history correction from [PR 343](https://github.com/adamallcock/tibotattle/pull/343).
-   Resolve duplicate occurrences before looking up a reviewed model. A name
-   or a new price cannot fill in missing effort or create another event.
+   Reconcile duplicate occurrences before looking up a reviewed model.
+   A name or a new price cannot fill in missing effort or add an event.
 2. Compare every stored kernel and digest with the serving registry before
-   rollout. The API candidate at `264b3369d` preserves the released entries
-   through 34, includes the desktop entries 35 and 36 and uses 37 for the
-   service. Apply the matching migrations and grants. Qualify the origin,
-   jobs and public readers together, then complete the baseline replay
-   below before promoting a price change.
-3. Keep the refresh optimization separate until its performance and parity
-   checks pass on the chosen source. The local rehearsal at `6a76342c9`
-   preserves 1 through 37 and assigns the combined calculation 38. It
-   keeps both migration histories. The original experiment at `fdc4287c2`
-   and the reverse-order rehearsal at `4ac10aabb` use different identities
-   from 36 onward. Never mix those histories.
+   rollout. The catalog API preserves the released entries through 34,
+   includes the desktop entries 35 and 36 and uses 37 for the service.
+   Apply the matching migrations and grants. Qualify the origin, jobs and
+   public readers together. Complete the baseline replay below before
+   promoting a price change.
+3. Integrate any scoped historical recovery after the catalog service.
+   The rehearsal with `e69af3dc2` needs the same database history and
+   kernel 37. Keep the owner's existing preview, confirmation and retry
+   checks. Regenerate the preview under the active catalog and verify the
+   exact affected days. A catalog rollout alone authorizes no recovery.
+4. Keep the refresh optimization separate until its performance and parity
+   checks pass on the chosen source. The catalog-first rehearsal retains
+   1 through 37 and assigns the combined calculation 38. It keeps both
+   migration histories. The original experiment at `fdc4287c2` and the
+   reverse-order rehearsal at `4ac10aabb` use different identities from
+   36 onward. Never mix those histories.
 
 If a source or stored digest differs, stop and rebuild on the actual
 history. Append any new identity and repeat the upgrade, replay and stale
@@ -48,7 +53,7 @@ writer checks. Once a newer kernel has written a run, an older image may
 no longer write. Recover with compatible forward code. A catalog rollback
 selects earlier signed data or built-in pricing through the current code.
 
-The main-only rehearsal uses kernel 36, 78 primary migrations and five
+The main-only rehearsal uses kernel 36, 78 primary migrations and six
 catalog migrations. The API's extra catalog migration covers performance
 stamps. The two database histories are distinct. The production migration
 job verifies and applies the primary series first, then the catalog series,
@@ -63,6 +68,26 @@ releases. The current serving lane is the typed `production:deploy` command
 with `--edge-mode gcp`, an edge plan, verified origin revision, verifier
 account and exact site pins. Follow the [web-only release runbook](2026-08-17-web-only-release.md)
 in the edge checkout. The legacy reconciler does not supply this contract.
+
+### Preserve existing corrections during the upgrade
+
+The last catalog migration, `0007_classification_correction_v2.sql` on
+the serving API and `0006_classification_correction_v2.sql` on main,
+extends the method check installed by primary migration 0076. It keeps
+existing v1 evidence and accepts v1 and v2 links. Check the backup, stop
+writers and rehearse on a populated copy first. The change takes an
+`ACCESS EXCLUSIVE` lock and checks the existing rows. Keep the migration
+runner's lock and statement timeouts. A missing or different v1 check
+fails with `P1005`. Investigate the history before retrying.
+
+Before activating any new name, verify that every reader can recheck
+both link methods. Confirm that ordinary intake and owner maintenance
+use the same bound catalog. A staged file alone must leave a correction
+to a new model blocked. Allow for each origin's refresh interval. After
+pinning, verify a matching correction and an idempotent retry. After a
+rollback, the old evidence must still verify, the withdrawn name must be
+hidden from public results and a new correction to it must be refused.
+Never revert the constraint or run a v1-only reader against v2 evidence.
 
 ## Rehearse locally
 

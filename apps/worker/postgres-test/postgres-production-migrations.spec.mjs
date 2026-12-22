@@ -30,9 +30,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import pg from "pg";
-import { POSTGRES_MIGRATION_ROOT, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { createServer } from "vite";
+import { applyPostgresMigrations, POSTGRES_MIGRATION_ROOT, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import {
   assertCatalogFunctionReviews,
   CONTRACT_MIGRATIONS,
@@ -50,6 +52,7 @@ import {
   RUNTIME_PRIMARY_FUNCTIONS,
 } from "../cloud-run/postgres-runtime-grants.mjs";
 import { postgresTestEndpoint } from "./staged-migrations-harness.mjs";
+import { applyCatalogMigrationsBefore } from "./promoted-migration-prefix.mjs";
 
 const PG_TEST_SOCKET = process.env.PG_TEST_SOCKET;
 const endpoint = PG_TEST_SOCKET ? await postgresTestEndpoint() : null;
@@ -376,7 +379,7 @@ test("PG17 an ahead history and a diverged history are each refused with no writ
       `UPDATE ${q(SCRATCH_SCHEMA)}."_tibotattle_catalog_migration_history" SET checksum_sha256 = '${catalog.at(-1).sha256}' WHERE version = ${catalog.length}`],
     ["MIGRATION_STATE_NEWER_THAN_IMAGE",
       `INSERT INTO ${q(SCRATCH_SCHEMA)}."_tibotattle_catalog_migration_history" (version, name, checksum_sha256)
-        VALUES (${catalog.length + 1}, '0005_future_catalog.sql', '${digest("future-catalog")}')`,
+        VALUES (${catalog.length + 1}, '${String(catalog.length + 1).padStart(4, "0")}_future_catalog.sql', '${digest("future-catalog")}')`,
       `DELETE FROM ${q(SCRATCH_SCHEMA)}."_tibotattle_catalog_migration_history" WHERE version = ${catalog.length + 1}`],
     ["MIGRATION_STATE_NEWER_THAN_IMAGE",
       `INSERT INTO ${q(SCRATCH_SCHEMA)}.${q(HISTORY)} (version, name, checksum_sha256)
@@ -598,4 +601,161 @@ test("PG17 disclosures bind to the pin and allow the implicit compiled catalog",
     await client.query("ROLLBACK").catch(() => {});
     client.release();
   }
+});
+
+// The method widening is in the catalog series so the primary history and its
+// previous readers remain intact. Each fixture uses its own schema in the
+// synthetic database created above.
+const correctionMigration = () => {
+  const found = catalog.filter(({ name }) => name.endsWith("_classification_correction_v2.sql"));
+  assert.equal(found.length, 1, "exactly one reviewed method widening");
+  assert.equal(found[0].version, catalog.length, "the widening follows the prior catalog tail");
+  return found[0];
+};
+const correctionCheckName = "telemetry_classification_correction_links_method_version_check";
+const v1Check = "CHECK ((method_version = 'classification-correction-v1'::text))";
+const v2Check = "CHECK ((method_version = ANY (ARRAY['classification-correction-v1'::text, 'classification-correction-v2'::text])))";
+
+async function correctionCheck(schema) {
+  const result = await state.migrator.query(`SELECT pg_catalog.pg_get_constraintdef(c.oid) AS definition
+    FROM pg_catalog.pg_constraint c WHERE c.conrelid = $1::regclass AND c.conname = $2 AND c.contype = 'c'`,
+  [`${q(schema)}.telemetry_classification_correction_links`, correctionCheckName]);
+  return result.rows.map((row) => row.definition);
+}
+
+async function correctionPrefix(label) {
+  const schema = `catalog_corr_${label}_${TAG}`;
+  await state.migrator.query(`CREATE SCHEMA ${q(schema)}`);
+  const result = await applyCatalogMigrationsBefore({
+    role: "primary", schema, pool: state.migrator, name: correctionMigration().name,
+  });
+  assert.equal(result.prefix.length, catalog.length - 1);
+  return schema;
+}
+
+async function catalogHistoryFor(schema) {
+  return (await state.migrator.query(`SELECT version, name, checksum_sha256, applied_at
+    FROM ${q(schema)}."_tibotattle_catalog_migration_history" ORDER BY version`)).rows;
+}
+
+async function applyCatalogTail(schema) {
+  return applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool: state.migrator });
+}
+
+async function seedCorrectionAuthority(schema) {
+  const s = q(schema);
+  const bytes = Buffer.alloc(32, 1);
+  await state.migrator.query(`INSERT INTO ${s}.participants(id,owner_kind,state,consent_version,created_at)
+    VALUES ('synthetic-participant','social','active','privacy-safe-telemetry-v0.1','2026-01-01T00:00:00Z')`);
+  await state.migrator.query(`INSERT INTO ${s}.web_sessions
+    (id,participant_id,secret_hash,csrf_hash,issued_at,expires_at,last_used_at)
+    VALUES ('synthetic-session','synthetic-participant',$1,$1,'2026-01-01T00:00:00Z','2027-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, [bytes]);
+  await state.migrator.query(`INSERT INTO ${s}.device_pairings
+    (id,participant_id,issued_by_session_id,secret_hash,consent_version,transport_consent_version,
+      state,issued_at,expires_at,consumed_at,claimed_device_id)
+    VALUES ('synthetic-pair','synthetic-participant','synthetic-session',$1,'synthetic','synthetic',
+      'consumed','2026-01-01T00:00:00Z','2027-01-01T00:00:00Z','2026-01-01T00:00:00Z','synthetic-device')`, [bytes]);
+  await state.migrator.query(`INSERT INTO ${s}.device_credentials
+    (id,participant_id,authority_kind,paired_via_pairing_id,secret_hash,state,issued_at,expires_at,last_used_at)
+    VALUES ('synthetic-device','synthetic-participant','social','synthetic-pair',$1,'active',
+      '2026-01-01T00:00:00Z','2027-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, [bytes]);
+}
+
+async function insertCorrectionMethod(schema, method, label) {
+  const bytes = Buffer.from(digest(label), "hex");
+  return state.migrator.query(`INSERT INTO ${q(schema)}.telemetry_classification_correction_links
+    (method_version,kind,participant_id,device_id,owner_digest,owner_revision,authority_epoch,stream,
+      occurrence_id,observed_at_ms,before_format,after_format,before_record_id,after_record_id,
+      before_namespace,after_namespace,before_chunk_id,after_chunk_id,after_manifest_id,
+      before_chunk_digest,after_chunk_digest,after_manifest_digest,before_digest,after_digest,invariant_digest,
+      link_digest,before_record_json,after_record_json,predecessor_token_hash,input_revision,generation_id,
+      activation_manifest_digest,created_at)
+    VALUES ($1,'usage-model','synthetic-participant','synthetic-device',$2,1,1,'usage',
+      $2,0,11,11,1,2,'synthetic-before','synthetic-after','synthetic-before','synthetic-after','synthetic-after',
+      $3,$3,$3,$2,$2,$2,$2,'{}','{}',$3,0,$4,$3,'2026-01-01T00:00:00Z')`,
+  [method, bytes, digest(label), label]);
+}
+
+test("PG17 populated correction-method widening preserves v1, accepts only v1/v2, and fences older receipts", {
+  skip: !PG_TEST_SOCKET, timeout: 300_000,
+}, async () => {
+  const schema = await correctionPrefix("populated");
+  const s = q(schema);
+  assert.deepEqual(await correctionCheck(schema), [v1Check]);
+  await seedCorrectionAuthority(schema);
+  await insertCorrectionMethod(schema, "classification-correction-v1", "old");
+  await assert.rejects(insertCorrectionMethod(schema, "classification-correction-v2", "early"), isCode("23514"));
+  const rows = async () => (await state.migrator.query(`SELECT to_jsonb(l) AS row
+    FROM ${s}.telemetry_classification_correction_links l ORDER BY id`)).rows;
+  const oldRows = await rows();
+  const oldHistory = await catalogHistoryFor(schema);
+  const vite = await createServer({ root: fileURLToPath(new URL("../", import.meta.url)), configFile: false,
+    server: { middlewareMode: true }, appType: "custom", logLevel: "silent" });
+  try {
+    const { readSchemaReceipt } = await vite.ssrLoadModule("/src/postgres-schema-receipt.ts");
+    assert.equal(await readSchemaReceipt(state.migrator, { schema, expected: primary }), "receipt_mismatch",
+      "the new reader refuses the old catalog receipt");
+    const receipt = await applyCatalogTail(schema);
+    assert.equal(receipt.applied, oldHistory.length + 1, "exactly one new catalog receipt");
+    assert.deepEqual(await correctionCheck(schema), [v2Check]);
+    assert.deepEqual(await rows(), oldRows, "the populated v1 link is unchanged");
+    const history = await catalogHistoryFor(schema);
+    assert.deepEqual(history.slice(0, -1), oldHistory, "prior receipt entries are unchanged");
+    assert.equal(history.at(-1).name, correctionMigration().name);
+    // The previous image requires exactly its own catalog history length.
+    assert.equal(history.length, oldHistory.length + 1, "the previous catalog receipt no longer matches");
+    assert.equal(await readSchemaReceipt(state.migrator, { schema, expected: primary }), "current");
+    assert.equal(await readSchemaReceipt(state.migrator, { schema, expected: primary.slice(0, -1) }),
+      "receipt_mismatch", "an older primary receipt cannot authorize access");
+    await insertCorrectionMethod(schema, "classification-correction-v2", "new");
+    await insertCorrectionMethod(schema, "classification-correction-v1", "later");
+    await assert.rejects(insertCorrectionMethod(schema, "classification-correction-v3", "unsupported"), isCode("23514"));
+    const methods = (await state.migrator.query(`SELECT method_version FROM ${s}.telemetry_classification_correction_links
+      ORDER BY id`)).rows.map((row) => row.method_version);
+    assert.deepEqual(methods, ["classification-correction-v1", "classification-correction-v2", "classification-correction-v1"]);
+    const legacy = await state.migrator.query(`SELECT method_version FROM ${s}.telemetry_classification_correction_links
+      WHERE method_version = 'classification-correction-v1' ORDER BY id`);
+    assert.equal(legacy.rowCount, 2, "v1 links remain distinct from the new proof");
+    await assert.rejects(state.migrator.query(`UPDATE ${s}.telemetry_classification_correction_links SET kind = kind`),
+      { code: "P1005", message: "telemetry_classification_correction_retained" });
+    await assert.rejects(state.migrator.query(`DELETE FROM ${s}.telemetry_classification_correction_links`),
+      { code: "P1005", message: "telemetry_classification_correction_retained" });
+    const afterRows = await rows();
+    assert.equal((await applyCatalogTail(schema)).applied, history.length, "replay preserves the complete history");
+    assert.deepEqual(await catalogHistoryFor(schema), history);
+    assert.deepEqual(await rows(), afterRows);
+  } finally {
+    await vite.close();
+  }
+});
+
+test("PG17 correction widening refuses missing or drifted method checks without changing the receipt", {
+  skip: !PG_TEST_SOCKET, timeout: 300_000,
+}, async () => {
+  const schema = await correctionPrefix("drift");
+  const s = q(schema);
+  const history = await catalogHistoryFor(schema);
+  const alter = (sql) => state.migrator.query(`ALTER TABLE ${s}.telemetry_classification_correction_links ${sql}`);
+  await alter(`DROP CONSTRAINT ${q(correctionCheckName)}`);
+  for (const drift of ["missing", "different"]) {
+    if (drift === "different") await alter(`ADD CONSTRAINT ${q(correctionCheckName)} CHECK (method_version <> '')`);
+    const before = await correctionCheck(schema);
+    const client = await state.migrator.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL search_path TO ${s}, pg_catalog`);
+      await assert.rejects(client.query(correctionMigration().sql),
+        { code: "P1005", message: "classification_correction_method_check_unexpected" }, drift);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    await assert.rejects(applyCatalogTail(schema), isCode("POSTGRES_MIGRATION_APPLY_FAILED"), drift);
+    assert.deepEqual(await correctionCheck(schema), before);
+    assert.deepEqual(await catalogHistoryFor(schema), history);
+  }
+  await alter(`DROP CONSTRAINT ${q(correctionCheckName)}, ADD CONSTRAINT ${q(correctionCheckName)}
+    CHECK (method_version = 'classification-correction-v1')`);
+  assert.equal((await applyCatalogTail(schema)).applied, history.length + 1, "only the corrected tail is newly applied");
+  assert.deepEqual(await correctionCheck(schema), [v2Check]);
 });

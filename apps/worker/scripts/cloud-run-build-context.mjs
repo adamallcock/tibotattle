@@ -51,6 +51,7 @@ const EXPECTED_CATALOG_MIGRATIONS = Object.freeze([
   "0003_catalog_manifest_anchor.sql",
   "0004_catalog_recompute_queue.sql",
   "0005_catalog_daily_guard.sql",
+  "0006_classification_correction_v2.sql",
 ]);
 const SKIPPED_DIRECTORY_NAMES = new Set([
   ".git",

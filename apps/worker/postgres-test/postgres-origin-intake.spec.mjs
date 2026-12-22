@@ -233,7 +233,7 @@ async function withOrigin(run) {
     const primary = await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
     assert.equal(primary.migrations.at(-1)?.name, "0078_classification_link_lookup_indexes.sql");
     const catalog = await applyPostgresMigrations({ role: "primary", series: "catalog", schema: primarySchema, pool: base });
-    assert.equal(catalog.migrations.at(-1)?.name, "0005_catalog_daily_guard.sql");
+    assert.equal(catalog.migrations.at(-1)?.name, "0006_classification_correction_v2.sql");
     const t = (name) => `"${primarySchema}"."${name}"`;
     await base.query(`UPDATE ${t("collection_controls")}
         SET revision=2, control_state='operational', enrollment_enabled=true, upload_registration_enabled=true,

@@ -129,9 +129,9 @@ token IDs, quota history and opt-out state. New activity added one event
 and repeating the scan added none. These were archive checks on a Mac.
 
 Use the [catalog-first order](../runbooks/2026-12-21-hosted-catalog-activation.md#catalog-first-then-the-optional-refresh-change).
-One local PostgreSQL 17 database accepted the service from `2272e70e7`,
-the catalog service from `264b3369d` and the combined refresh from
-`6a76342c9`, in that order. Replaying the same version 5 after changing
+The first local PostgreSQL 17 rehearsal used the service from `2272e70e7`,
+the initial catalog service from `264b3369d` and the initial combined
+refresh from `6a76342c9`, in that order. Replaying the same version 5 after changing
 the calculation left the public days, contribution versions and archived
 inputs unchanged. Both prior writers refused to regress. A rollback after
 version 10 kept the unchanged built-in day distinct from the two days
@@ -146,6 +146,32 @@ remains `release_open` with 19 unresolved bounds, as in
 [0.1.33](../receipts/2026-12-20-v0-1-33-release-publication.md).
 Fresh receipts do not resolve those resource decisions. Recheck freshness
 on the exact release commit and regenerate if the workload changes.
+
+## Correction compatibility on 2026-12-22
+
+The first rehearsal missed a constraint in primary migration 0076. The
+old database admitted only v1 classification links. Owner maintenance
+also lacked the signed selection available to ordinary intake. Use the
+[forward migration and compatibility checks](../runbooks/2026-12-21-hosted-catalog-activation.md#preserve-existing-corrections-during-the-upgrade)
+in the revised serving API `570d5b408`. The main and serving histories
+each append the migration at their own next catalog number. Both keep
+the existing checksums, analytics identifiers and compiled v1 proofs.
+
+Use the following order for the independent local rehearsals. Match
+the exact source to the release evidence before any rollout.
+
+| Service source | Kernel | Scope |
+| --- | --- | --- |
+| `570d5b408` | 37 | Catalog on the production API source from PR 343 |
+| `bba2fb47c` | 37 | Catalog followed by scoped history reconciliation from `e69af3dc2` |
+| `2b10f1146` | 38 | Optional refresh after catalog alone |
+| `c2deeaf4b` | 38 | Optional refresh after catalog and scoped history |
+
+The scoped PostgreSQL test on both history branches held an earlier
+disputed day unchanged. One later event became eligible after activation.
+The owner watermark changed once. Rollback and replay preserved the
+proof and added no journal entry. These checks use synthetic history.
+Applying a recovery to actual participants is a separate owner decision.
 
 ## Remaining release work
 

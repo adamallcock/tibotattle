@@ -289,7 +289,7 @@ test("the qualification build context carries both current migration series and 
     assert.equal(checked.status, "ok");
     assert.equal(created.status, "ok");
     assert.equal(checked.primaryMigrations, 78);
-    assert.equal(checked.catalogMigrations, 5);
+    assert.equal(checked.catalogMigrations, 6);
     assert.equal(created.primaryMigrations, checked.primaryMigrations);
     assert.equal(created.catalogMigrations, checked.catalogMigrations);
     assert.equal(created.sourceContentDigest, checked.sourceContentDigest);
@@ -307,7 +307,7 @@ test("the qualification build context carries both current migration series and 
     assert.deepEqual((await readdir(postgres)).sort(), ["catalog-migrations", "migrations"]);
     assert.deepEqual(await readdir(join(postgres, "catalog-migrations")), ["primary"]);
     const catalog = await readPostgresMigrations({ role: "primary", series: "catalog", rootDirectory: migrations });
-    assert.equal(catalog.at(-1)?.name, "0005_catalog_daily_guard.sql");
+    assert.equal(catalog.at(-1)?.name, "0006_classification_correction_v2.sql");
     assert.deepEqual(fingerprints(catalog),
       fingerprints(await readPostgresMigrations({ role: "primary", series: "catalog" })));
     const dockerfile = await readFile(join(worker, "gcp-test/Dockerfile"), "utf8");
@@ -331,10 +331,10 @@ test("the qualification build context carries both current migration series and 
     const tail = join(catalogDirectory, catalog.at(-1).name);
     await rename(tail, join(scratch, "saved.sql"));
     refuseTail();
-    await rename(join(scratch, "saved.sql"), join(catalogDirectory, "0005_other.sql"));
+    await rename(join(scratch, "saved.sql"), join(catalogDirectory, "0006_other.sql"));
     refuseTail();
-    await rename(join(catalogDirectory, "0005_other.sql"), tail);
-    await writeFile(join(catalogDirectory, "0006_future.sql"), "SELECT 1;\n", { flag: "wx" });
+    await rename(join(catalogDirectory, "0006_other.sql"), tail);
+    await writeFile(join(catalogDirectory, "0007_future.sql"), "SELECT 1;\n", { flag: "wx" });
     refuseTail();
   } finally {
     await rm(scratch, { recursive: true, force: true });
