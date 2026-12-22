@@ -216,9 +216,15 @@ test("classification proof reports the precise rejected query stage and rethrows
     previousGenerationId: null, generationId: "synthetic-generation", predecessorTokenHash: "a".repeat(64),
     inputRevision: 1, manifestDigest: "b".repeat(64), days: [], predecessorDays: [],
   };
+  // Both the head lock and the bound-day check must retain their format's
+  // failure stage even when other proof queries are added or reordered.
+  const headLock = format => text => text.includes(`telemetry_v${format}_domain_heads`) && text.includes("FOR UPDATE");
+  const manifestCheck = format => text => text.includes("WITH bound_days") && text.includes(`telemetry_v${format}_day_manifests`);
   const failures = [
-    ["manifest_integrity_11", (text) => text.includes("WITH bound_days")],
-    ["manifest_integrity_12", (text, _values, index) => text.includes("WITH bound_days") && index === 2],
+    ["manifest_integrity_11", headLock(11)],
+    ["manifest_integrity_11", manifestCheck(11)],
+    ["manifest_integrity_12", headLock(12)],
+    ["manifest_integrity_12", manifestCheck(12)],
     ["activation_ownership", (text) => text.includes("storage_v11_owner_links")],
     ["work_mem_read", (text) => text === "SELECT current_setting('work_mem') AS setting"],
     ["work_mem_apply", (text, values) => text.includes("set_config('work_mem'") && values?.[0] === "64MB"],
@@ -248,12 +254,10 @@ test("classification proof reports the precise rejected query stage and rethrows
 
   for (const [expectedStage, matches] of failures) {
     const originalError = Object.assign(new Error("synthetic-private-driver-message"), { code: "57014" });
-    let queryIndex = 0;
     let actualStage = null;
     const client = {
       async query(text, values) {
-        queryIndex += 1;
-        if (matches(text, values, queryIndex)) throw originalError;
+        if (matches(text, values)) throw originalError;
         if (text === "SELECT current_setting('work_mem') AS setting") return { rows: [{ setting: "4MB" }], rowCount: 1 };
         if (text.includes("current_setting($1)") && values?.[0] === "enable_nestloop") return { rows: [{ setting: "on" }], rowCount: 1 };
         if (text.startsWith('CREATE TEMP TABLE pg_temp."classification_candidate"')) return { rows: [], rowCount: 1 };
@@ -272,13 +276,15 @@ test("classification proof reports the precise rejected query stage and rethrows
 
   const firstError = Object.assign(new Error("synthetic-private-first"), { code: "57014" });
   const secondError = Object.assign(new Error("synthetic-private-second"), { code: "57014" });
-  const first = { stage: null, client: { async query() { throw firstError; }, release() {} } };
-  let secondQuery = 0;
-  const second = { stage: null, client: { async query() {
-    secondQuery += 1;
-    if (secondQuery === 2) throw secondError;
-    return { rows: [], rowCount: 0 };
-  }, release() {} } };
+  const rejectManifest = (format, error) => {
+    const matches = manifestCheck(format);
+    return { stage: null, client: { async query(text) {
+      if (matches(text)) throw error;
+      return { rows: [], rowCount: 0 };
+    }, release() {} } };
+  };
+  const first = rejectManifest(11, firstError);
+  const second = rejectManifest(12, secondError);
   const results = await Promise.allSettled([
     preparePostgresClassificationActivation(first.client, "synthetic_schema", input, stage => { first.stage = stage; }),
     preparePostgresClassificationActivation(second.client, "synthetic_schema", input, stage => { second.stage = stage; }),
