@@ -2,7 +2,7 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "jsonc-parser";
@@ -1408,8 +1408,11 @@ test("the CLI reads an owner-private plan and anchors the history at the EP-8 fe
   const path = join(directory, "plan.json");
   await writeFile(path, JSON.stringify(GCP_PLAN), { mode: 0o600 });
   assert.deepEqual(await readEdgeModePlan(path), GCP_PLAN);
-  await writeFile(join(directory, "public.json"), JSON.stringify(GCP_PLAN), { mode: 0o644 });
-  await assert.rejects(readEdgeModePlan(join(directory, "public.json")), { code: "EDGE_MODE_PLAN_UNREADABLE" });
+  const publicPath = join(directory, "public.json");
+  await writeFile(publicPath, JSON.stringify(GCP_PLAN), { mode: 0o600 });
+  // A restrictive umask would silently make a requested 0644 fixture private.
+  await chmod(publicPath, 0o644);
+  await assert.rejects(readEdgeModePlan(publicPath), { code: "EDGE_MODE_PLAN_UNREADABLE" });
   await writeFile(join(directory, "list.json"), "[]", { mode: 0o600 });
   await assert.rejects(readEdgeModePlan(join(directory, "list.json")), { code: "EDGE_MODE_PLAN_INVALID" });
 
