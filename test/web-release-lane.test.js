@@ -687,7 +687,8 @@ test("installer-only scope preserves the ordinary nonempty gate and refuses publ
     installerOnlyProof: {}, rawBuildArgs: {}, build: async () => {} }), /maintained builder/u);
 });
 
-test("installer-only receipts regenerate complete bundles and repeat all publication and predecessor pins", async t => {
+for (const signedCatalog of [false, true]) test(
+  `installer-only receipts regenerate complete bundles and repeat all publication and predecessor pins (${signedCatalog ? "signed catalog" : "legacy"})`, async t => {
   const { createHash } = await import("node:crypto");
   const { pathToFileURL } = await import("node:url");
   const repository = fileURLToPath(new URL("../", import.meta.url));
@@ -710,6 +711,20 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
     await mkdir(dirname(join(checkout, path)), { recursive: true });
     await copyFile(join(repository, path), join(checkout, path));
   }
+  // Pin this fixture to the historical v3 baseline, independently of HEAD's
+  // current catalog version or whether its production envelope is present.
+  git(checkout, ["rm", "--quiet", "-r", "config/catalog/published",
+    "config/catalog/catalog.source.json", "config/catalog/identities.json"]);
+  await mkdir(join(checkout, "config/catalog/published"), { recursive: true });
+  await writeCatalogBaseline(checkout);
+  for (const version of [1, 2, 3]) {
+    await writeFile(join(checkout, "config/catalog/published", catalogPublishedFileName(version, "payload")), CATALOG_PAYLOADS[version]);
+  }
+  if (signedCatalog) {
+    await writeFile(join(checkout, "config/catalog/published", catalogPublishedFileName(3, "envelope")),
+      signedCatalogEnvelope(CATALOG_PAYLOADS[3]));
+  }
+  git(checkout, ["add", "config/catalog"]);
   git(checkout, ["add", ...dependencies]);
   if (git(checkout, ["diff", "--cached", "--name-only"])) {
     git(checkout, ["commit", "--quiet", "-m", "Synthetic catalog tooling baseline"]);
@@ -733,6 +748,9 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
     await symlink(join(repository, "node_modules", entry), join(checkout, "node_modules", entry));
   }
   const lane = await import(pathToFileURL(join(checkout, "scripts/web-release-lane.js")));
+  const verifyInstaller = args => lane.verifyInstallerOnlyWebProof({ ...args, catalogTrust: GOLDEN_TRUST });
+  const writeReceipt = args => lane.writeWebReleaseReceipt({ ...args, catalogTrust: GOLDEN_TRUST });
+  const verifyReceipt = args => lane.verifyWebReleaseReceipt({ ...args, catalogTrust: GOLDEN_TRUST });
   const { buildPublicReleaseSite } = await import(pathToFileURL(join(checkout, "scripts/build-public-release-site.js")));
   const hash = value => createHash("sha256").update(value).digest("hex");
   async function canonical(version) {
@@ -765,12 +783,15 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
     await buildPublicReleaseSite({ output, siteUrl: "https://tibotattle.com/", releaseNotesUrl: "https://tibotattle.com/docs.html",
       privacyUrl: "https://tibotattle.com/privacy.html", securityUrl: "https://tibotattle.com/docs.html", supportUrl: "https://tibotattle.com/docs.html",
       socialImage: social, electronPublishedManifest: spec.path, electronPublishedManifestSha256: spec.sha256,
-      electronPublishedBuildNumber: buildNumber }, { verifyPublishedInstaller: async v => ({ bytes: v.expectedBytes, sha256: v.expectedSha256 }) });
+      electronPublishedBuildNumber: buildNumber }, { catalogTrust: GOLDEN_TRUST,
+      verifyPublishedInstaller: async v => ({ bytes: v.expectedBytes, sha256: v.expectedSha256 }) });
     const path = join(output, "release-site-manifest.json"), bytes = await readFile(path);
     return { manifest: JSON.parse(bytes), manifestPath: path, manifestSha256: hash(bytes) };
   }
   const previous = await generated(join(root, "previous"), previousInstallerManifest, "2026092701");
   const current = await generated(join(checkout, WEB_RELEASE_OUTPUT_DIRECTORY), candidateInstallerManifest, "2026100901");
+  assert.equal(Object.hasOwn(previous.manifest, "catalogFeed"), signedCatalog);
+  assert.deepEqual(current.manifest.catalogFeed, previous.manifest.catalogFeed);
   const priorBase = git(checkout, ["rev-parse", `${baseCommit}^`]);
   const priorScope = lane.inspectWebReleaseScope({ repositoryRoot: checkout, baseCommit: priorBase, sourceCommit: baseCommit });
   const prior = { schemaVersion: "usage-monitor-web-release-receipt-v0.1", kind: "web-only", baseCommit: priorBase,
@@ -787,7 +808,7 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
   globalThis.fetch = async () => { fetchCalls += 1; return new Response("unpublished", { status: 404 }); };
   // Exact exported-API bypass: injected offline regeneration must not mint a
   // production receipt, even when its generated manifest asserts publication.
-  await assert.rejects(lane.writeWebReleaseReceipt({ repositoryRoot: checkout, scope, installerOnlyProof: proof }), /HTTP 404/u);
+  await assert.rejects(writeReceipt({ repositoryRoot: checkout, scope, installerOnlyProof: proof }), /HTTP 404/u);
   assert.equal(fetchCalls, 1);
   await assert.rejects(readFile(join(checkout, ".release-build/web-release-receipt.json")), { code: "ENOENT" });
   fetchCalls = 0;
@@ -796,17 +817,17 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
     const bytes = Buffer.from(new URL(url).pathname.split("/").at(-1));
     return new Response(bytes, { status: 200, headers: { "content-length": String(bytes.length) } });
   };
-  const verified = await lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout, scope, proof, site: current });
+  const verified = await verifyInstaller({ repositoryRoot: checkout, scope, proof, site: current });
   assert.match(verified.generatorInputsSha256, /^[a-f0-9]{64}$/u);
-  const written = await lane.writeWebReleaseReceipt({ repositoryRoot: checkout, scope, installerOnlyProof: proof });
+  const written = await writeReceipt({ repositoryRoot: checkout, scope, installerOnlyProof: proof });
   assert.equal(written.receipt.kind, "installer-only");
   assert.equal(fetchCalls, 8);
-  assert.equal((await lane.verifyWebReleaseReceipt({ repositoryRoot: checkout })).receipt.kind, "installer-only");
+  assert.equal((await verifyReceipt({ repositoryRoot: checkout })).receipt.kind, "installer-only");
   assert.equal(fetchCalls, 12);
   globalThis.fetch = async () => new Response("wrong", { status: 200 });
-  await assert.rejects(lane.verifyWebReleaseReceipt({ repositoryRoot: checkout }), /signed byte length|digest/u);
+  await assert.rejects(verifyReceipt({ repositoryRoot: checkout }), /signed byte length|digest/u);
   globalThis.fetch = async url => new Response(Buffer.from(new URL(url).pathname.split("/").at(-1)));
-  await assert.rejects(lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout,
+  await assert.rejects(verifyInstaller({ repositoryRoot: checkout,
     scope: { ...scope, sha256: "0".repeat(64) }, proof, site: current }), /committed candidate/u);
   for (const [label, alteredProof, alteredSite, pattern] of [
     ["input digest", { ...proof, candidateInstallerManifest: { ...candidateInstallerManifest, sha256: "0".repeat(64) } }, current, /pinned bytes/u],
@@ -817,13 +838,52 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
     ["old build", proof, { ...current, manifest: { ...current.manifest, electronRelease: { ...current.manifest.electronRelease, buildNumber: "2026092701" } } }, /newer version/u],
     ["social metadata", proof, { ...current, manifest: { ...current.manifest, site: { ...current.manifest.site, socialPreview: { ...current.manifest.site.socialPreview, sha256: "0".repeat(64) } } } }, /social metadata/u],
     ["unrelated source", proof, { ...current, manifest: { ...current.manifest, source: { ...current.manifest.source, sha256: "0".repeat(64) } } }, /source, site/u],
-  ]) await t.test(label, async () => assert.rejects(lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout, scope,
+  ]) await t.test(label, async () => assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope,
     proof: alteredProof, site: alteredSite }), pattern));
+  const { catalogFeed, ...withoutFeed } = current.manifest;
+  for (const [label, manifest, pattern] of signedCatalog ? [
+    ["missing feed", withoutFeed, /catalog feed changed/u],
+    ["changed feed", { ...current.manifest, catalogFeed: { ...catalogFeed, latestVersion: 4 } }, /catalog feed changed/u],
+  ] : [
+    ["added feed", { ...current.manifest, catalogFeed: {} }, /catalog feed changed/u],
+  ]) await t.test(label, async () => assert.rejects(verifyInstaller({
+    repositoryRoot: checkout, scope, proof, site: { ...current, manifest },
+  }), pattern));
+  await t.test("unknown manifest field", async () => assert.rejects(verifyInstaller({
+    repositoryRoot: checkout, scope, proof, site: { ...current, manifest: { ...current.manifest, extra: true } },
+  }), /verified published/u));
+  if (signedCatalog) {
+    const path = join(dirname(current.manifestPath), catalogFeed.files[0].path);
+    const bytes = await readFile(path);
+    await writeFile(path, Buffer.alloc(bytes.length, 0));
+    await assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope, proof, site: current }), /pinned bytes/u);
+    await writeFile(path, bytes);
+    const previousBytes = await readFile(previous.manifestPath);
+    const priorBytes = await readFile(priorPath);
+    try {
+      // Even when an altered predecessor receipt is consistently re-pinned,
+      // removing the feed from both manifests must fail exact regeneration.
+      const alteredPrevious = JSON.stringify({ ...previous.manifest, catalogFeed: undefined });
+      await writeFile(previous.manifestPath, alteredPrevious);
+      await writeFile(priorPath, JSON.stringify({ ...prior,
+        site: { ...prior.site, manifestSha256: hash(alteredPrevious) } }));
+      const alteredProof = { ...proof,
+        previousReceipt: { path: priorPath, sha256: hash(await readFile(priorPath)) },
+        previousSiteManifest: { path: previous.manifestPath, sha256: hash(alteredPrevious) } };
+      await assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope,
+        proof: alteredProof, site: current }), /catalog feed changed/u);
+      await assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope,
+        proof: alteredProof, site: { ...current, manifest: withoutFeed } }), /previous manifest differs from exact regeneration/u);
+    } finally {
+      await writeFile(previous.manifestPath, previousBytes);
+      await writeFile(priorPath, priorBytes);
+    }
+  }
   await writeFile(join(dirname(current.manifestPath), "unexpected.txt"), "extra");
-  await assert.rejects(lane.verifyWebReleaseReceipt({ repositoryRoot: checkout }), /unexpected file set/u);
+  await assert.rejects(verifyReceipt({ repositoryRoot: checkout }), /unexpected file set/u);
   await rm(join(dirname(current.manifestPath), "unexpected.txt"));
   await writeFile(join(dirname(current.manifestPath), "community-view.js"), "unrelated source");
-  await assert.rejects(lane.verifyWebReleaseReceipt({ repositoryRoot: checkout }), /pinned bytes/u);
+  await assert.rejects(verifyReceipt({ repositoryRoot: checkout }), /pinned bytes/u);
   // Restore the exact generated asset; a mutated predecessor remains blocked.
   await copyFile(join(dirname(previous.manifestPath), "community-view.js"), join(dirname(current.manifestPath), "community-view.js"));
   // Rehashing an altered asset and manifest cannot turn it into a maintained
@@ -836,13 +896,13 @@ test("installer-only receipts regenerate complete bundles and repeat all publica
   await writeFile(indexPath, changedIndex);
   Object.assign(changedManifest.files.find(file => file.path === "index.html"), { bytes: changedIndex.length, sha256: hash(changedIndex) });
   await writeFile(current.manifestPath, `${JSON.stringify(changedManifest, null, 2)}\n`);
-  await assert.rejects(lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout, scope, proof,
+  await assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope, proof,
     site: { ...current, manifest: changedManifest } }), /candidate manifest differs from exact regeneration/u);
   await writeFile(indexPath, originalIndex); await writeFile(current.manifestPath, originalManifestBytes);
   prior.sourceCommit = "0".repeat(40); await writeFile(priorPath, JSON.stringify(prior));
-  await assert.rejects(lane.verifyWebReleaseReceipt({ repositoryRoot: checkout }), /pinned bytes/u);
+  await assert.rejects(verifyReceipt({ repositoryRoot: checkout }), /pinned bytes/u);
   const badPriorProof = { ...proof, previousReceipt: { path: priorPath, sha256: hash(await readFile(priorPath)) } };
-  await assert.rejects(lane.verifyInstallerOnlyWebProof({ repositoryRoot: checkout, scope, proof: badPriorProof, site: current }), /predecessor receipt/u);
+  await assert.rejects(verifyInstaller({ repositoryRoot: checkout, scope, proof: badPriorProof, site: current }), /predecessor receipt/u);
 });
 
 // ---------------------------------------------------------------------------

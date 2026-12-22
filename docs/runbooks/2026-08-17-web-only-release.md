@@ -119,6 +119,11 @@ below. Each production deploy requires explicit authorization.
    Verify that `latest.json` and `manifest-3.json` match the approved
    envelope. A site without a feed can start only at version 3.
 
+An installer-only release must preserve the signed catalog. Both site
+manifests must omit the feed or include the same feed metadata and file
+digests. The verifier rebuilds both sites and checks the exact catalog bytes.
+Use a separate signed catalog release to introduce, change or promote a feed.
+
 **Subsequent releases**
 
 To ship a reviewed label, model or price change through this lane, carry
