@@ -22,6 +22,11 @@ on:
       - "scripts/lib/electron-macos-qualification-identity.mjs"
       - "scripts/smoke-electron-macos-credentials.mjs"
       - "scripts/lib/macos-historical-sol-qualification.mjs"
+      - "scripts/smoke-electron-macos-empty-profile.mjs"
+      - "scripts/lib/macos-installed-catalog.mjs"
+      - "scripts/lib/macos-pf-credential-qualification.mjs"
+      - "test/macos-installed-catalog.test.mjs"
+      - "test/smoke-electron-macos-empty-profile.test.mjs"
       - "test/smoke-electron-macos-credentials.test.mjs"
       - "test/macos-historical-sol-qualification.test.mjs"
       - "tools/tool-inventory.json"
@@ -77,6 +82,11 @@ on:
       - "scripts/lib/electron-macos-qualification-identity.mjs"
       - "scripts/smoke-electron-macos-credentials.mjs"
       - "scripts/lib/macos-historical-sol-qualification.mjs"
+      - "scripts/smoke-electron-macos-empty-profile.mjs"
+      - "scripts/lib/macos-installed-catalog.mjs"
+      - "scripts/lib/macos-pf-credential-qualification.mjs"
+      - "test/macos-installed-catalog.test.mjs"
+      - "test/smoke-electron-macos-empty-profile.test.mjs"
       - "test/smoke-electron-macos-credentials.test.mjs"
       - "test/macos-historical-sol-qualification.test.mjs"
       - "tools/tool-inventory.json"
@@ -164,6 +174,9 @@ jobs:
 
       - name: Test signed Mac historical repair and credential qualification
         run: node --test --test-concurrency=1 test/macos-historical-sol-qualification.test.mjs test/smoke-electron-macos-credentials.test.mjs test/tool-inventory.test.js
+
+      - name: Test installed Mac catalog qualification without launching the app
+        run: node --test --test-concurrency=1 test/macos-installed-catalog.test.mjs test/smoke-electron-macos-empty-profile.test.mjs
 
       - name: Verify catalog data and publication contracts
         run: |

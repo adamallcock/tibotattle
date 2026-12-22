@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { validateEmptyProfileIntake, parseEmptyProfileArguments, assertEmptyProfileSharing,
-  emptyProfileSettingsScript, exerciseEmptyProfileSettings, runEmptyProfileSmoke, EMPTY_PROFILE_CONFIRMATION } from '../scripts/smoke-electron-macos-empty-profile.mjs';
+  emptyProfileSettingsScript, exerciseEmptyProfileSettings, runEmptyProfileSmoke, EMPTY_PROFILE_CONFIRMATION,
+  CATALOG_CONFIRMATION } from '../scripts/smoke-electron-macos-empty-profile.mjs';
 const intake = { runnerRevision: 'e'.repeat(40), target: 'darwin-arm64', sourceRevision: 'a'.repeat(40),
   version: '0.1.23', bundleVersion: '1030', buildNumber: '2026091401', dmgSha256: 'b'.repeat(64), asarSha256: 'c'.repeat(64) };
 const historicalIntake = target => ({ runnerRevision: 'e'.repeat(40), target,
@@ -55,6 +56,8 @@ test('intake rejects missing identities, invalid source/hashes, mismatched alloc
 test('execution requires exact explicit confirmation; plan cannot smuggle arguments', () => {
   assert.deepEqual(parseEmptyProfileArguments(['--plan']), { execute: false });
   assert.deepEqual(parseEmptyProfileArguments(['--execute', '--confirm', EMPTY_PROFILE_CONFIRMATION]), { execute: true });
+  assert.deepEqual(parseEmptyProfileArguments(['--execute', '--confirm', CATALOG_CONFIRMATION]), { execute: true, catalog: true });
+  assert.throws(() => parseEmptyProfileArguments(['--plan', '--confirm', CATALOG_CONFIRMATION]));
   for (const args of [[], ['--execute'], ['--execute', '--confirm', 'yes'], ['--plan', '--confirm', EMPTY_PROFILE_CONFIRMATION], ['--plan', '--intake', '/tmp/a']]) assert.throws(() => parseEmptyProfileArguments(args));
 });
 test('plan has no host, download, installation or sharing side effects and claims no qualification', async () => {
@@ -144,6 +147,9 @@ test('both workflow intake bodies bind the selected target and runner before any
         { input: script, env: { ...env, ...changed }, stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000 });
       run({});
       run({ SELECTED_MODE: 'execute', SELECTED_CONFIRMATION: EMPTY_PROFILE_CONFIRMATION });
+      run({ SELECTED_MODE: 'execute', SELECTED_CONFIRMATION: CATALOG_CONFIRMATION });
+      assert.throws(() => run({ SELECTED_MODE: 'execute', SELECTED_CONFIRMATION: 'yes' }));
+      assert.throws(() => run({ SELECTED_CONFIRMATION: CATALOG_CONFIRMATION }));
       for (const changed of [{ GITHUB_SHA: 'f'.repeat(40) },
         { SELECTED_TARGET: target === 'darwin-arm64' ? 'darwin-x64' : 'darwin-arm64' },
         { SELECTED_MODE: 'execute' }, { SELECTED_CONFIRMATION: EMPTY_PROFILE_CONFIRMATION },

@@ -949,6 +949,28 @@ reverse schema migration. The rollback readback checks exact predecessor bytes
 (or a definitive 404); authentication errors and redirects never mean absence.
 
 
+### Installed catalog on a clean Mac
+
+Run the existing manual `electron-macos-empty-profile.yml` separately on
+each supported Mac architecture. Keep the immutable qualification DMG
+and the release source fixed. Use a reviewed runner descended from that
+source with the promoted catalog checked in. The ordinary
+`RUN_DISPOSABLE_EMPTY_PROFILE` confirmation retains the clean-install
+check alone. To include catalog qualification, select `execute` and enter
+`RUN_DISPOSABLE_EMPTY_PROFILE_AND_CATALOG` instead.
+
+The extended run uses an empty disposable account and turns off sharing.
+It checks the compiled catalog without external connectivity, waits for
+the stable app's ordinary online check and compares the confirmed
+catalog and owner-only file against the runner's signed publication.
+It then blocks external TCP and UDP for the disposable runner user again
+and checks the same model rows, active digest and check timestamps on
+restart. The existing Mac packet filter guard checks loopback access and
+external denial, then removes its temporary rules after each offline run.
+Require the v2 receipt with all catalog checks and guard cleanup successful.
+Only the extended run qualifies installed catalog use. Neither run
+establishes upload, automatic updater or real-account behavior.
+
 ### Separate coordination for immutable qualification artifacts
 
 `createImmutableArtifactPublicationLock` in

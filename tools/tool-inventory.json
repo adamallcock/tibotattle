@@ -2935,15 +2935,32 @@
       "owner": "macos_release",
       "canonicalPath": "scripts/lib/macos-pf-credential-qualification.mjs",
       "stableAlias": null,
-      "stableAliasReason": "Temporary runner-UID PF anchor that blocks external TCP/UDP, proven effective before each signed-app launch, for disposable hosted credential qualification only; not a product command.",
+      "stableAliasReason": "Temporary packet filter for disposable Mac credential and catalog checks. It blocks external TCP and UDP for the runner user and verifies loopback access.",
       "additionalAliases": [],
       "callers": [
         "scripts/smoke-electron-macos-credentials.mjs",
         "scripts/run-signed-electron-staging.mjs",
-        "test/smoke-electron-macos-credentials.test.mjs"
+        "test/smoke-electron-macos-credentials.test.mjs",
+        "scripts/smoke-electron-macos-empty-profile.mjs"
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": "docs/runbooks/macos-stable-release-runbook.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "macos_release",
+      "canonicalPath": "scripts/lib/macos-installed-catalog.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Internal checks for catalog adoption and offline use in the disposable clean Mac install workflow.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/smoke-electron-macos-empty-profile.mjs",
+        "test/macos-installed-catalog.test.mjs"
+      ],
+      "decision": "retain_as_internal_release_support",
+      "provenance": "docs/runbooks/2026-08-18-cross-platform-release-publication.md",
       "provenanceReason": null,
       "legacyPaths": []
     },
@@ -3216,7 +3233,8 @@
         "apps/worker/scripts/production-deploy.check.mjs",
         "scripts/lib/catalog-source.mjs",
         "test/helpers/catalog-authoring.js",
-        "test/helpers/catalog-edge-assets.js"
+        "test/helpers/catalog-edge-assets.js",
+        "scripts/lib/macos-installed-catalog.mjs"
       ],
       "decision": "retain_as_catalog_publication_tooling",
       "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",

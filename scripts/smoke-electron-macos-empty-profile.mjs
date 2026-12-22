@@ -12,8 +12,12 @@ import { assertExtractedSignedMacBundle, verifySparkleTransitionCandidate,
 import { launchVerifiedMacSharingApp, stopOwnedMacSharingApp,
   assertSignedStagingFreshProjection } from './run-signed-electron-staging.mjs';
 import { compareAppleMacOSBundleVersions, resolveSignedMacOSBundleVersion } from './macos-bundle-version.js';
+import { activateMacOSCredentialPfGuard, MACOS_PF_CREDENTIAL_MODE } from './lib/macos-pf-credential-qualification.mjs';
+import { checkColdCatalog, checkOfflineCatalog, checkSavedCatalog, expectedInstalledCatalog,
+  waitForInstalledCatalog } from './lib/macos-installed-catalog.mjs';
 
 export const EMPTY_PROFILE_CONFIRMATION = 'RUN_DISPOSABLE_EMPTY_PROFILE';
+export const CATALOG_CONFIRMATION = 'RUN_DISPOSABLE_EMPTY_PROFILE_AND_CATALOG';
 function fail(stage) { const error = new Error('Empty-profile qualification failed'); error.emptyProfileStage = stage; throw error; }
 export function validateEmptyProfileIntake(input) {
   const keys = ['runnerRevision', 'target', 'sourceRevision', 'version', 'bundleVersion', 'buildNumber', 'dmgSha256', 'asarSha256'];
@@ -33,6 +37,7 @@ export function validateEmptyProfileIntake(input) {
 export function parseEmptyProfileArguments(args) {
   if (!Array.isArray(args) || ![1, 3].includes(args.length) || !['--plan', '--execute'].includes(args[0])) fail('arguments');
   const execute = args[0] === '--execute';
+  if (execute && args[1] === '--confirm' && args[2] === CATALOG_CONFIRMATION) return { execute, catalog: true };
   if (execute ? args.length !== 3 || args[1] !== '--confirm' || args[2] !== EMPTY_PROFILE_CONFIRMATION : args.length !== 1) fail('confirmation');
   return { execute };
 }
@@ -92,14 +97,14 @@ async function sharingReady(active) {
   }
   fail('sharing_unavailable');
 }
-export async function runEmptyProfileSmoke({ intake, execute = false }) {
+export async function runEmptyProfileSmoke({ intake, execute = false, catalog = false }) {
   const proof = { schemaVersion: 'tibotattle-signed-macos-empty-profile-v1', status: 'failed',
     disposableAccountVerified: false, emptyProfileVerified: false, signedArtifactVerified: false,
     nativeIntroContinued: false, freshDefaultSharingObserved: false, settingsTabsInteractive: false,
     controlledRestart: false, defaultSharingPreserved: false, persistentOptOut: false,
     codexHomeAbsentThroughout: false, ownedProcessesStopped: false, nativeCleanQuitQualified: false,
     usageUploadQualified: false, credentialPersistenceQualified: false, failureStage: null };
-  let active, stage = 'intake';
+  let active, guard, stage = 'intake';
   try {
     const input = validateEmptyProfileIntake(intake);
     Object.assign(proof, { target: input.target, sourceRevision: input.sourceRevision, runnerRevision: input.runnerRevision,
@@ -111,6 +116,9 @@ export async function runEmptyProfileSmoke({ intake, execute = false }) {
       architecture: process.arch, nodeVersion: process.version, environment: process.env, account: userInfo() });
     if (process.env.GITHUB_SHA !== input.runnerRevision) fail('runner_revision');
     proof.disposableAccountVerified = true;
+    stage = 'catalog_publication';
+    const expected = catalog ? await expectedInstalledCatalog() : null;
+    if (catalog) proof.schemaVersion = 'tibotattle-signed-macos-empty-profile-v2';
     const appData = join(home, 'Library', 'Application Support');
     const profile = join(appData, 'TiboTattle'), codex = join(home, '.codex');
     const installed = join(home, 'Applications', 'TiboTattle.app');
@@ -159,17 +167,48 @@ export async function runEmptyProfileSmoke({ intake, execute = false }) {
     await absent(codex);
     await stopOwnedMacSharingApp(active); active = null;
     stage = 'opt_out_restart';
+    const offline = async check => {
+      guard = await activateMacOSCredentialPfGuard({ temporaryRoot: directory, runId: process.env.GITHUB_RUN_ID });
+      active = await launchVerifiedMacSharingApp(verified, environment, { networkMode: MACOS_PF_CREDENTIAL_MODE });
+      assertEmptyProfileSharing(await sharingReady(active), { optedOut: true });
+      await check(active.dashboard);
+      await guard.assertEffective();
+      await absent(codex);
+      await stopOwnedMacSharingApp(active); active = null;
+      await guard.close(); guard = null;
+    };
+    if (catalog) {
+      stage = 'catalog_cold_offline';
+      await offline(checkColdCatalog);
+      stage = 'catalog_online';
+    }
     active = await launchVerifiedMacSharingApp(verified, environment);
     assertEmptyProfileSharing(await sharingReady(active), { optedOut: true });
     await absent(codex);
     proof.persistentOptOut = true; proof.codexHomeAbsentThroughout = true;
+    const online = catalog ? await waitForInstalledCatalog(active.dashboard, expected) : null;
+    if (catalog) {
+      assertEmptyProfileSharing(await sharingReady(active), { optedOut: true });
+      await absent(codex);
+    }
     await stopOwnedMacSharingApp(active); active = null;
+    if (catalog) {
+      stage = 'catalog_saved';
+      await checkSavedCatalog(profile, expected);
+      stage = 'catalog_warm_offline';
+      await offline(dashboard => checkOfflineCatalog(dashboard, expected, online));
+      await checkSavedCatalog(profile, expected);
+      proof.catalog = { version: expected.version, manifestDigest: expected.digest, envelopeSha256: expected.sha256,
+        models: online.models.length, sharingDisabled: true, compiledOffline: true, fetchedAndConfirmed: true,
+        persistedOwnerOnly: true, restartedOffline: true, networkGuardsReleased: true };
+    }
     proof.ownedProcessesStopped = true; proof.status = 'passed';
   } catch (error) {
     proof.failureStage = error.emptyProfileStage ?? stage;
     if (error.ownedMacProcessesStopped === true) proof.ownedProcessesStopped = true;
   } finally {
     if (active) { try { proof.ownedProcessesStopped = await stopOwnedMacSharingApp(active); } catch { proof.ownedProcessesStopped = false; proof.status = 'failed'; } }
+    if (guard) { try { await guard.close(); } catch { proof.status = 'failed'; proof.failureStage = 'catalog_guard_cleanup'; } }
   }
   return proof;
 }
