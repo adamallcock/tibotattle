@@ -22,6 +22,20 @@ function safeErrorCode(value) {
     : "local_unified_companion_projection_worker_failed";
 }
 
+// The read catalog crosses into the worker as its transport only
+// (`{ payloadText, digest }`); a compiled-identity catalog crosses as nothing
+// at all, so a compiled request is exactly the request before catalogs. The
+// worker's reader restores and re-validates the transport.
+function catalogOption(value) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).sort().join("\0") !== "digest\0payloadText"
+      || typeof value.payloadText !== "string" || typeof value.digest !== "string") {
+    throw new TypeError("catalog must be a catalog transport or null");
+  }
+  return { catalog: { payloadText: value.payloadText, digest: value.digest } };
+}
+
 function validateOptions(options) {
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError("options must be an object");
@@ -29,12 +43,14 @@ function validateOptions(options) {
   if (typeof options.indexFile !== "string" || options.indexFile.length < 1) {
     throw new TypeError("indexFile must be a non-empty string");
   }
+  const catalog = catalogOption(options.catalog);
   if (options.operation === "work-usage") {
     if (typeof options.codexHome !== "string" || !Number.isSafeInteger(options.fromMs)
         || options.fromMs < 0 || !Number.isSafeInteger(options.toMs)
         || options.toMs < options.fromMs) throw new TypeError("invalid work usage interval");
     return { operation: "work-usage", indexFile: options.indexFile, codexHome: options.codexHome,
-      fromMs: options.fromMs, toMs: options.toMs, scope: options.scope, secretFile: options.secretFile };
+      fromMs: options.fromMs, toMs: options.toMs, scope: options.scope, secretFile: options.secretFile,
+      ...catalog };
   }
   if (options.includeWorkUsage === true && typeof options.codexHome !== "string") {
     throw new TypeError("codexHome must be a string");
@@ -55,6 +71,7 @@ function validateOptions(options) {
       : [],
     mode,
     ...(options.includeWorkUsage === true ? { includeWorkUsage: true, codexHome: options.codexHome, secretFile: options.secretFile } : {}),
+    ...catalog,
   };
 }
 

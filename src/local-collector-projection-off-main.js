@@ -46,11 +46,24 @@ function validateOptions(options) {
   if (!Array.isArray(declaredSpeedBaselines)) {
     throw new TypeError("collector projection declaredSpeedBaselines must be an array");
   }
+  // The read catalog crosses as its transport only; a compiled-identity
+  // catalog crosses as nothing, keeping the compiled worker input unchanged.
+  const catalog = options.catalog ?? null;
+  if (catalog !== null
+      && (typeof catalog !== "object" || Array.isArray(catalog)
+        || Object.keys(catalog).sort().join("\0") !== "digest\0payloadText"
+        || typeof catalog.payloadText !== "string"
+        || typeof catalog.digest !== "string")) {
+    throw new TypeError("collector projection catalog must be a catalog transport or null");
+  }
   return {
     stateFile: options.stateFile,
     nowMs: options.nowMs,
     summarizeUsageEvents,
     declaredSpeedBaselines,
+    ...(catalog === null
+      ? {}
+      : { catalog: { payloadText: catalog.payloadText, digest: catalog.digest } }),
   };
 }
 

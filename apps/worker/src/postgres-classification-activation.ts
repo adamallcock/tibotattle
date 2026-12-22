@@ -10,7 +10,8 @@ import { encodeTypedTelemetryId } from "./typed-telemetry-codec";
 import { telemetryV11LegacyProjection } from "./telemetry-v11-compatibility";
 import { telemetryV12AnalyticalProjection } from "./telemetry-v12-compatibility";
 import {
-  POSTGRES_CLASSIFICATION_CORRECTION_METHOD, preparePostgresClassificationCorrection, type PostgresClassificationFormat,
+  POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2, PostgresClassificationCorrectionError, preparePostgresClassificationCorrection,
+  type PostgresClassificationCorrection, type PostgresClassificationFormat, type PostgresClassificationStream,
 } from "./postgres-classification-correction";
 import { readPostgresClassificationRecords, readPostgresClassificationHeaderProofs } from "./postgres-classification-records";
 import { PAGE, HEX, fail, t, hex, number, readLinks, resolveLinks, type LinkRow } from "./postgres-classification-links";
@@ -27,6 +28,76 @@ export interface PostgresClassificationActivation {
   readonly manifestDigest: string;
   readonly days: readonly { readonly day: string; readonly manifestId: string; readonly manifestDigest?: string }[];
   readonly predecessorDays?: readonly { readonly day:string;readonly manifestId:string;readonly manifestDigest:string }[];
+  /**
+   * S-ORIGIN F4 intake: the Codex model ids (provider openai_codex) of the
+   * pinned catalog manifest, read from the origin binding's snapshot by the
+   * host. A classification-correction-v2 link is written only where v1
+   * refuses, v2 proves, and the comparable after-model is "unknown" or in
+   * this set. Absent or empty (compiled, faulted or unread binding) the
+   * activation behaves exactly as v1 alone: every v1 refusal still refuses.
+   */
+  readonly catalogedCodexModelIds?: ReadonlySet<string>;
+}
+
+/**
+ * The host adapter the v1.1 and v1.2 domains take (S-ORIGIN F4 intake). The
+ * host (S12b) reads the origin catalog binding's snapshot: the bound pinned
+ * manifest's Codex ids, otherwise an empty set. Two origin instances may
+ * answer differently for one refresh interval; either answer is valid,
+ * because a refusal is retried.
+ */
+export interface PostgresClassificationCatalog {
+  catalogedCodexModelIds(): ReadonlySet<string>;
+}
+
+/** A domain factory's optional adapter, refused at composition when malformed. */
+export function postgresClassificationCatalogOption(value: unknown): PostgresClassificationCatalog | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object"
+      || typeof (value as { catalogedCodexModelIds?: unknown }).catalogedCodexModelIds !== "function") {
+    throw new TypeError("POSTGRES_CLASSIFICATION_CATALOG_INVALID");
+  }
+  return value as PostgresClassificationCatalog;
+}
+
+const NO_CATALOGED_CODEX_MODEL_IDS: ReadonlySet<string> = Object.freeze(new Set<string>());
+
+/** The closed shape a host's catalog adapter must hand the activation. */
+function catalogedCodexModelIds(input: PostgresClassificationActivation): ReadonlySet<string> {
+  const value = input.catalogedCodexModelIds;
+  if (value === undefined) return NO_CATALOGED_CODEX_MODEL_IDS;
+  if (!(value instanceof Set) || [...value].some(id => typeof id !== "string")) {
+    throw new TypeError("POSTGRES_CLASSIFICATION_CATALOG_INVALID");
+  }
+  return value;
+}
+
+/**
+ * v1 first; where v1 refuses, v2 under the intake rule; otherwise the v1
+ * refusal stands (409 at both domains, retried by the client). Readers
+ * re-prove a stored link with its own method only (postgres-classification-links.ts).
+ */
+async function prepareAdmittedCorrection(input: {
+  readonly beforeFormat: PostgresClassificationFormat; readonly afterFormat: PostgresClassificationFormat;
+  readonly stream: PostgresClassificationStream; readonly beforeRecordJson: string; readonly afterRecordJson: string;
+  readonly beforeParserVersion?: string | null; readonly afterParserVersion?: string | null;
+}, cataloged: ReadonlySet<string>): Promise<PostgresClassificationCorrection | null> {
+  try {
+    return await preparePostgresClassificationCorrection(input);
+  } catch (refusal) {
+    if (!(refusal instanceof PostgresClassificationCorrectionError) || cataloged.size === 0) throw refusal;
+    let proof: PostgresClassificationCorrection | null;
+    try {
+      proof = await preparePostgresClassificationCorrection({ ...input, method: POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2 });
+    } catch (error) {
+      if (error instanceof PostgresClassificationCorrectionError) throw refusal;
+      throw error;
+    }
+    const modelId = proof?.comparableAfter.modelId ?? null;
+    if (!proof || proof.methodVersion !== POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2
+        || modelId === null || (modelId !== "unknown" && !cataloged.has(modelId))) throw refusal;
+    return proof;
+  }
 }
 
 function candidateSql(s: string, format: 11 | 12): string {
@@ -409,10 +480,17 @@ class ClassificationWork {
  * can become visible if any later closure, head CAS or journal write refuses. */
 export async function preparePostgresClassificationActivation(client: PostgresClient, s: string,
   input: PostgresClassificationActivation): Promise<void> {
+  const cataloged=catalogedCodexModelIds(input);
   // A READY predecessor is an additional bound source, never a substitute
   // for corrupt accepted-head evidence. Recheck that head in this same CAS tx.
   for(const format of [11,12] as const){
     const prefix=format===11?"telemetry_v11":"telemetry_v12";
+    // The two bridge backfills skip locked domain heads. Hold both in
+    // format order before reading the owner journal in a later statement,
+    // so even a backfill that was already committing is visible there.
+    await client.query(
+      `SELECT 1 FROM ${t(s,`${prefix}_domain_heads`)} WHERE participant_id=$1 FOR UPDATE`,
+      [input.participantId]);
     const expected=format===11
       ? `bound_days AS MATERIALIZED (SELECT domain.id AS generation_id,entry.day,entry."manifestId",entry."manifestDigest"
           FROM ${t(s,`${prefix}_domain_heads`)} head JOIN ${t(s,`${prefix}_domains`)} domain ON domain.id=head.generation_id
@@ -433,11 +511,15 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
       [input.participantId])).rows;
     if(corrupt.length) fail();
   }
+  // The PostgreSQL owner journal records every live bridge, including
+  // owners first enrolled after transfer. Bind a correction to the active
+  // head before this activation publishes its own journal event.
   const ownership=(await client.query<{owner_digest:string;revision:string;authority_epoch:string}>(
     `SELECT link.owner_digest,owner.revision::text,owner.authority_epoch::text
        FROM ${t(s,"storage_v11_owner_links")} link
        JOIN ${t(s,"storage_source_state")} state ON state.singleton=1
-       JOIN ${t(s,"analytics_owner_state")} owner ON owner.source_id=state.source_id AND owner.owner_digest=link.owner_digest
+       JOIN ${t(s,"participants")} participant ON participant.id=link.participant_id AND participant.state='active'
+       JOIN ${t(s,"storage_owner_revisions")} owner ON owner.source_id=state.source_id AND owner.owner_digest=link.owner_digest
       WHERE link.participant_id=$1 AND link.state='active' AND owner.state='active'`,[input.participantId])).rows;
   // An ordinary owner without a journal bridge may still take the exact path.
   // A differing classification can never invent an owner link.
@@ -452,10 +534,13 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
   const sets=new ClassificationWork(client,s,input);
   // Every pair joins a candidate row, so an empty candidate proves both pair
   // sets empty without reading history, as the per-page joins did. A
-  // cross-format re-key refuses before any pair work, so it fails fast.
+  // cross-format re-key refuses before any pair work, so it fails fast. The
+  // guard never reads the catalog and runs before the v2 intake rule sees a
+  // pair, so a pinned catalog cannot admit a re-key as a relabel; a relabel
+  // keeps its occurrence and is no twin.
   if(await sets.candidate()>0){
     if(await sets.rekeyed()) fail();
-    await prepareClassificationPairs(client,s,input,owner,sets);
+    await prepareClassificationPairs(client,s,input,owner,sets,cataloged);
   }
   await assertSessionClassificationClosure(client,s,input,sets);
   await sets.drop();
@@ -463,7 +548,8 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
 }
 
 async function prepareClassificationPairs(client: PostgresClient, s: string, input: PostgresClassificationActivation,
-  owner: {owner_digest:string;revision:string;authority_epoch:string}|null, sets: ClassificationWork): Promise<void> {
+  owner: {owner_digest:string;revision:string;authority_epoch:string}|null, sets: ClassificationWork,
+  cataloged: ReadonlySet<string>): Promise<void> {
   for(const beforeFormat of [10,11,12] as const){
     if(beforeFormat>input.format) continue;
     let foreignOldCursor="0",foreignNewCursor="0";
@@ -514,9 +600,9 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
         const oldHeader=priorProofByRecord.get(`${actualBeforeFormat}:${oldRecord.recordId}`)
           ?? (await readPostgresClassificationHeaderProofs(client,s,[oldRecord],input.participantId,input.deviceId)).get(`${actualBeforeFormat}:${oldRecord.recordId}`)!;
         const newHeader=afterHeaders.get(`${input.format}:${newRecord.recordId}`)!;
-        const proof=await preparePostgresClassificationCorrection({beforeFormat:actualBeforeFormat,afterFormat:input.format,stream:oldRecord.stream,
+        const proof=await prepareAdmittedCorrection({beforeFormat:actualBeforeFormat,afterFormat:input.format,stream:oldRecord.stream,
           beforeParserVersion:oldHeader.parserVersion,afterParserVersion:newHeader.parserVersion,
-          beforeRecordJson:oldRecord.recordJson,afterRecordJson:newRecord.recordJson});
+          beforeRecordJson:oldRecord.recordJson,afterRecordJson:newRecord.recordJson},cataloged);
         if(!proof){
           let candidateJson=newRecord.recordJson;
           if(actualBeforeFormat<12&&input.format===12) candidateJson=telemetryV12AnalyticalProjection(oldRecord.stream,JSON.parse(candidateJson) as TelemetryV12Record);
@@ -524,7 +610,7 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
           if(candidateJson!==oldRecord.recordJson) fail();
           continue;
         }
-        const tuple=[POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
+        const tuple=[proof.methodVersion,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
           oldRecord.stream,oldRecord.occurrenceId,oldRecord.observedAtMs,actualBeforeFormat,input.format,
           oldRecord.sourceNamespace,newRecord.sourceNamespace,oldRecord.chunkId,newRecord.chunkId,
           oldRecord.manifestId,newRecord.manifestId,oldHeader.chunkDigest,newHeader.chunkDigest,oldHeader.manifestDigest,newHeader.manifestDigest,
@@ -540,7 +626,7 @@ async function prepareClassificationPairs(client: PostgresClient, s: string, inp
           VALUES ($1,$2,$3,$4,decode($5,'hex'),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
             decode($25,'hex'),decode($26,'hex'),decode($27,'hex'),decode($28,'hex'),$29,$30,$31,$32,$33,$34,$35,clock_timestamp())
           ON CONFLICT (participant_id,device_id,stream,occurrence_id,before_format,before_namespace,before_digest) DO NOTHING RETURNING link_digest`,
-          [POSTGRES_CLASSIFICATION_CORRECTION_METHOD,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
+          [proof.methodVersion,proof.kind,input.participantId,input.deviceId,owner.owner_digest,
             owner.revision,owner.authority_epoch,oldRecord.stream,encodeTypedTelemetryId(oldRecord.occurrenceId),oldRecord.observedAtMs,
             actualBeforeFormat,input.format,oldRecord.recordId,newRecord.recordId,oldRecord.sourceNamespace,newRecord.sourceNamespace,
             oldRecord.chunkId,newRecord.chunkId,oldRecord.manifestId,newRecord.manifestId,oldHeader.chunkDigest,newHeader.chunkDigest,

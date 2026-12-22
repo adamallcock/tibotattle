@@ -6,7 +6,7 @@ import { dirname, relative, resolve, extname, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build as esbuild } from 'esbuild';
 import { analyticsPricerBundleOptions } from '../cloud-run/analytics-kernel-closure.mjs';
-import { cloudRunBuildPlugins } from '../cloud-run/node-host-build.mjs';
+import { analyticsKernelBuildPlugins } from '../cloud-run/node-host-build.mjs';
 import { assertAnalyticsFastPricerBinding, FAST_PRICER_BINDING_POLICY } from '../cloud-run/analytics-fast-pricer-binding.mjs';
 import { assertTelemetryByteBoundsBinding, TELEMETRY_BYTE_BOUNDS_POLICY, telemetryByteBoundsSource } from '../cloud-run/telemetry-byte-bounds-binding.mjs';
 
@@ -38,7 +38,7 @@ const builtins = new Set(builtinModules.map((name) => name.replace(/^node:/u, ''
 export async function deriveAnalyticsV2PreparedDayClass({ build = esbuild, read = readFile } = {}) {
   const options = analyticsPricerBundleOptions({ vendorRoot: VENDOR, cwd: WORKER, pure: false,
     options: { platform: 'node', target: 'node22', mainFields: ['module', 'main'], logLevel: 'silent',
-      plugins: cloudRunBuildPlugins(WORKER, { read }) } });
+      plugins: analyticsKernelBuildPlugins(WORKER, { read }) } });
   options.stdin = { contents: ENTRY_TEXT, sourcefile: ENTRY, resolveDir: WORKER, loader: 'js' };
   options.plugins.push({ name: 'offline-producer-source', setup(pass) {
     pass.onLoad({ filter: /\.(?:[cm]?js|ts|json)$/ }, async ({ path }) => ({

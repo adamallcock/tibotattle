@@ -21,6 +21,7 @@
  * LEDGER_ setting with LEDGER_CONFIGURATION_RETIRED.
  */
 
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,9 +31,11 @@ import {
   isRuntimeGrantError,
 } from "../cloud-run/postgres-runtime-grants.mjs";
 import {
-  applyPostgresMigrations,
+  applyCurrentPostgresMigrations,
   buildPostgresMigrationManifest,
+  readPostgresMigrations,
 } from "./postgres-migrations.mjs";
+import { CATALOG_MIGRATION_HISTORY_TABLE } from "../cloud-run/postgres-runtime-grants.mjs";
 
 const { Pool } = pg;
 /** The shared grant policy reports this job's codes without a family prefix. */
@@ -158,6 +161,7 @@ export function databaseConfig(env = process.env) {
 function migrationSummary(roleResult, manifest) {
   const entries = manifest.roles[roleResult.role] ?? [];
   const latest = entries.at(-1);
+  const catalogLatest = manifest.catalog.at(-1);
   return Object.freeze({
     applied: roleResult.applied,
     expected: entries.length,
@@ -169,6 +173,14 @@ function migrationSummary(roleResult, manifest) {
         sha256: latest.sha256,
       }),
     manifestSha256: manifest.sha256,
+    catalog: Object.freeze({
+      applied: roleResult.catalog.applied,
+      expected: manifest.catalog.length,
+      latest: catalogLatest === undefined ? null : Object.freeze({
+        version: catalogLatest.version, name: catalogLatest.name, sha256: catalogLatest.sha256,
+      }),
+      manifestSha256: manifest.catalogSha256,
+    }),
   });
 }
 
@@ -222,31 +234,28 @@ async function createIamPool(connector, database, user, { max } = {}) {
 
 async function readMigrationMetadata(pool, database, manifest) {
   const schema = quoteIdentifier(database.schema);
-  let result;
-  try {
-    result = await pool.query(
-      `SELECT version, name, checksum_sha256
-         FROM ${schema}.${quoteIdentifier(HISTORY_TABLE)}
-        ORDER BY version`,
-    );
-  } catch {
-    fail(`${database.role.toUpperCase()}_MIGRATION_METADATA_UNAVAILABLE`);
-  }
-  const expected = manifest.roles[database.role] ?? [];
-  if (!Array.isArray(result.rows) || result.rows.length !== expected.length) {
-    fail(`${database.role.toUpperCase()}_MIGRATION_METADATA_MISMATCH`);
-  }
-  for (let index = 0; index < expected.length; index += 1) {
-    const actual = result.rows[index];
-    const wanted = expected[index];
-    if (actual?.version !== wanted.version
-        || actual?.name !== wanted.name
-        || actual?.checksum_sha256 !== wanted.sha256) {
+  const verify = async (table, expected) => {
+    if (!Array.isArray(expected) || expected.length === 0) {
       fail(`${database.role.toUpperCase()}_MIGRATION_METADATA_MISMATCH`);
     }
-  }
+    let result;
+    try {
+      result = await pool.query(`SELECT version, name, checksum_sha256
+        FROM ${schema}.${quoteIdentifier(table)} ORDER BY version`);
+    } catch {
+      fail(`${database.role.toUpperCase()}_MIGRATION_METADATA_UNAVAILABLE`);
+    }
+    if (!Array.isArray(result?.rows) || result.rows.length !== expected.length
+        || expected.some((wanted, index) => result.rows[index]?.version !== wanted.version
+          || result.rows[index]?.name !== wanted.name || result.rows[index]?.checksum_sha256 !== wanted.sha256)) {
+      fail(`${database.role.toUpperCase()}_MIGRATION_METADATA_MISMATCH`);
+    }
+  };
+  const expected = manifest.roles[database.role];
+  await verify(HISTORY_TABLE, expected);
+  await verify(CATALOG_MIGRATION_HISTORY_TABLE, manifest.catalog);
   return Object.freeze({
-    applied: result.rows.length,
+    applied: expected.length,
     expected: expected.length,
     latest: expected.at(-1) === undefined
       ? null
@@ -256,6 +265,15 @@ async function readMigrationMetadata(pool, database, manifest) {
         sha256: expected.at(-1).sha256,
       }),
     manifestSha256: manifest.sha256,
+    catalog: Object.freeze({
+      applied: manifest.catalog.length,
+      expected: manifest.catalog.length,
+      latest: Object.freeze({
+        version: manifest.catalog.at(-1).version, name: manifest.catalog.at(-1).name,
+        sha256: manifest.catalog.at(-1).sha256,
+      }),
+      manifestSha256: manifest.catalogSha256,
+    }),
   });
 }
 
@@ -279,14 +297,26 @@ async function readPrivilegeMetadata(pool, database, runtimeRole) {
          has_table_privilege($1, $4, 'SELECT') AS history_select,
          has_table_privilege($1, $4, 'INSERT') AS history_insert,
          has_table_privilege($1, $4, 'UPDATE') AS history_update,
-         has_table_privilege($1, $4, 'DELETE') AS history_delete`,
-      [runtimeRole, schema, dataRelation, historyRelation],
+         has_table_privilege($1, $4, 'DELETE') AS history_delete,
+         has_table_privilege($1, $4, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN') AS history_extra,
+         NOT has_any_column_privilege($1, $4, 'INSERT,UPDATE,REFERENCES') AS history_columns_closed,
+         to_regclass($5) IS NOT NULL AS catalog_history_exists,
+         has_table_privilege($1, $5, 'SELECT') AS catalog_history_select,
+         has_table_privilege($1, $5, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN') AS catalog_history_write,
+         NOT has_any_column_privilege($1, $5, 'INSERT,UPDATE,REFERENCES') AS catalog_history_columns_closed`,
+      [runtimeRole, schema, dataRelation, historyRelation, `${schema}.${CATALOG_MIGRATION_HISTORY_TABLE}`],
     );
   } catch {
     fail(`${database.role.toUpperCase()}_PRIVILEGE_METADATA_UNAVAILABLE`);
   }
-  const row = result.rows[0];
-  if (row?.schema_exists !== true || row?.data_table_exists !== true) {
+  const row = result?.rows?.[0];
+  const fields = ["schema_exists", "data_table_exists", "schema_usage", "schema_create",
+    "data_select", "data_insert", "data_update", "data_delete", "history_select", "history_insert",
+    "history_update", "history_delete", "history_extra", "history_columns_closed", "catalog_history_exists",
+    "catalog_history_select", "catalog_history_write", "catalog_history_columns_closed"];
+  if (!Array.isArray(result?.rows) || result.rows.length !== 1
+      || fields.some((field) => typeof row?.[field] !== "boolean")
+      || row.schema_exists !== true || row.data_table_exists !== true || row.catalog_history_exists !== true) {
     fail(`${database.role.toUpperCase()}_SCHEMA_UNAVAILABLE`);
   }
   return Object.freeze({
@@ -305,6 +335,13 @@ async function readPrivilegeMetadata(pool, database, runtimeRole) {
       insert: row.history_insert === true,
       update: row.history_update === true,
       delete: row.history_delete === true,
+      extra: row.history_extra === true,
+      columnsClosed: row.history_columns_closed === true,
+    }),
+    catalogMigrationTable: Object.freeze({
+      select: row.catalog_history_select === true,
+      write: row.catalog_history_write === true,
+      columnsClosed: row.catalog_history_columns_closed === true,
     }),
   });
 }
@@ -384,9 +421,7 @@ async function probeRuntimeDml(pool, database) {
   }
 }
 
-async function checkRuntimePool(pool, database, runtimeRole, manifest) {
-  const metadata = await readMigrationMetadata(pool, database, manifest);
-  const privileges = await readPrivilegeMetadata(pool, database, runtimeRole);
+function assertRuntimePrivileges(privileges, database) {
   if (!privileges.schemaUsage
       || privileges.schemaCreate
       || !privileges.dataTable.select
@@ -396,9 +431,20 @@ async function checkRuntimePool(pool, database, runtimeRole, manifest) {
       || !privileges.migrationTable.select
       || privileges.migrationTable.insert
       || privileges.migrationTable.update
-      || privileges.migrationTable.delete) {
+      || privileges.migrationTable.delete
+      || privileges.migrationTable.extra
+      || !privileges.migrationTable.columnsClosed
+      || !privileges.catalogMigrationTable.select
+      || privileges.catalogMigrationTable.write
+      || !privileges.catalogMigrationTable.columnsClosed) {
     fail(`${database.role.toUpperCase()}_RUNTIME_PRIVILEGES_INVALID`);
   }
+}
+
+async function checkRuntimePool(pool, database, runtimeRole, manifest) {
+  const metadata = await readMigrationMetadata(pool, database, manifest);
+  const privileges = await readPrivilegeMetadata(pool, database, runtimeRole);
+  assertRuntimePrivileges(privileges, database);
   const dmlProbe = await probeRuntimeDml(pool, database);
   const ddlAllowed = await proveRuntimeCannotCreateTables(pool, database);
   if (!dmlProbe || ddlAllowed) fail(`${database.role.toUpperCase()}_RUNTIME_PRIVILEGE_PROBE_FAILED`);
@@ -414,21 +460,10 @@ async function checkRuntimePool(pool, database, runtimeRole, manifest) {
   });
 }
 
-async function inspectRuntimePrivileges(pool, database, runtimeRole, manifest) {
+export async function inspectRuntimePrivileges(pool, database, runtimeRole, manifest) {
   const metadata = await readMigrationMetadata(pool, database, manifest);
   const privileges = await readPrivilegeMetadata(pool, database, runtimeRole);
-  if (!privileges.schemaUsage
-      || privileges.schemaCreate
-      || !privileges.dataTable.select
-      || !privileges.dataTable.insert
-      || !privileges.dataTable.update
-      || !privileges.dataTable.delete
-      || !privileges.migrationTable.select
-      || privileges.migrationTable.insert
-      || privileges.migrationTable.update
-      || privileges.migrationTable.delete) {
-    fail(`${database.role.toUpperCase()}_RUNTIME_PRIVILEGES_INVALID`);
-  }
+  assertRuntimePrivileges(privileges, database);
   return Object.freeze({
     database: database.database,
     schema: database.schema,
@@ -510,9 +545,19 @@ export async function grantRuntimePrivileges(migratorPool, database, runtimeRole
   }
 }
 
+export async function readQualificationManifest() {
+  const primaryManifest = await buildPostgresMigrationManifest({ rootDirectory: MIGRATION_ROOT });
+  const catalog = await readPostgresMigrations({ role: "primary", series: "catalog", rootDirectory: MIGRATION_ROOT });
+  // Match the canonical key ordering of the production migration receipt.
+  const catalogSha256 = createHash("sha256").update(JSON.stringify(
+    catalog.map(({ version, name, sha256 }) => ({ name, sha256, version })),
+  )).digest("hex");
+  return Object.freeze({ ...primaryManifest, catalog, catalogSha256 });
+}
+
 async function run(command) {
   const databases = databaseConfig();
-  const manifest = await buildPostgresMigrationManifest({ rootDirectory: MIGRATION_ROOT });
+  const manifest = await readQualificationManifest();
   const digest = await sourceContentDigest();
   const { Connector } = await import("@google-cloud/cloud-sql-connector");
   const connector = new Connector();
@@ -559,7 +604,7 @@ async function run(command) {
     );
     pools.push(primaryMigratorPool);
     await ensureSchema(primaryMigratorPool, databases.primary, migratorRole);
-    const primaryResult = await applyPostgresMigrations({
+    const primaryResult = await applyCurrentPostgresMigrations({
       role: "primary",
       schema: databases.primary.schema,
       pool: primaryMigratorPool,

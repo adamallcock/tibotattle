@@ -6,6 +6,21 @@
  * retry, schema migration, HTTP endpoint, or credential override. Production
  * uses the refresh Job's closed environment, IAM connection and real clock.
  * Literal TypeScript imports are bundled into dist/analytics-reprice.mjs.
+ *
+ * Catalog (S-BIND §7.3): the Job prices with one catalog, bound before any
+ * kernel module evaluates, in the refresh Job's order: configuration;
+ * catalog-modules (the package-free catalog modules and the bundled kernel's
+ * registry entry, refused before any connection; the binding request through
+ * the refresh entry's one literal import); connection; catalog (the D2
+ * selection under the pin with the code-pinned keys of the target's channel;
+ * a version-2 selection binds only with this image's `reprice` capability,
+ * else ANALYTICS_V2_CATALOG_BINDING_UNAVAILABLE); modules; the stamp
+ * (analyticsV2RunStamp at the bound version, its write guard proven against
+ * the binder's stamp facts); plan or execute (the execute's write guard
+ * re-proves the pin inside its READ COMMITTED transaction; a pin that moves
+ * between plan and execute changes the plan target); the receipt, whose
+ * `catalog` key states the selection bound. A run that injects
+ * `catalogModules` (the sources unbundled) binds the compiled catalog only.
  */
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +29,12 @@ import pg from "pg";
 import { closeCloudSqlResources, createIamPool } from "./cloud-sql.mjs";
 import {
   analyticsRefreshProductionTargetRequested, analyticsRefreshRunStamp,
-  analyticsRefreshTestClockAllowed, resolveAnalyticsRefreshDatabase,
+  analyticsRefreshTestClockAllowed, resolveAnalyticsCatalogRequest, resolveAnalyticsRefreshDatabase,
 } from "./analytics-refresh.mjs";
+import {
+  ANALYTICS_CATALOG_REFUSAL_CODES, analyticsCatalogBinding, analyticsCatalogReceipt, bootstrapAnalyticsCatalog,
+  resolveAnalyticsCatalogModules,
+} from "./analytics-refresh-catalog.mjs";
 
 export const ANALYTICS_REPRICE_ENTRY = "analytics-reprice";
 export const ANALYTICS_REPRICE_RECEIPT_VERSION = "analytics-reprice-receipt-v1";
@@ -42,7 +61,8 @@ const FLAGS = new Set(["mode", "from-day", "through-day", "max-days", "max-membe
 const SHA = /^[0-9a-f]{64}$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const TOKEN = /^[A-Za-z0-9._:-]{1,64}$/u;
-const PHASES = new Set(["configuration", "modules", "connection", "plan", "execute", "receipt", "cleanup"]);
+const PHASES = new Set(["configuration", "catalog-modules", "connection", "catalog", "modules", "plan", "execute",
+  "receipt", "cleanup"]);
 const SAFE_CODES = new Set([
   "ANALYTICS_V2_REPRICE_ARGUMENT_INVALID", "ANALYTICS_V2_REPRICE_ARGUMENT_FORBIDDEN",
   "ANALYTICS_V2_REPRICE_INVALID", "ANALYTICS_V2_REPRICE_LIMIT", "ANALYTICS_V2_REPRICE_PLAN_CHANGED",
@@ -56,6 +76,14 @@ const SAFE_CODES = new Set([
   "ANALYTICS_V2_REFRESH_DATABASE_UNCONFIGURED", "ANALYTICS_V2_TEST_CLOCK_FORBIDDEN",
   "CLOUD_SQL_CONNECTOR_OPTIONS_FAILED", "CLOUD_SQL_CONNECTOR_CLOSE_FAILED",
   "POSTGRES_CONNECTION_FAILED", "POSTGRES_POOL_CLOSE_FAILED",
+  // S-PRICE: the write-identity refusals the execute passes through (store-run.ts
+  // ANALYTICS_V2_WRITE_IDENTITY_CODES; the catalog write guard's among them).
+  "ANALYTICS_V2_PRICE_IDENTITY_MISMATCH", "ANALYTICS_V2_MANIFEST_PRICES_CONFLICT",
+  "ANALYTICS_V2_PRICE_IDENTITY_SCHEMA_UNAVAILABLE", "ANALYTICS_V2_CATALOG_PIN_MOVED",
+  "ANALYTICS_V2_CATALOG_STORE_TAMPERED", "ANALYTICS_V2_CATALOG_STORE_UNAVAILABLE",
+  // S-BIND: every refusal of the catalog steps (the bootstrap's store map, the
+  // binding request's and the binder's codes; analytics-refresh-catalog.mjs).
+  ...ANALYTICS_CATALOG_REFUSAL_CODES,
 ]);
 function fail(code, usage = false) { throw Object.assign(new Error(code), { code, usage }); }
 function closed(value, keys) {
@@ -114,8 +142,14 @@ export function parseAnalyticsRepriceArguments(argv, env = {}) {
   return Object.freeze({ help: false, mode, schema, bounds, runId, expectedPlanSha256, nowMs });
 }
 function figures(value, keys) { return closed(value, keys) && keys.every(key => count(value[key])); }
-/** Reject unexpected fields rather than printing a domain/driver object wholesale. */
-export function validateAnalyticsRepriceResult(result, { mode, bounds, stamp, pricingMethodVersion, expectedPlanSha256 }) {
+/**
+ * Reject unexpected fields rather than printing a domain/driver object
+ * wholesale. A plan's target is the stamp's identity priced with this
+ * process's registry (`processRegistrySha256`, recomputed from the cards it
+ * prices with); under manifest version 1 that is also the kernel entry's.
+ */
+export function validateAnalyticsRepriceResult(result, { mode, bounds, stamp, pricingMethodVersion, processRegistrySha256,
+  expectedPlanSha256 }) {
   let valid;
   if (mode === "plan") {
     const keys = ["heads", "members", "inputBytes"];
@@ -127,7 +161,9 @@ export function validateAnalyticsRepriceResult(result, { mode, bounds, stamp, pr
       && result.counts.inputBytes <= bounds.maxInputBytes
       && closed(result.target, ["kernelId", "manifestVersion", "registrySha256", "pricingMethodVersion"])
       && result.target.kernelId === stamp.kernel.kernelId && result.target.manifestVersion === stamp.manifestVersion
-      && result.target.registrySha256 === stamp.kernel.priceRegistrySha256
+      && typeof processRegistrySha256 === "string" && SHA.test(processRegistrySha256)
+      && result.target.registrySha256 === processRegistrySha256
+      && (stamp.manifestVersion !== 1 || result.target.registrySha256 === stamp.kernel.priceRegistrySha256)
       && result.target.pricingMethodVersion === pricingMethodVersion;
   } else {
     valid = closed(result, ["schema", "status", "planSha256", "counts", "refusals", "replayed"])
@@ -172,8 +208,26 @@ export async function runAnalyticsReprice({ argv = process.argv.slice(2), env = 
   let phase = "configuration", pool, connector, failure, receipt;
   try {
     const database = await resolveAnalyticsRefreshDatabase(env, { schema: parsed.schema });
+    const target = database.target ?? null;
     const nowMs = parsed.nowMs ?? (dependencies.wallClock ?? Date.now)();
     if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isFinite(new Date(nowMs).getTime())) fail("ANALYTICS_V2_REPRICE_INVALID");
+    // S-BIND: the catalog modules, the kernel (an unregistered one is refused
+    // before any connection) and the binding request, none of which evaluates
+    // a kernel data module.
+    phase = "catalog-modules";
+    const catalogModules = await resolveAnalyticsCatalogModules(dependencies.catalogModules);
+    catalogModules.resolveBundledCatalogKernel(dependencies.kernelIdentity);
+    const catalogBinding = analyticsCatalogBinding(await resolveAnalyticsCatalogRequest(dependencies), "reprice");
+    // A local harness's synthetic keys (no target, local database only; refused otherwise).
+    const trustedKeys = await catalogBinding.readAnalyticsV2CatalogTestTrustedKeys({ env, databaseKind: database.kind,
+      target, pinnedKeys: catalogModules.catalogTrustedKeys(catalogModules.catalogKeyChannelForTarget(target)) });
+    phase = "connection";
+    if (database.kind === "cloud-sql") connector = (dependencies.createConnector ?? (() => new Connector()))();
+    pool = await (dependencies.createPool ?? defaultCreatePool)(database, { connector });
+    // The D2 selection under the pin, bound before any kernel module evaluates.
+    phase = "catalog";
+    const catalog = await bootstrapAnalyticsCatalog({ pool, schema: parsed.schema, nowMs, target, catalogModules,
+      bindCatalog: catalogBinding.binder.bindCatalog, trustedKeys });
     phase = "modules";
     const { reprice, contract, store } = dependencies.modules ?? await loadAnalyticsRepriceModules();
     if (typeof reprice?.planAnalyticsV2Reprice !== "function" || typeof reprice?.executeAnalyticsV2Reprice !== "function"
@@ -183,22 +237,26 @@ export async function runAnalyticsReprice({ argv = process.argv.slice(2), env = 
       fail("ANALYTICS_V2_REPRICE_MODULES_UNAVAILABLE");
     }
     const bounds = contract.validAnalyticsV2RepriceBounds(parsed.bounds);
-    const stamp = analyticsRefreshRunStamp(store, dependencies.kernelIdentity);
+    // S-PRICE: the bound catalog is the write guard; the stamp prices at its version.
+    const catalogGuard = catalogBinding.guardFor(catalog.selection);
+    const stamp = analyticsRefreshRunStamp(store, dependencies.kernelIdentity, catalogGuard);
     const pricingMethodVersion = store.analyticsV2BundledPricer?.().pricingMethodVersion;
     if (typeof pricingMethodVersion !== "string" || !TOKEN.test(pricingMethodVersion)) fail("ANALYTICS_V2_REPRICE_MODULES_UNAVAILABLE");
-    phase = "connection";
-    if (database.kind === "cloud-sql") connector = (dependencies.createConnector ?? (() => new Connector()))();
-    pool = await (dependencies.createPool ?? defaultCreatePool)(database, { connector });
+    const processRegistrySha256 = typeof store.analyticsV2ProcessPriceRegistry === "function"
+      ? (await store.analyticsV2ProcessPriceRegistry())?.registrySha256 : undefined;
+    if (typeof processRegistrySha256 !== "string" || !SHA.test(processRegistrySha256)) fail("ANALYTICS_V2_REPRICE_MODULES_UNAVAILABLE");
     phase = parsed.mode;
-    const options = { schema: parsed.schema, bounds, stamp };
+    const options = { schema: parsed.schema, bounds, stamp, catalogGuard };
     const result = parsed.mode === "plan" ? await reprice.planAnalyticsV2Reprice(pool, options)
       : await reprice.executeAnalyticsV2Reprice(pool, { ...options, runId: parsed.runId,
         expectedPlanSha256: parsed.expectedPlanSha256, nowMs });
     phase = "receipt";
     receipt = { schemaVersion: ANALYTICS_REPRICE_RECEIPT_VERSION, status: "ok", mode: parsed.mode,
-      target: database.target ?? null, now: new Date(nowMs).toISOString(), clock: parsed.nowMs === null ? "wall" : "test",
+      target, now: new Date(nowMs).toISOString(), clock: parsed.nowMs === null ? "wall" : "test",
       kernel: { kernelId: stamp.kernel.kernelId, manifestVersion: stamp.manifestVersion },
-      result: validateAnalyticsRepriceResult(result, { ...parsed, bounds, stamp, pricingMethodVersion }) };
+      catalog: analyticsCatalogReceipt(catalog),
+      result: validateAnalyticsRepriceResult(result, { ...parsed, bounds, stamp, pricingMethodVersion,
+        processRegistrySha256 }) };
   } catch (error) { failure = Object.assign(new Error(safeCode(error)), { code: safeCode(error), phase }); }
   try { await (dependencies.closeResources ?? closeCloudSqlResources)({ pools: pool === undefined ? [] : [pool], connector }); }
   catch (error) { failure ??= Object.assign(new Error(safeCode(error)), { code: safeCode(error), phase: "cleanup" }); }

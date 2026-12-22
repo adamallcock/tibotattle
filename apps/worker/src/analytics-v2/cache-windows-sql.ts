@@ -25,6 +25,11 @@
  *
  * Output carries counts and contributor shares only. Owner digests are read to
  * count contributors and never leave this module.
+ *
+ * Public names (S-ORIGIN F8): the by-model cut ranks catalogued models only
+ * (the origin catalog binding's public model names, the compiled catalog's
+ * by default). An excluded model still counts in the pooled bands, and its
+ * evidence sets the window's existing `modelsTruncated` flag.
  */
 import {
   CACHE_RETENTION_METHOD,
@@ -43,6 +48,7 @@ import {
 import { CACHE_RETENTION_BAND_IDS } from "../../vendor/analytics-d43c8f92/apps/worker/src/cache-retention-values";
 import { quotePostgresIdentifier, type PostgresClient } from "../postgres-client";
 import { ANALYTICS_V2_CACHE_BAND_COUNTERS, ANALYTICS_V2_TABLES } from "./contract";
+import { COMPILED_ORIGIN_PUBLIC_NAMES } from "./origin-catalog";
 
 const DAY_MS = 86_400_000;
 const DECIMAL_COUNT = /^(?:0|[1-9][0-9]{0,15})$/u;
@@ -167,23 +173,38 @@ export async function readAnalyticsV2CacheWindowRows(
  * does: null when no window has pooled evidence, otherwise every window pooled
  * and cut by model under the vendored method version. Throws when a stored row
  * fails the vendored counter validation, as production's read does.
+ *
+ * Only models in `publicModels` are ranked for the by-model cut (free slots
+ * fill with public models). A model outside it whose adjacencies sum above 0
+ * sets `modelsTruncated` (the key already exists, so its order is kept). A
+ * row the vendored cut skips anyway (no non-empty model) passes through. With
+ * every name public the output is the ungated output byte for byte.
  */
 export function composeAnalyticsV2CacheRetentionSeries(
   windows: readonly AnalyticsV2CacheWindowRows[],
+  publicModels: ReadonlySet<string> = COMPILED_ORIGIN_PUBLIC_NAMES.models,
 ): PublicCacheRetentionSeries | null {
   if (!Array.isArray(windows) || windows.length !== CACHE_RETENTION_WINDOWS.length) fail();
+  if (publicModels === null || typeof publicModels !== "object" || typeof publicModels.has !== "function") fail();
   const projected: PublicCacheRetentionWindow[] = [];
   let anyEvidence = false;
   for (const [index, span] of CACHE_RETENTION_WINDOWS.entries()) {
     const rows = windows[index];
     if (rows === undefined || rows.window !== span.id || rows.days !== span.days) fail();
     if (rows.pooled.length > 0) anyEvidence = true;
-    projected.push(publicCacheRetentionWindow({
+    let excludedAdjacencies = 0;
+    const modelRows = rows.modelRows.filter((row: CacheRetentionBandRow) => {
+      if (typeof row.model !== "string" || row.model.length === 0 || publicModels.has(row.model)) return true;
+      excludedAdjacencies += row.adjacencies;
+      return false;
+    });
+    const window = publicCacheRetentionWindow({
       window: span.id,
       days: span.days,
       pooled: mergeCacheRetentionBands(rows.pooled),
-      modelRows: rows.modelRows,
-    }));
+      modelRows,
+    });
+    projected.push(excludedAdjacencies > 0 && !window.modelsTruncated ? { ...window, modelsTruncated: true } : window);
   }
   if (!anyEvidence) return null;
   return {

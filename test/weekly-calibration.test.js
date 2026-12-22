@@ -411,6 +411,18 @@ test("weekly reset provenance preserves mixed historical card windows", () => {
   ]);
 });
 
+test("weekly reset provenance retains the longest signed catalog card ID", () => {
+  const priceCardId = "x".repeat(160);
+  const transitions = resetTransitions({ reset: 1_785_000_000 }).map((row) => ({
+    ...row,
+    priceCardIds: [priceCardId],
+    priceCardBreakdown: [{ priceCardId, events: 1, costUsd: "2" }],
+  }));
+  const report = analyzeWeeklyCalibration(dataset(transitions));
+  assert.deepEqual(report.resetValues[0].priceCardIds, [priceCardId]);
+  assert.deepEqual(report.resetValues[0].priceCardBreakdown, [{ priceCardId, events: 20, costUsd: "40" }]);
+});
+
 test("weekly calibration merges a sequential primary-to-secondary slot move into one reset", () => {
   const reset = 1_785_000_000;
   const transitions = resetTransitions({ reset, slot: "primary" }).map((row, index) => ({

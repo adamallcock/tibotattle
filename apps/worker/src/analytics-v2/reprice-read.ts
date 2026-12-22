@@ -1,8 +1,27 @@
-/** Bounded metadata planning and private saved-contribution reads for K-REPRICE. */
+/**
+ * Bounded metadata planning and private saved-contribution reads for
+ * K-REPRICE, and the equivalence reads that let a published head keep its
+ * non-current spend.
+ *
+ * S-PRICE (K-MANIFEST audit F2): the target is the stamp's price identity
+ * (kernel_id, manifest_version). Version 1 targets the kernel's compiled
+ * registry, which must be the one this process prices with. A manifest
+ * version m >= 2 targets this process's registry (the cards S-BIND bound),
+ * which must be stored manifest m's compat registry (read in SQL from its
+ * envelope) and the registry recomputed from the cards' bytes
+ * (price-identity.ts): a plan can never target a manifest this process does
+ * not price with. The store binds each recorded equivalence's registry to its
+ * identity in SQL (0079's triggers), and names the model catalog each
+ * identity bound (0081's analytics_v2_price_identity_catalogs; S-DELTA §6.4),
+ * so an equivalence is valid for (kernel, registry, pricing method, catalog
+ * core): readAnalyticsV2ServingEquivalences serves on exactly that, while the
+ * job keeps the exact-target readAnalyticsV2RepriceEquivalences.
+ */
 import type { PostgresClient } from "../postgres-client";
 import { canonicalJson } from "../canonical-json";
 import { sha256Hex } from "../crypto";
 import { createV11DailyProjectionValues } from "../../vendor/analytics-d43c8f92/entry";
+import { analyticsV2ProcessPriceRegistry } from "./price-identity";
 import { quotedSchema } from "./owners";
 import { analyticsV2ExclusionsSha256, analyticsV2ExcludedOn, type AnalyticsV2ExclusionRow } from "./exclusions";
 import type { AnalyticsV2RunStamp } from "./kernel";
@@ -35,11 +54,25 @@ export function validAnalyticsV2RepriceStoredReceipt(value: unknown, planSha256:
   return (counts.changed as number)+(counts.equivalent as number)+(counts.unchanged as number)+(counts.refused as number)
       === counts.planned && Object.values(refusals).reduce<number>((sum,n) => sum+(n as number),0) === counts.refused;
 }
+/**
+ * The identity a reprice prices to: the stamp's kernel and manifest version
+ * with the registry and pricing method this process's daily values declare.
+ * Version 1 also requires that registry to be the kernel entry's (unchanged);
+ * a manifest version m >= 2 carries the process registry, which the metadata
+ * read binds to stored manifest m's compat registry.
+ */
 export function analyticsV2RepriceTarget(stamp: AnalyticsV2RunStamp) {
   const identity = createV11DailyProjectionValues("2026-01-01");
-  if (stamp.kernel.priceRegistrySha256 !== identity.registrySha256) repriceFail("ANALYTICS_V2_REPRICE_INVALID");
+  if (stamp.manifestVersion === 1 && stamp.kernel.priceRegistrySha256 !== identity.registrySha256) {
+    repriceFail("ANALYTICS_V2_REPRICE_INVALID");
+  }
   return { kernelId: stamp.kernel.kernelId, manifestVersion: stamp.manifestVersion,
     registrySha256: identity.registrySha256, pricingMethodVersion: identity.pricingMethodVersion };
+}
+/** A reprice target as the metadata read uses it (the kernel and manifest only name it). */
+interface RepriceTarget {
+  readonly kernelId: number; readonly manifestVersion: number;
+  readonly registrySha256: string; readonly pricingMethodVersion: string;
 }
 export interface AnalyticsV2RepriceMetadata {
   readonly headRows: readonly Row[]; readonly memberRows: readonly Row[];
@@ -48,25 +81,66 @@ export interface AnalyticsV2RepriceMetadata {
   readonly caps: { readonly heads: boolean; readonly members: boolean; readonly inputBytes: boolean };
   readonly planSha256: string;
 }
-async function schemaPresent(client: PostgresClient, s: string): Promise<void> {
+/**
+ * The reprice tables, for a manifest target (version >= 2) S-PRICE's identity
+ * table too, and for the serving read (`catalog`) 0081's identity catalog
+ * function.
+ */
+async function schemaPresent(client: PostgresClient, s: string, manifestVersion = 1, catalog = false): Promise<void> {
   const result = await client.query<{ present: boolean }>(`SELECT to_regclass($1) IS NOT NULL
-    AND to_regclass($2) IS NOT NULL AS present`, [`${s}.${R.runs}`, `${s}.${R.equivalences}`]);
+    AND to_regclass($2) IS NOT NULL AND ($3::text IS NULL OR to_regclass($3) IS NOT NULL)
+    AND ($4::text IS NULL OR to_regprocedure($4) IS NOT NULL) AS present`,
+  [`${s}.${R.runs}`, `${s}.${R.equivalences}`, manifestVersion === 1 ? null : `${s}.${T.manifestPrices}`,
+    catalog ? `${s}.analytics_v2_price_identity_catalog(smallint,integer)` : null]);
   if (result.rows.length !== 1 || result.rows[0]?.present !== true) repriceFail("ANALYTICS_V2_REPRICE_SCHEMA_UNAVAILABLE");
+}
+/**
+ * A manifest target (version >= 2) is this process's registry, recomputed from
+ * the cards' bytes, and stored manifest m's compat registry and version;
+ * anything else is ANALYTICS_V2_REPRICE_INVALID.
+ */
+async function assertManifestTarget(client: PostgresClient, s: string, target: RepriceTarget): Promise<void> {
+  let own;
+  try {
+    own = await analyticsV2ProcessPriceRegistry();
+  } catch {
+    return repriceFail("ANALYTICS_V2_REPRICE_INVALID");
+  }
+  if (own.registrySha256 !== target.registrySha256) repriceFail("ANALYTICS_V2_REPRICE_INVALID");
+  const compat = await client.query<Row>(`SELECT registry_sha256,registry_version
+    FROM ${s}.analytics_v2_catalog_manifest_compat($1::integer)`, [target.manifestVersion]);
+  if (compat.rows.length !== 1 || compat.rows[0]!.registry_sha256 !== target.registrySha256
+    || compat.rows[0]!.registry_version !== own.registryVersion) repriceFail("ANALYTICS_V2_REPRICE_INVALID");
 }
 /** No compressed inputs or daily documents are fetched by metadata planning. */
 export async function readAnalyticsV2RepriceMetadata(client: PostgresClient, options: {
   readonly schema: string; readonly bounds: AnalyticsV2RepriceBounds; readonly stamp: AnalyticsV2RunStamp;
   readonly headDays?: readonly string[];
 }): Promise<AnalyticsV2RepriceMetadata> {
-  const bounds = validAnalyticsV2RepriceBounds(options.bounds), s = quotedSchema(options.schema);
+  validAnalyticsV2RepriceBounds(options.bounds);
   const target = analyticsV2RepriceTarget(options.stamp);
-  await schemaPresent(client, s);
+  return readRepriceMetadata(client, { ...options, target, planStamp: options.stamp });
+}
+/**
+ * The metadata read for `target` (planning, execution and both equivalence
+ * reads). `planStamp` enters the plan digest; the serving read has none and
+ * never uses its digest.
+ */
+async function readRepriceMetadata(client: PostgresClient, options: {
+  readonly schema: string; readonly bounds: AnalyticsV2RepriceBounds; readonly target: RepriceTarget;
+  readonly planStamp: AnalyticsV2RunStamp | null; readonly headDays?: readonly string[];
+}): Promise<AnalyticsV2RepriceMetadata> {
+  const bounds = validAnalyticsV2RepriceBounds(options.bounds), s = quotedSchema(options.schema);
+  const target = options.target;
+  await schemaPresent(client, s, target.manifestVersion);
+  if (target.manifestVersion !== 1) await assertManifestTarget(client, s, target);
   const heads = await client.query<Row>(`SELECT day::text,revision,payload_sha256::text,run_id::text,
     kernel_id::integer,manifest_version,
     EXISTS(SELECT 1 FROM ${s}.${T.ownerSetBootstrap} b WHERE b.day=p.day) AS recorded
     FROM ${s}.${T.publishedDaily} p WHERE day BETWEEN $1::date AND $2::date
       AND ($6::date[] IS NULL OR day=ANY($6::date[]))
-      AND (payload #>> '{apiEquivalentSpend,registrySha256}' IS DISTINCT FROM $3
+      AND ($6::date[] IS NOT NULL
+        OR payload #>> '{apiEquivalentSpend,registrySha256}' IS DISTINCT FROM $3
         OR payload #>> '{apiEquivalentSpend,pricingMethodVersion}' IS DISTINCT FROM $4)
     ORDER BY day LIMIT $5`, [bounds.fromDay, bounds.throughDay, target.registrySha256,
     target.pricingMethodVersion, bounds.maxDays + 1, options.headDays ?? null]);
@@ -125,7 +199,7 @@ export async function readAnalyticsV2RepriceMetadata(client: PostgresClient, opt
   }
   const caps = { heads: headCap, members: memberCap, inputBytes: byteCap };
   const counts = { heads: headRows.length, members: memberRows.length, inputBytes: Math.min(inputBytes,bounds.maxInputBytes) };
-  const planSha256 = await sha256Hex(canonicalJson(["analytics-v2-reprice-plan-v1",bounds,target,options.stamp,exclusionsSha256,
+  const planSha256 = await sha256Hex(canonicalJson(["analytics-v2-reprice-plan-v1",bounds,target,options.planStamp,exclusionsSha256,
     headRows.map((h) => [h.day,h.revision,h.payload_sha256,h.run_id,h.kernel_id,h.manifest_version,
       sourceSha256.get(String(h.day))]),caps,counts]));
   return { headRows, memberRows, exclusionsSha256, sourceSha256, counts, caps, planSha256 };
@@ -171,27 +245,94 @@ export async function readAnalyticsV2RepriceEquivalences(client: PostgresClient,
   readonly schema: string; readonly heads: readonly { day: string; revision: number; payloadSha256: string }[];
   readonly stamp: AnalyticsV2RunStamp;
 }): Promise<Map<string, { registrySha256: string; pricingMethodVersion: string }>> {
-  const output = new Map<string, { registrySha256: string; pricingMethodVersion: string }>();
-  if (options.heads.length === 0) return output;
+  if (options.heads.length === 0) return new Map();
   if (options.heads.length > ANALYTICS_V2_REPRICE_LIMITS.days) repriceFail("ANALYTICS_V2_REPRICE_LIMIT");
-  const s = quotedSchema(options.schema), target = analyticsV2RepriceTarget(options.stamp);
-  await schemaPresent(client, s);
+  return readEquivalences(client, { schema: options.schema, heads: options.heads,
+    target: analyticsV2RepriceTarget(options.stamp), exactManifest: true, planStamp: options.stamp, catalogCoreSha256: null });
+}
+const PRICING_METHOD_VERSION = /^[A-Za-z0-9._:-]{1,64}$/u;
+/**
+ * The serving read (S-PRICE section 6 row E; S-ORIGIN reads it once per head
+ * batch): the equivalences recorded for `kernelId`, `registrySha256`,
+ * `pricingMethodVersion` and `catalogCoreSha256` under ANY manifest version
+ * of that kernel, with the same receipt, head, source and exclusion checks as
+ * the job's exact read. Sound because 0079 binds each equivalence's registry
+ * to its identity's and 0081 names the catalog core its identity bound
+ * (S-DELTA D-Δ8): pricing and composition of a stored input are then a
+ * function of the kernel code, the registry's cards and the catalog core
+ * (which also names the provider derivation). An equivalence whose identity
+ * names no catalog (written by an image before K_B) never matches. The
+ * registry and core are the caller's (the origin's); an equivalence under
+ * another kernel, registry, method or catalog core is never returned. Each
+ * served day carries exactly the requested registry and method.
+ */
+export async function readAnalyticsV2ServingEquivalences(client: PostgresClient, options: {
+  readonly schema: string; readonly heads: readonly { day: string; revision: number; payloadSha256: string }[];
+  readonly kernelId: number; readonly registrySha256: string; readonly pricingMethodVersion: string;
+  readonly catalogCoreSha256: string;
+}): Promise<Map<string, { registrySha256: string; pricingMethodVersion: string }>> {
+  const { kernelId, registrySha256, pricingMethodVersion, catalogCoreSha256 } = options;
+  if (!Number.isSafeInteger(kernelId) || kernelId < 1 || kernelId > 32767 || typeof registrySha256 !== "string"
+    || !/^[0-9a-f]{64}$/u.test(registrySha256) || typeof pricingMethodVersion !== "string"
+    || !PRICING_METHOD_VERSION.test(pricingMethodVersion) || typeof catalogCoreSha256 !== "string"
+    || !/^[0-9a-f]{64}$/u.test(catalogCoreSha256) || !Array.isArray(options.heads)) {
+    repriceFail("ANALYTICS_V2_REPRICE_INVALID");
+  }
+  if (options.heads.length === 0) return new Map();
+  return readEquivalences(client, { schema: options.schema, heads: options.heads,
+    target: { kernelId, manifestVersion: 1, registrySha256, pricingMethodVersion }, exactManifest: false, planStamp: null,
+    catalogCoreSha256 });
+}
+/**
+ * The equivalence proof for `heads` under `target`: the job's exact read also
+ * matches the target's manifest version; the serving read matches any, and
+ * the identity's catalog core (`catalogCoreSha256`).
+ */
+async function readEquivalences(client: PostgresClient, options: {
+  readonly schema: string; readonly heads: readonly { day: string; revision: number; payloadSha256: string }[];
+  readonly target: RepriceTarget; readonly exactManifest: boolean; readonly planStamp: AnalyticsV2RunStamp | null;
+  readonly catalogCoreSha256: string | null;
+}): Promise<Map<string, { registrySha256: string; pricingMethodVersion: string }>> {
+  const output = new Map<string, { registrySha256: string; pricingMethodVersion: string }>();
+  if (options.heads.length > ANALYTICS_V2_REPRICE_LIMITS.days) repriceFail("ANALYTICS_V2_REPRICE_LIMIT");
+  const s = quotedSchema(options.schema), target = options.target;
+  const catalog = options.catalogCoreSha256;
+  await schemaPresent(client, s, options.exactManifest ? target.manifestVersion : 1, catalog !== null);
+  // S-DELTA D-Δ8: the serving read also matches the catalog core the equivalence's identity names.
+  const catalogPredicate = catalog === null ? ""
+    : ` AND ${s}.analytics_v2_price_identity_catalog(e.kernel_id,e.manifest_version)=$7`;
   const proof = await client.query<Row>(`SELECT e.day::text,e.revision,e.payload_sha256::text,e.source_sha256::text,
     e.exclusions_sha256::text,r.receipt,r.plan_sha256::text FROM ${s}.${R.equivalences} e JOIN ${s}.${R.runs} r ON r.run_id=e.run_id
-    WHERE e.day=ANY($1::date[]) AND e.kernel_id=$2 AND e.manifest_version=$3
-      AND e.registry_sha256=$4 AND e.pricing_method_version=$5
-      AND r.kernel_id=e.kernel_id AND r.manifest_version=e.manifest_version
+    WHERE e.day=ANY($1::date[]) AND e.kernel_id=$2 AND ($6::boolean IS NOT TRUE OR e.manifest_version=$3)
+      AND e.registry_sha256=$4 AND e.pricing_method_version=$5${catalogPredicate}
+      AND r.kernel_id=e.kernel_id AND ($6::boolean IS NOT TRUE OR r.manifest_version=e.manifest_version)
       AND r.registry_sha256=e.registry_sha256 AND r.pricing_method_version=e.pricing_method_version
       AND r.receipt ->> 'status'='complete' ORDER BY e.day,e.revision LIMIT 1001`, [options.heads.map((h) => h.day),target.kernelId,
-      target.manifestVersion,target.registrySha256,target.pricingMethodVersion]);
+      target.manifestVersion,target.registrySha256,target.pricingMethodVersion,options.exactManifest,
+      ...(catalog === null ? [] : [catalog])]);
   if (proof.rows.length > 1000) return output;
   const validProofs = proof.rows.filter((p) => validAnalyticsV2RepriceStoredReceipt(p.receipt,p.plan_sha256)
     && ((p.receipt as { counts: { equivalent: number } }).counts.equivalent > 0));
+  // Source replay may prove an unchanged head under a new catalog without
+  // appending a public revision. The run names the target identity; the proof
+  // is still checked against the head and saved-source fingerprint below.
+  const replay = await client.query<Row>(`SELECT e.day::text,e.revision,e.payload_sha256,
+    e.source_sha256,e.exclusions_sha256 FROM ${s}.catalog_recompute_equivalences e
+    JOIN ${s}.${T.runs} r ON r.run_id=e.run_id
+    JOIN ${s}.${T.priceIdentityCatalogs} c ON c.kernel_id=r.kernel_id AND c.manifest_version=r.manifest_version
+    WHERE e.day=ANY($1::date[]) AND r.kernel_id=$2
+      AND ($6::boolean IS NOT TRUE OR r.manifest_version=$3)
+      AND e.registry_sha256=$4 AND e.pricing_method_version=$5
+      AND ($7::text IS NULL OR c.catalog_core_sha256=$7)
+    ORDER BY e.day,e.revision LIMIT 1001`, [options.heads.map((h) => h.day),target.kernelId,
+    target.manifestVersion,target.registrySha256,target.pricingMethodVersion,options.exactManifest,catalog]);
+  if (replay.rows.length > 1000) return output;
+  validProofs.push(...replay.rows);
   const candidates = options.heads.filter((h) => validProofs.some((p) => p.day === h.day && integer(p.revision) === h.revision
     && p.payload_sha256 === h.payloadSha256));
   if (candidates.length === 0) return output;
   const days = candidates.map((h) => h.day).sort();
-  const metadata = await readAnalyticsV2RepriceMetadata(client, { schema: options.schema,stamp: options.stamp,
+  const metadata = await readRepriceMetadata(client, { schema: options.schema, target, planStamp: options.planStamp,
     bounds: { fromDay: days[0]!, throughDay: days.at(-1)!, maxDays: ANALYTICS_V2_REPRICE_LIMITS.days,
       maxMembers: ANALYTICS_V2_REPRICE_LIMITS.members,maxInputBytes: ANALYTICS_V2_REPRICE_LIMITS.inputBytes }, headDays: days });
   if (Object.values(metadata.caps).some(Boolean)) return output;

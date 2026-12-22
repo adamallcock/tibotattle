@@ -21,6 +21,11 @@ export {
 export { createTelemetryV11Envelope } from "./telemetry-v11-envelope.js";
 export { createTelemetryV12Envelope } from "./telemetry-v12-envelope.js";
 export {
+  NODE_CATALOG_CRYPTO,
+  nodeCatalogSha256Hex,
+  nodeCatalogVerifyEd25519,
+} from "./catalog-manifest-crypto.js";
+export {
   createTelemetryPerformanceEnvelope,
   validateTelemetryPerformanceEnvelope,
 } from "./telemetry-performance-envelope.js";

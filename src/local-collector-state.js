@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import fsPromises, {
   chmod,
   lstat,
@@ -496,15 +496,46 @@ async function withLocalCollectorMigrationLease(options, callback) {
   }
 }
 
+// SQLite otherwise creates the file with the process umask. A concurrent
+// reader can see that mode before the first commit and refuse the database.
+// Reserve it privately, without yielding between reservation and setup.
+function reserveCollectorDatabase(stateFile) {
+  let descriptor;
+  try {
+    descriptor = openSync(stateFile,
+      constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600);
+  } catch (error) {
+    // Another writer won the race. It owns initialization. Only validate
+    // the existing database, including its schema, in this writer.
+    if (error?.code === "EEXIST" && ownerOnlyRegularFile(lstatSync(stateFile, { bigint: true }))) {
+      return false;
+    }
+    throw error;
+  }
+  try {
+    const opened = fstatSync(descriptor, { bigint: true });
+    const current = lstatSync(stateFile, { bigint: true });
+    if (!ownerOnlyRegularFile(opened) || !ownerOnlyRegularFile(current)
+        || !sameFileIdentity(opened, current)) {
+      throw fixedError("local_collector_state_unavailable");
+    }
+    return true;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 function openDatabase(stateFile, { readOnly = false, create = false } = {}) {
   let database;
   try {
+    const initialize = create && reserveCollectorDatabase(stateFile);
     database = new DatabaseSync(stateFile, {
       readOnly,
       timeout: 5_000,
     });
     configureDatabase(database, { readOnly });
-    if (create) initializeSchema(database);
+    if (initialize) initializeSchema(database);
     validateDatabase(database);
     return database;
   } catch (error) {
@@ -1574,6 +1605,86 @@ export async function readLocalCollectorAccountingCache({
     status: state.status,
     cache: state.accountingCache,
   };
+}
+
+const ACCOUNTING_CACHE_REGISTRY_VERSION = /^[A-Za-z0-9._:-]{1,128}$/u;
+const ACCOUNTING_CACHE_OBSERVED_AT =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u;
+const ACCOUNTING_CACHE_MANIFEST_DIGEST = /^[0-9a-f]{64}$/u;
+
+function accountingCacheManifestStamp(type, text) {
+  if (type === null || type === undefined || type === "null") return null;
+  if (type !== "object" || typeof text !== "string") return undefined;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 2
+      || !Object.hasOwn(value, "version")
+      || !Object.hasOwn(value, "digest")
+      || !Number.isSafeInteger(value.version)
+      || value.version < 1
+      || value.version > 2_147_483_647
+      || typeof value.digest !== "string"
+      || !ACCOUNTING_CACHE_MANIFEST_DIGEST.test(value.digest)) {
+    return undefined;
+  }
+  return { version: value.version, digest: value.digest };
+}
+
+/**
+ * The identity stamp of the stored accounting cache, read without parsing the
+ * cache in JavaScript: `{ priceRegistryVersion, priceRegistryObservedAt,
+ * priceCatalogManifest }` (a cache written before catalog contexts has no
+ * manifest stamp, which reads as null). Returns null when the row is missing,
+ * the database is unreadable or the stamp is malformed. Read-only; never
+ * throws. The signed catalog feed uses it to confirm a candidate whose cache
+ * was written just before the process stopped.
+ */
+export async function readLocalCollectorAccountingCacheIdentity({
+  stateFile = defaultLocalCollectorStatePath(),
+} = {}) {
+  let database;
+  try {
+    if (typeof stateFile !== "string" || stateFile.length < 1) return null;
+    const metadata = await assertSafeStateFile(stateFile, { allowMissing: true });
+    if (metadata === null) return null;
+    database = openDatabase(stateFile, { readOnly: true });
+    const row = database.prepare(`
+      SELECT
+        json_extract(value_json, '$.priceRegistryVersion') AS registry_version,
+        json_extract(value_json, '$.priceRegistryObservedAt') AS registry_observed_at,
+        json_type(value_json, '$.priceCatalogManifest') AS manifest_type,
+        json_extract(value_json, '$.priceCatalogManifest') AS manifest
+      FROM meta WHERE key = 'accounting_cache'
+    `).get();
+    if (!row) return null;
+    const priceCatalogManifest = accountingCacheManifestStamp(row.manifest_type, row.manifest);
+    if (priceCatalogManifest === undefined
+        || typeof row.registry_version !== "string"
+        || !ACCOUNTING_CACHE_REGISTRY_VERSION.test(row.registry_version)
+        || typeof row.registry_observed_at !== "string"
+        || !ACCOUNTING_CACHE_OBSERVED_AT.test(row.registry_observed_at)) {
+      return null;
+    }
+    return {
+      priceRegistryVersion: row.registry_version,
+      priceRegistryObservedAt: row.registry_observed_at,
+      priceCatalogManifest,
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      database?.close();
+    } catch {
+      // A failed close leaves nothing to report from a read-only probe.
+    }
+  }
 }
 
 async function readOwnedJson(path, maximumBytes) {

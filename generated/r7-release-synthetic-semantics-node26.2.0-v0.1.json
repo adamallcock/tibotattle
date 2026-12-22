@@ -481,8 +481,8 @@
     "resourcePolicySourceSha256": "d9748895468534062e9c8c436db75cbf5acf4ccf54f84319db37e88197627870",
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
-    "workloadCodeFileCount": 452,
-    "workloadCodeSha256": "6a8a4eac5792c5a136897f2d9f4f8b831e2e7383231f6dc9b1348fb9098405ce"
+    "workloadCodeFileCount": 457,
+    "workloadCodeSha256": "d6e1e5f348fc7d2b50c34e948f663afbd7f388471b13d5121e2fbc6f848048bb"
   },
   "determinism": {
     "comparisons": {
@@ -500,8 +500,8 @@
     "projectionVersion": "g1-r7-release-deterministic-projection-v0.1",
     "runCount": 2,
     "runProjectionSha256es": [
-      "9920fa1fab5cd002c668eb7e6397009270663cdf930c8b519c86b3155c239780",
-      "9920fa1fab5cd002c668eb7e6397009270663cdf930c8b519c86b3155c239780"
+      "c4a10f4d1d20c685a1347f59d9644017c989b4f3ed04d1cd14209d91e61095b2",
+      "c4a10f4d1d20c685a1347f59d9644017c989b4f3ed04d1cd14209d91e61095b2"
     ],
     "status": "passed"
   },
@@ -514,13 +514,13 @@
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 94,
-        "childMaxRssBytes": 137330688,
+        "childCpuMs": 73,
+        "childMaxRssBytes": 141688832,
         "decodedBytes": 0,
-        "durablePeakRssBytes": 137297920,
+        "durablePeakRssBytes": 141656064,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 137330688,
-        "externalRssSampleCount": 7,
+        "externalPeakRssBytes": 139509760,
+        "externalRssSampleCount": 6,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
           "afterBytes": 200864,
@@ -528,12 +528,12 @@
           "sampledHighWaterBytes": 200864
         },
         "outputRecords": 27,
-        "parentElapsedMs": 368,
+        "parentElapsedMs": 240,
         "runCount": 2,
         "sourceBytes": 154645,
         "sourceFiles": 14,
         "stderrBytes": 0,
-        "stdoutBytes": 1072
+        "stdoutBytes": 1071
       },
       "name": "source_scan",
       "projectionSha256": "9a32d3d160adf2c4f0f900f4583abf8c4b37c5460377fcdd74447945cfa9acd7",
@@ -542,12 +542,12 @@
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 68,
-        "childMaxRssBytes": 135184384,
+        "childCpuMs": 56,
+        "childMaxRssBytes": 139313152,
         "decodedBytes": 0,
-        "durablePeakRssBytes": 196493312,
+        "durablePeakRssBytes": 189366272,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 132038656,
+        "externalPeakRssBytes": 139264000,
         "externalRssSampleCount": 6,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
@@ -556,7 +556,7 @@
           "sampledHighWaterBytes": 401568
         },
         "outputRecords": 27,
-        "parentElapsedMs": 262,
+        "parentElapsedMs": 217,
         "runCount": 2,
         "sourceBytes": 154645,
         "sourceFiles": 14,
@@ -570,49 +570,49 @@
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 168,
-        "childMaxRssBytes": 146079744,
+        "childCpuMs": 135,
+        "childMaxRssBytes": 150339584,
         "decodedBytes": 109977,
-        "durablePeakRssBytes": 146063360,
-        "encodedBytes": 32476,
-        "externalPeakRssBytes": 146063360,
-        "externalRssSampleCount": 24,
+        "durablePeakRssBytes": 150306816,
+        "encodedBytes": 32481,
+        "externalPeakRssBytes": 150306816,
+        "externalRssSampleCount": 19,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 554660,
+          "afterBytes": 554665,
           "beforeBytes": 401568,
-          "sampledHighWaterBytes": 555349
+          "sampledHighWaterBytes": 555932
         },
         "outputRecords": 27,
-        "parentElapsedMs": 1183,
+        "parentElapsedMs": 944,
         "runCount": 2,
         "sourceBytes": 154645,
         "sourceFiles": 14,
         "stderrBytes": 0,
-        "stdoutBytes": 1224
+        "stdoutBytes": 1222
       },
       "name": "export_set_materialize",
-      "projectionSha256": "f0ed35d9d444c66340809104bef6e5b97a2690c7b3b98a512e19cff0865521a0",
+      "projectionSha256": "410e74d8d3db3901e39d63fd08673943ea517e2984c3be97582514c8393f5ec4",
       "status": "completed"
     },
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 50,
-        "childMaxRssBytes": 139345920,
+        "childCpuMs": 43,
+        "childMaxRssBytes": 143097856,
         "decodedBytes": 109977,
         "durablePeakRssBytes": 0,
-        "encodedBytes": 32476,
-        "externalPeakRssBytes": 138870784,
-        "externalRssSampleCount": 5,
-        "externalRssSampleFailureCount": 1,
+        "encodedBytes": 32481,
+        "externalPeakRssBytes": 104022016,
+        "externalRssSampleCount": 4,
+        "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 554660,
-          "beforeBytes": 554660,
-          "sampledHighWaterBytes": 575668
+          "afterBytes": 554665,
+          "beforeBytes": 554665,
+          "sampledHighWaterBytes": 554665
         },
         "outputRecords": 27,
-        "parentElapsedMs": 213,
+        "parentElapsedMs": 195,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
@@ -620,27 +620,27 @@
         "stdoutBytes": 997
       },
       "name": "export_set_verify",
-      "projectionSha256": "85047dbd14cd0ee2d946a55b437286ad5ae6a674aa3eaa0c910b98aba7c09e94",
+      "projectionSha256": "7264f04dad2d7232fb64d26a0cc5f8a6868ed02ad1c06c67c4dc53508d1ff2d0",
       "status": "completed"
     },
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 191,
-        "childMaxRssBytes": 154353664,
+        "childCpuMs": 147,
+        "childMaxRssBytes": 158302208,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 154255360,
-        "externalRssSampleCount": 15,
+        "externalPeakRssBytes": 157925376,
+        "externalRssSampleCount": 12,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
           "afterBytes": 203384,
-          "beforeBytes": 556723,
-          "sampledHighWaterBytes": 568197
+          "beforeBytes": 556728,
+          "sampledHighWaterBytes": 556728
         },
         "outputRecords": 0,
-        "parentElapsedMs": 722,
+        "parentElapsedMs": 581,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
@@ -648,27 +648,27 @@
         "stdoutBytes": 997
       },
       "name": "complete_set_delete",
-      "projectionSha256": "b26c0c2a35bd589111af69bf643d784d5c2163012749fcb85a2bf486da3cdbae",
+      "projectionSha256": "95cfba60a0ef1afe72bd8fedda49832d4d384e375072ebc138b142ae7b175553",
       "status": "completed"
     },
     {
       "failureCode": "interruption_injected",
       "metrics": {
-        "childCpuMs": 42,
-        "childMaxRssBytes": 129368064,
+        "childCpuMs": 31,
+        "childMaxRssBytes": 133513216,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 129335296,
-        "externalRssSampleCount": 12,
+        "externalPeakRssBytes": 133283840,
+        "externalRssSampleCount": 10,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 556723,
-          "beforeBytes": 920834,
-          "sampledHighWaterBytes": 920834
+          "afterBytes": 556728,
+          "beforeBytes": 920844,
+          "sampledHighWaterBytes": 920844
         },
         "outputRecords": 0,
-        "parentElapsedMs": 540,
+        "parentElapsedMs": 455,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
@@ -676,32 +676,32 @@
         "stdoutBytes": 1005
       },
       "name": "complete_set_delete_recovery",
-      "projectionSha256": "b26c0c2a35bd589111af69bf643d784d5c2163012749fcb85a2bf486da3cdbae",
+      "projectionSha256": "95cfba60a0ef1afe72bd8fedda49832d4d384e375072ebc138b142ae7b175553",
       "status": "interrupted_recovered"
     },
     {
       "failureCode": "none",
       "metrics": {
-        "childCpuMs": 21,
-        "childMaxRssBytes": 130662400,
+        "childCpuMs": 17,
+        "childMaxRssBytes": 133840896,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 129007616,
+        "externalPeakRssBytes": 133709824,
         "externalRssSampleCount": 6,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 555193,
-          "beforeBytes": 722596,
-          "sampledHighWaterBytes": 723935
+          "afterBytes": 555198,
+          "beforeBytes": 722601,
+          "sampledHighWaterBytes": 722601
         },
         "outputRecords": 0,
-        "parentElapsedMs": 281,
+        "parentElapsedMs": 239,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
         "stderrBytes": 0,
-        "stdoutBytes": 992
+        "stdoutBytes": 991
       },
       "name": "workspace_discard",
       "projectionSha256": "495426e69724d58733a4605ce62a0a9e61a094e67823671e64b872acf28bbea5",
@@ -710,26 +710,26 @@
     {
       "failureCode": "interruption_injected",
       "metrics": {
-        "childCpuMs": 16,
-        "childMaxRssBytes": 129908736,
+        "childCpuMs": 14,
+        "childMaxRssBytes": 134152192,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 128761856,
+        "externalPeakRssBytes": 134086656,
         "externalRssSampleCount": 6,
         "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 555726,
-          "beforeBytes": 724357,
-          "sampledHighWaterBytes": 892404
+          "afterBytes": 555731,
+          "beforeBytes": 724362,
+          "sampledHighWaterBytes": 724362
         },
         "outputRecords": 0,
-        "parentElapsedMs": 267,
+        "parentElapsedMs": 224,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
         "stderrBytes": 0,
-        "stdoutBytes": 1000
+        "stdoutBytes": 999
       },
       "name": "workspace_discard_recovery",
       "projectionSha256": "495426e69724d58733a4605ce62a0a9e61a094e67823671e64b872acf28bbea5",
@@ -739,20 +739,20 @@
       "failureCode": "none",
       "metrics": {
         "childCpuMs": 6,
-        "childMaxRssBytes": 126418944,
+        "childMaxRssBytes": 130695168,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 126418944,
-        "externalRssSampleCount": 6,
-        "externalRssSampleFailureCount": 0,
+        "externalPeakRssBytes": 104316928,
+        "externalRssSampleCount": 4,
+        "externalRssSampleFailureCount": 1,
         "filesystem": {
-          "afterBytes": 555996,
-          "beforeBytes": 556175,
-          "sampledHighWaterBytes": 556175
+          "afterBytes": 556001,
+          "beforeBytes": 556180,
+          "sampledHighWaterBytes": 556180
         },
         "outputRecords": 0,
-        "parentElapsedMs": 221,
+        "parentElapsedMs": 203,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
@@ -766,21 +766,21 @@
     {
       "failureCode": "interruption_injected",
       "metrics": {
-        "childCpuMs": 6,
-        "childMaxRssBytes": 125992960,
+        "childCpuMs": 5,
+        "childMaxRssBytes": 131383296,
         "decodedBytes": 0,
         "durablePeakRssBytes": 0,
         "encodedBytes": 0,
-        "externalPeakRssBytes": 125976576,
-        "externalRssSampleCount": 5,
-        "externalRssSampleFailureCount": 1,
+        "externalPeakRssBytes": 104529920,
+        "externalRssSampleCount": 4,
+        "externalRssSampleFailureCount": 0,
         "filesystem": {
-          "afterBytes": 556266,
-          "beforeBytes": 556454,
-          "sampledHighWaterBytes": 556454
+          "afterBytes": 556271,
+          "beforeBytes": 556459,
+          "sampledHighWaterBytes": 556459
         },
         "outputRecords": 0,
-        "parentElapsedMs": 219,
+        "parentElapsedMs": 196,
         "runCount": 2,
         "sourceBytes": 0,
         "sourceFiles": 0,
@@ -836,7 +836,7 @@
     "kind": "release_synthetic_semantics"
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "367f78ae7eba9fabf1af217a38bfe890c0dd74297be5ac81ff1d9f195c705ddb",
+  "receiptSha256": "523fa8fcff79790c19981f0e1b8fa5371d43240efda657a674bd82dfb513cc79",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",

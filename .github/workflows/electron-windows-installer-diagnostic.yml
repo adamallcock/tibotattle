@@ -11,7 +11,7 @@ on:
         default: false
         type: boolean
       qualify_upgrade:
-        description: Exact signed upgrade 026 to 027/028, 028 to 029, 029 to 030, 030 to 031, 031 to 032, or 032 to 033 (2026122001)
+        description: Exact signed upgrade 026 to 027/028, 028 to 029, 029 to 030, 030 to 031, 031 to 032, 032 to 033, or 033 to 034 (2026122101)
         required: false
         default: false
         type: boolean

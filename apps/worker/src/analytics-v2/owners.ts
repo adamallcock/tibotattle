@@ -499,9 +499,14 @@ function flag(value: unknown): boolean {
  * hasEffective flags and source routing, evaluated at context.nowMs.
  */
 export async function listAnalyticsV2Owners(context: AnalyticsV2SnapshotContext): Promise<AnalyticsV2OwnerListing> {
-  const s = quotedSchema(context.schema);
-  const now = nowTimestamp(context.nowMs);
-  return onReadSnapshot(context, async (client) => {
+  return onReadSnapshot(context, (client) => listAnalyticsV2OwnersFromClient(client, context.schema, context.nowMs));
+}
+
+/** Read the same roster in a caller-owned transaction. The caller owns isolation and locks. */
+export async function listAnalyticsV2OwnersFromClient(client: PostgresClient, schema: string,
+  nowMs: number): Promise<AnalyticsV2OwnerListing> {
+  const s = quotedSchema(schema);
+  const now = nowTimestamp(nowMs);
     const runtime = await client.query<{ active: unknown }>(analyticsV2Statement("owners.runtime",
       `SELECT ${correctionRuntimeActiveSql(s)} AS active`));
     const correctionRuntimeActive = flag(runtime.rows[0]?.active);
@@ -535,7 +540,6 @@ export async function listAnalyticsV2Owners(context: AnalyticsV2SnapshotContext)
       sourceFail("ANALYTICS_V2_SOURCE_CONFLICT");
     }
     return Object.freeze({ owners: Object.freeze(owners), unlinked: Object.freeze(unlinked), correctionRuntimeActive });
-  });
 }
 
 // ---------------------------------------------------------------------------

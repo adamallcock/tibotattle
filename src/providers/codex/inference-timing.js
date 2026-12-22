@@ -83,7 +83,7 @@ function defaultTierState() {
   return { timeline: [], lastAt: null, invalid: false };
 }
 
-function normalizeSavedContextHistory(value) {
+function normalizeSavedContextHistory(value, isRecognizedModel) {
   if (value === undefined) return { entries: {}, invalid: false };
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { entries: {}, invalid: true };
@@ -100,7 +100,7 @@ function normalizeSavedContextHistory(value) {
       ? savedContextMode(entry) : null;
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)
         || !integer(entry.at)
-        || (entry.model !== null && !MODELS.has(entry.model))
+        || (entry.model !== null && !isRecognizedModel(entry.model))
         || (entry.effort !== null && !knownEffort(entry.model, entry.effort))
         || typeof entry.invalid !== 'boolean' || mode === null) {
       return { entries: {}, invalid: true };
@@ -200,7 +200,9 @@ function modeForTurn(turn) {
   return { speed_mode: turn.mode, speed_mode_source: turn.modeSource };
 }
 
-export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
+export function createParser(key, saved, onTurn, {
+  toolFree = false, recognizedModelId = model => MODELS.has(model) ? model : null,
+} = {}) {
   const s = saved ?? { own: null, blocked: false, model: null, effort: null, turns: {},
     legacyTotal: null,
     diagnostics: { malformed: 0, oversized: 0, orphan: 0, capacity: 0, completed: 0 } };
@@ -212,7 +214,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
   s.modelAt ??= null;
   const hadContextHistory = Object.hasOwn(s, 'contextHistory');
   const savedContextHistoryInvalid = s.contextHistoryInvalid === true;
-  const contextHistory = normalizeSavedContextHistory(s.contextHistory);
+  const contextHistory = normalizeSavedContextHistory(s.contextHistory, model => recognizedModelId(model) === model);
   s.contextHistory = contextHistory.entries;
   s.contextHistoryInvalid = contextHistory.invalid || savedContextHistoryInvalid;
   const hadTierState = Object.hasOwn(s, 'tier');
@@ -332,7 +334,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
       || (payload.model !== null && typeof payload.model !== 'string')
       || (Object.hasOwn(payload, 'effort')
         && payload.effort !== null && typeof payload.effort !== 'string');
-    const model = MODELS.has(payload.model) ? payload.model : null;
+    const model = recognizedModelId(payload.model);
     const effort = knownEffort(model, payload.effort) ? payload.effort : null;
     const previous = turnId ? s.contextHistory[turnId] : null;
     const modeEvidence = hasServiceTier
@@ -838,3 +840,44 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
 export const TOOL_FREE_METHOD = 3;
 export const createToolFreeParser = (key, saved, onTurn) =>
   createParser(key, saved, onTurn, { toolFree: true });
+
+/**
+ * Local display only. The frozen sharing stores always use createParser and
+ * createToolFreeParser above. Parse both timing methods in one source pass and
+ * keep the supplemental fallback only when it agrees with the primary turn.
+ * The caller supplies ids from a verified local catalog context.
+ */
+export function createCatalogLocalTimingParser(key, saved, onTurn, modelIds, recognizeModel = value => value) {
+  const ids = new Set(modelIds);
+  const recognizedModelId = model => {
+    if (typeof model !== 'string' || model.length > 64) return null;
+    if (MODELS.has(model)) return model;
+    const normalized = recognizeModel(model);
+    return ids.has(normalized) ? normalized : null;
+  };
+  let primaryTurn = null, supplementTurn = null;
+  const primary = createParser(key, saved?.primary ?? null, turn => { primaryTurn = turn; }, { recognizedModelId });
+  const supplement = createParser(key, saved?.supplement ?? null, turn => { supplementTurn = turn; },
+    { toolFree: true, recognizedModelId });
+  return {
+    line(bytes, offset, partial) {
+      primaryTurn = null;
+      supplementTurn = null;
+      primary.line(bytes, offset, partial);
+      supplement.line(bytes, offset, partial);
+      if (!primaryTurn) return;
+      const fields = ['key', 'at', 'model', 'effort', 'tokens', 'reasoning',
+        'duration', 'ttft', 'responses', 'covered', 'quality'];
+      if (!['receipt', 'legacy'].includes(primaryTurn.sample_method)
+          && primaryTurn.model !== null && supplementTurn?.sample_method === 'tool_free'
+          && fields.every(field => primaryTurn[field] === supplementTurn[field])) {
+        for (const field of ['sample_tokens', 'sample_reasoning', 'sample_duration',
+          'sample_responses', 'sample_total_responses', 'sample_method']) {
+          primaryTurn[field] = supplementTurn[field];
+        }
+      }
+      onTurn(primaryTurn);
+    },
+    state() { return { primary: primary.state(), supplement: supplement.state() }; },
+  };
+}

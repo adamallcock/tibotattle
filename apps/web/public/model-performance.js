@@ -1,6 +1,6 @@
 import { validPerformanceTimeZone, systemPerformanceTimeZone, performanceCalendarDay, performanceCalendarBoundary, performanceCalendarBin } from "./performance-calendar.js";
 import { modelUsagePresentation, modelThemeIcon } from "./model-visuals.js";
-import { formatModelName } from "./ui-format.js";
+import { formatModelName, localModelDisplayLabel } from "./ui-format.js";
 import {
   REPORTING_PERIODS,
   REPORTING_DURATION_MS,
@@ -62,7 +62,7 @@ export function normalizeModelPerformance(value) {
       || !(value.historyProgress === null || exact(value.historyProgress, ["checked", "total"])
         && count(value.historyProgress.checked) && count(value.historyProgress.total)
         && value.historyProgress.checked <= value.historyProgress.total)
-      || !Array.isArray(value.models) || value.models.length > MODEL_ORDER.length) return null;
+      || !Array.isArray(value.models) || value.models.length > 512) return null;
   const step = value.interval === "week" ? 8 * DAY : 26 * 3_600_000;
   const seen = new Set();
   const validPoints = (points, maximum) => {
@@ -84,7 +84,9 @@ export function normalizeModelPerformance(value) {
   };
   for (const model of value.models) {
     if (!exact(model, ["id", "label", "turns", "speedTurns", "ttftTurns", "timedResponses", "speed", "ttft", "toolFreeTurns", "toolFree"])
-        || !Object.hasOwn(MODEL_NAMES, model.id) || model.label !== MODEL_NAMES[model.id] || seen.has(model.id)
+        || typeof model.id !== "string" || !/^[a-z0-9._:-]{1,64}$/u.test(model.id)
+        || !((Object.hasOwn(MODEL_NAMES, model.id) && model.label === MODEL_NAMES[model.id])
+          || (localModelDisplayLabel(model.id) !== null && model.label === localModelDisplayLabel(model.id))) || seen.has(model.id)
         || ![model.turns, model.speedTurns, model.ttftTurns, model.timedResponses].every(count)
         || model.speedTurns > model.turns || model.ttftTurns > model.turns
         || !Array.isArray(model.speed) || model.speed.length > 1 || !validPoints(model.ttft, model.ttftTurns)) return null;
@@ -193,7 +195,8 @@ export function mountModelPerformance(options = {}) {
   try { saved = JSON.parse(windowRef.localStorage.getItem(storageKey)) ?? {}; } catch { /* Storage can be disabled. */ }
   let period = STANDALONE_PERIODS.includes(saved.period) ? saved.period : "all";
   let reportingWindow = sharedReporting ? normalizeReportingWindow(options.reportingWindow) : null;
-  let modelId = Object.hasOwn(MODEL_NAMES, saved.model) ? saved.model : null;
+  // The saved preference is used only to select an already validated row.
+  let modelId = typeof saved.model === "string" && /^[a-z0-9._:-]{1,64}$/u.test(saved.model) ? saved.model : null;
   let speedMode = "standard";
   const detectedTimeZone = (options.systemTimeZone ?? systemPerformanceTimeZone)();
   const localTimeZone = validPerformanceTimeZone(detectedTimeZone) ? detectedTimeZone : "UTC";
@@ -576,7 +579,8 @@ export function mountModelPerformance(options = {}) {
       appendPerformanceEvidence(evidence, statusState);
       if (evidence.children.length) root.append(evidence);
     }
-    const models = [...(payload?.models ?? [])].sort((a, b) => MODEL_ORDER.indexOf(a.id) - MODEL_ORDER.indexOf(b.id));
+    const rank = id => MODEL_ORDER.includes(id) ? MODEL_ORDER.indexOf(id) : MODEL_ORDER.length;
+    const models = [...(payload?.models ?? [])].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id, "en"));
     if (!models.length) {
       if (payload?.status === "ready") {
         const empty = element("p", "performance-empty", translate("modeEmpty", { mode: translate(speedMode) }));
@@ -1009,11 +1013,30 @@ export function mountModelPerformance(options = {}) {
   documentRef.addEventListener("visibilitychange", documentVisibilityChanged);
   render();
   if (visible()) refresh();
+  function invalidateCatalog() {
+    request++;
+    scopeGeneration++;
+    cancelPending();
+    cancelPreloadWaits();
+    readyPeriods.clear();
+    preloadPromise = null;
+    preloadComplete = false;
+    foregroundKey = null;
+    retainedWindowKey = null;
+    retainedWindowUnavailable = false;
+    windowRef.clearTimeout(timer);
+    timer = null;
+    loading = failed = cancelled = scopeUnavailable = false;
+    payload = null;
+    render();
+    if (visible()) void refresh();
+  }
   return {
     render,
     refresh,
     preload,
     setReportingWindow,
+    invalidateCatalog,
     cancel: cancelRefresh,
     destroy() {
       destroyed = true;

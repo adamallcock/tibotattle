@@ -12,6 +12,7 @@
       "additionalAliases": [],
       "callers": [
         "scripts/smoke-electron-windows-normal-candidate.mjs",
+        "test/catalog-model-performance.test.js",
         "test/model-performance.test.js",
         "test/electron-windows-normal-candidate.test.js",
         "test/windows-filesystem-security.test.js",
@@ -307,7 +308,8 @@
         "scripts/web-release-lane.js",
         "scripts/preview-public-release-site.js",
         "test/public-release-site.test.js",
-        "test/electron-public-site.test.js"
+        "test/electron-public-site.test.js",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_and_relocate_after_inventory",
       "provenance": null,
@@ -379,7 +381,8 @@
         "scripts/build-public-release-site.js",
         "scripts/web-release-lane.js",
         "test/public-release-site.test.js",
-        "test/web-release-lane.test.js"
+        "test/web-release-lane.test.js",
+        "apps/worker/scripts/production-deploy.mjs"
       ],
       "decision": "retain_as_internal_release_support",
       "provenance": null,
@@ -400,7 +403,8 @@
         "test/web-release-lane.test.js",
         "scripts/reconcile-release-publication.mjs",
         "apps/worker/scripts/production-deploy.mjs",
-        "apps/worker/scripts/production-release-archive.mjs"
+        "apps/worker/scripts/production-release-archive.mjs",
+        "test/helpers/catalog-edge-assets.js"
       ],
       "decision": "retain_as_release_qualification_entrypoint",
       "provenance": "docs/runbooks/2026-08-17-web-only-release.md",
@@ -3124,6 +3128,98 @@
       ],
       "decision": "retain_as_release_qualification_entrypoint",
       "provenance": ".github/workflows/electron-linux-final-qualification.yml",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/generate-catalog.mjs",
+      "stableAlias": "catalog:generate",
+      "stableAliasReason": null,
+      "additionalAliases": [
+        "catalog:check",
+        "catalog:digests",
+        "catalog:record-identities"
+      ],
+      "callers": [
+        "config/catalog/README.md"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/catalog-publication.mjs",
+      "stableAlias": "catalog:publication",
+      "stableAliasReason": null,
+      "additionalAliases": [
+        "catalog:check"
+      ],
+      "callers": [
+        "test/catalog-publication.test.js",
+        "test/catalog-trust-seams.test.js",
+        "apps/worker/scripts/catalog-manifest.mjs",
+        "apps/worker/scripts/catalog-manifest.check.mjs",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-edge-assets.js"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/lib/catalog-source.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Internal catalog data and verification library shared by reviewed publication tooling.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/generate-catalog.mjs",
+        "scripts/web-release-lane.js",
+        "scripts/catalog-publication.mjs",
+        "test/catalog-source.test.js",
+        "test/web-release-lane.test.js",
+        "test/catalog-publication.test.js",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-baseline.js"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "model_catalog",
+      "canonicalPath": "scripts/lib/catalog-published.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Internal catalog data and verification library shared by reviewed publication tooling.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/catalog-publication.mjs",
+        "scripts/build-public-release-site.js",
+        "scripts/web-release-lane.js",
+        "test/helpers/catalog-delivery.js",
+        "test/catalog-publication.test.js",
+        "test/catalog-trust-seams.test.js",
+        "test/public-release-site.test.js",
+        "test/web-release-lane.test.js",
+        "apps/worker/scripts/stage-production-assets.mjs",
+        "apps/worker/scripts/stage-production-assets.check.mjs",
+        "apps/worker/scripts/production-deploy.mjs",
+        "apps/worker/scripts/production-deploy.check.mjs",
+        "scripts/lib/catalog-source.mjs",
+        "test/helpers/catalog-authoring.js",
+        "test/helpers/catalog-edge-assets.js"
+      ],
+      "decision": "retain_as_catalog_publication_tooling",
+      "provenance": "docs/runbooks/2026-12-20-catalog-publication.md",
       "provenanceReason": null,
       "legacyPaths": []
     }

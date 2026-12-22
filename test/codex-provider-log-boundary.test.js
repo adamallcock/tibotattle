@@ -37,6 +37,7 @@ const PROVIDER_PUBLIC_EXPORTS = [
   "codexSessionMetaIdentity",
   "codexRolloutDiscoveryReceipt",
   "codexTierObservation",
+  "createCatalogLocalTimingParser",
   "createCodexLogScanner",
   "createCodexPerformanceTimingParser",
   "createLeadingRateLimitGate",

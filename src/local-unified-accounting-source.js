@@ -9,6 +9,7 @@ import {
   openLocalUnifiedIndex,
   readUnifiedIndexGenerationDescriptor,
   readUnifiedIndexToolFactFingerprint,
+  unifiedModelEvidenceColumns,
 } from "./local-unified-index.js";
 import { validAbortSignal } from "./valid-abort-signal.js";
 
@@ -1682,6 +1683,10 @@ export function createLocalUnifiedAccountingSource({
           await cooperativeYield();
         }
       };
+      // Accounting recognises and prices the KC-3 model evidence: the
+      // guarded token of an unrecognised in-grammar declaration (always
+      // inside SAFE_TOKEN), otherwise the stored id.
+      const evidence = unifiedModelEvidenceColumns(database);
       const usageStatement = database.prepare(`
         SELECT u.event_key,
                u.observed_at_ms,
@@ -1698,6 +1703,7 @@ export function createLocalUnifiedAccountingSource({
                u.session_local,
                u.tier_observed_at_ms,
                m.model_id,
+               ${evidence.select},
                t.billing_surface,
                t.codex_speed_mode,
                t.api_service_tier,
@@ -1711,6 +1717,7 @@ export function createLocalUnifiedAccountingSource({
         JOIN tier_semantics t ON t.id = u.tier_id
         JOIN surface_class s ON s.id = u.surface_id
         JOIN account_scope a ON a.id = u.account_scope_id
+        ${evidence.join}
         WHERE u.observed_at_ms >= ? AND u.observed_at_ms <= ?
         ORDER BY u.observed_at_ms,
                  COALESCE(u.source_ordinal, 2147483647),
@@ -1752,7 +1759,7 @@ export function createLocalUnifiedAccountingSource({
           ...(inWindow ? attributionReader?.read(row) : undefined),
           timestamp,
           timestampMs: observedAtMs,
-          model: safeText(row.model_id),
+          model: safeText(row.model_evidence),
           components,
           tierSemantics: {
             billingSurface: safeText(row.billing_surface),

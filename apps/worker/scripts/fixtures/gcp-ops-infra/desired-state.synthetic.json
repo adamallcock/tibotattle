@@ -34,6 +34,10 @@
       "accountId": "synthetic-verifier",
       "projectRoles": [],
       "tokenCreators": ["group:synthetic-operators@example.com"]
+    },
+    "catalogOperator": {
+      "accountId": "synthetic-catalog-ops",
+      "projectRoles": ["roles/cloudsql.client", "roles/cloudsql.instanceUser"]
     }
   },
   "customRole": {
@@ -91,6 +95,10 @@
     },
     "maintenance": {
       "name": "synthetic-maintenance",
+      "maxConnections": 2
+    },
+    "catalog-operator": {
+      "name": "synthetic-catalog-operator",
       "maxConnections": 2
     }
   },

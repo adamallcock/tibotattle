@@ -20,6 +20,16 @@ status: draft
 
 ## Scope and claim boundary
 
+The counts below describe the synthetic first-pass rehearsal with the refresh
+cadence unset and an empty plane. Actual plans depend on existing resources,
+pins and committed cadence. The committed production refresh cadence is
+`0 3 * * *`; the unset-cadence steps below describe the earlier round 15
+scenario. Review the actual scheduler state and plan before approval. The
+manual catalog operator has its own Cloud SQL
+identity and has no scheduler trigger or scheduler executor grant. Follow the
+[hosted catalog runbook](2026-12-21-hosted-catalog-activation.md) for separate
+database grants and authorized manual execution.
+
 In order: read-only checks, API enablement, the bucket birth and its pinned
 proof, OPS-2 pass 1 (accounts, grants, custom role, registry, secret
 containers, Cloud SQL with its IAM users, the logging exclusion and the
@@ -49,7 +59,7 @@ set, or that a live production build reads its source.
 ## Approvals
 
 **Granularity (round 15, C1).** The owner approved one approval per pass: one
-`planDigest` over the listed operations (30 in pass 1). `apply` runs every
+`planDigest` over the listed operations (34 in pass 1). `apply` runs every
 executable operation of an authorized plan under that digest, and a changed
 estate changes the digest (`APPLY_PLAN_DIGEST_MISMATCH`). API enablement, the
 bucket birth, the rate-limit secret and the alert channel are still approved
@@ -63,8 +73,9 @@ is committed) is a new plan with a new digest and a new approval.
    `tibotattle-verifier@tibotattle-prod.iam.gserviceaccount.com` (operation
    `verifier-iam:bind:roles/iam.serviceAccountTokenCreator|user:adamallcock@gmail.com|`).
    The verifier account's only other grant is `run.invoker` on the service.
-2. Refresh cadence (C3): decided after the production-scale measurement.
-   `scheduler.analytics-refresh.schedule` is committed `null` (state
+2. Refresh cadence (C3): the round 15 decision deferred it until the
+   production-scale measurement. The current desired state now pins it.
+   In that rehearsal, `scheduler.analytics-refresh.schedule` is `null` (state
    `PAUSED`), so pass 1 skips the scheduler operations: the trigger create is
    deferred (`SCHEDULER_CADENCE_UNSET`) and no pause is planned. When the owner
    supplies the cadence, it is committed and a later plan creates the trigger
@@ -78,7 +89,7 @@ after a clear yes:
 |---|---|---|
 | 1 | 2 | Enables the APIs (one `gcloud services enable` call; there is no authorization token) |
 | 2 | 4 | Creates the bucket (`--authorize=bucket-birth:tibotattle-prod:tibotattle-quarantine`) |
-| 3 | 5 | OPS-2 pass 1 (`--authorize=<planDigest>`): one approval over the 30 listed operations |
+| 3 | 5 | OPS-2 pass 1 (`--authorize=<planDigest>`): one approval over the 34 listed operations |
 | 4 | 7 | Generates `POSTGRES_RATE_LIMIT_SECRET` version 1 straight into Secret Manager |
 | 4b | 9 | OPS-2 pass 1b (`--authorize=<planDigest>`): the builder's `roles/storage.objectViewer` on `gs://tibotattle-prod_cloudbuild`, one operation. Skipped when the bucket existed before pass 1, which then binds it |
 | 5 | 11 | Creates the production alert channel (`--authorize=<planDigest>`) |
@@ -135,13 +146,13 @@ node scripts/gcp-infra.mjs plan --environment=production > "$SCRATCH/prod-plan-0
 
 Expect `exit=2`, `summary.refused` 0, `blockers` exactly
 `["BUCKET_ABSENT", "BUCKET_PROOF_UNPINNED"]`, `findings` exactly
-`["BUCKET_ABSENT", "BUCKET_PROOF_UNPINNED", "BUILD_SOURCE_BUCKET_ABSENT"]`, 30
-executable and 11 deferred operations. `BUILD_SOURCE_BUCKET_ABSENT` means no
+`["BUCKET_ABSENT", "BUCKET_PROOF_UNPINNED", "BUILD_SOURCE_BUCKET_ABSENT"]`, 34
+executable and 12 deferred operations. `BUILD_SOURCE_BUCKET_ABSENT` means no
 `gcloud builds submit` has run in the project yet, so the default Cloud Build
 bucket does not exist. If it does exist, the finding is absent and the plan
-binds instead of creating: 30 executable, 10 deferred, because the bind is
+binds instead of creating: 34 executable, 11 deferred, because the bind is
 executable rather than deferred. In that case pass 1 runs the bind: step 5's
-plan has no finding (30 executable, 10 deferred), its `remaining` has 0
+plan has no finding (34 executable, 11 deferred), its `remaining` has 0
 executable, step 6's reasons omit the binding, step 9's plan has 0
 executable, and pass 1b (approval 4b) is skipped. Stop on a refused
 operation, any other finding, or any live plane resource you did not expect.
@@ -199,22 +210,22 @@ node -e 'const p=require(process.argv[1]);console.log(p.planDigest, JSON.stringi
 ```
 
 Expect exit 0, `findings` exactly `["BUILD_SOURCE_BUCKET_ABSENT"]`, no
-blockers, 30 executable, 11 deferred, 0 refused. If the default Cloud Build
-bucket already exists (step 3), expect no finding, 30 executable and 10
+blockers, 34 executable, 12 deferred, 0 refused. If the default Cloud Build
+bucket already exists (step 3), expect no finding, 34 executable and 11
 deferred, with the builder's binding executable in this pass.
 The owner approves this list and its `planDigest`:
 
-- executable: six service accounts; the verifier's token-creator grant for
+- executable: seven service accounts; the verifier's token-creator grant for
   the owner's account (C2); the custom
-  role `tibotattleQuarantineStore`; six project bindings (Cloud SQL client
-  and instance user for runtime and migrator, the builder's log writer, and
-  the runtime's bucket-scoped custom role); the `tibotattle-images`
+  role `tibotattleQuarantineStore`; eight project bindings (Cloud SQL client
+  and instance user for runtime, migrator and catalog operator, the builder's
+  log writer, and the runtime's bucket-scoped custom role); the `tibotattle-images`
   repository and its builder writer binding; the four secret containers
   (`IDENTITY_LINK_SECRET`, `POSTGRES_RATE_LIMIT_SECRET`,
   `ENVELOPE_PUBLIC_JWK`, `ENVELOPE_PRIVATE_JWK`) and the runtime's accessor
   binding on each; the `tibotattle-primary` instance, its database and its
-  two IAM users (`tibotattle-runtime@tibotattle-prod.iam`,
-  `tibotattle-migrator@tibotattle-prod.iam`); the `_Default` sink's
+  three IAM users (`tibotattle-runtime@tibotattle-prod.iam`,
+  `tibotattle-migrator@tibotattle-prod.iam` and `tibotattle-catalog-ops@tibotattle-prod.iam`); the `_Default` sink's
   request-log exclusion; and `build-source-bucket:create`, the project's
   default Cloud Build bucket. That is `gcloud storage buckets create
   gs://tibotattle-prod_cloudbuild --project=tibotattle-prod
@@ -225,9 +236,9 @@ The owner approves this list and its `planDigest`:
 - deferred: the builder's `roles/storage.objectViewer` on that bucket
   (`BUILD_SOURCE_BUCKET_ABSENT`; the next plan binds it once readback lists
   the bucket in the project); the service and its two invoker bindings
-  (`TELEMETRY_STORAGE_NAMESPACE_UNASSIGNED`), the migration and refresh jobs
-  and the scheduler's executor binding on the refresh job
-  (`BOOTSTRAP_IMAGE_REQUIRED`), D-OPS4's maintenance job, its every-minute
+  (`TELEMETRY_STORAGE_NAMESPACE_UNASSIGNED`), the migration, refresh and manual catalog operator jobs
+  and the scheduler's executor binding on the refresh job (the operator has
+  no scheduler trigger or executor grant), all on `BOOTSTRAP_IMAGE_REQUIRED`, D-OPS4's maintenance job, its every-minute
   trigger `tibotattle-maintenance-trigger` and the scheduler's executor
   binding on it (`TELEMETRY_STORAGE_NAMESPACE_UNASSIGNED`: the job reads the
   namespace), and the trigger
@@ -248,9 +259,9 @@ node scripts/gcp-infra.mjs apply --environment=production --authorize=<planDiges
 ```
 
 Expect exit 0 and `remaining` with 1 executable (the builder's binding, now
-that the bucket exists) and 10 deferred. Cloud SQL
-takes several minutes. No trigger exists, and the scheduler account has no
-executor grant, so nothing can start a job. If the bucket already existed
+that the bucket exists) and 11 deferred. Cloud SQL
+takes several minutes. No trigger exists in this first-pass rehearsal, and the scheduler account has no
+executor grant. If the bucket already existed
 (step 3), expect 0 executable remaining. Stop on the staging runbook's
 step 7 conditions.
 
@@ -272,8 +283,8 @@ gcloud scheduler jobs list --location=us-east1 --project=tibotattle-prod --forma
 
 Expect exit 0 with no finding, then exit 2 whose reasons are the
 builder's binding on `tibotattle-prod_cloudbuild` (executable, applied in
-step 9) and the six non-clean deferrals of step 5 (the service, its two
-invoker bindings, both jobs and the executor binding), and an empty
+step 9) and the non-clean deferrals of step 5 (the service, its two
+invoker bindings, the jobs and the scheduled-job executor bindings), and an empty
 scheduler list (the trigger waits
 for the cadence). The readback is the post-apply proof of the logging
 exclusion. Keep the files; they are content-free.
@@ -467,7 +478,7 @@ Applying the alert policies is a later, separately authorized step.
 | Step | Gate |
 |---|---|
 | Bootstrap image: `node scripts/gcp-production-rollout.mjs build --environment=production --commit=<commit>`, then the same with `--authorize=build:production:<commit> --execute` | Pass 1b applied (step 9), or the binding applied in pass 1 when the bucket already existed. The dry run must show `"buildSource": { "bucket": "tibotattle-prod_cloudbuild", "sourceDir": "gs://tibotattle-prod_cloudbuild/source" }` and `--gcs-source-staging-dir=gs://tibotattle-prod_cloudbuild/source` on the submit; `build` refuses before the lock on `ROLLOUT_BUILD_SOURCE_BUCKET_*` (`docs/runbooks/gcp-rollout.md`, step 4: re-apply OPS-2 for `UNAVAILABLE` or a missing binding; escalate to the owner for `FOREIGN` or a public member). OPS-10 takes the production lock by pushing `refs/heads/codex/production-deployment-lock`, the ref the Cloudflare production deploys share. No push of it is authorized yet: the owner must authorize that push, and the build, explicitly |
-| Pass 2: `plan` and `apply --environment=production --bootstrap-image-digest=<digest> --bootstrap-source-commit=<commit>` | The image and the namespace pin (step 8). Creates the migration, refresh and maintenance jobs, then D-OPS4's maintenance trigger at its pinned `* * * * *` cadence: the trigger create, its pause, and only then the scheduler's executor grant on `tibotattle-maintenance`, the order the refresh trigger follows below. The trigger stays `PAUSED` until OPS-3 resumes it at cutover. It does not grant the scheduler account `roles/run.jobsExecutor` on the refresh job: that grant waits with the refresh trigger (`SCHEDULER_CADENCE_UNSET`), so nothing can start the refresh or migration job. A new plan digest, so a new per-pass approval (C1) |
+| Pass 2: `plan` and `apply --environment=production --bootstrap-image-digest=<digest> --bootstrap-source-commit=<commit>` | The image and the namespace pin (step 8). Creates the migration, refresh, maintenance and manual catalog operator jobs, then D-OPS4's maintenance trigger at its pinned `* * * * *` cadence: the trigger create, its pause, and only then the scheduler's executor grant on `tibotattle-maintenance`, the order the refresh trigger follows below. The trigger stays `PAUSED` until OPS-3 resumes it at cutover. It does not grant the scheduler account `roles/run.jobsExecutor` on the refresh job: that grant waits with the refresh trigger (`SCHEDULER_CADENCE_UNSET`), so nothing can start the refresh or migration job. A new plan digest, so a new per-pass approval (C1) |
 | The service and its invoker bindings | Created in pass 2 with the jobs: ROUTES-R12 dropped `GOOGLE_OIDC_CLIENT_SECRET` and `APPLE_PRIVATE_KEY` from CR-3 and the service template. They need the namespace pin (step 8) and the bootstrap image |
 | Migrate and roll (PROD-3) | `docs/runbooks/gcp-rollout.md`, with the image and the edge in place, and step 10 reading `match` for the pinned version |
 | Create the trigger | After the production-scale measurement the owner supplies the refresh cadence (C3). Commit it as `scheduler.analytics-refresh.schedule`, then `plan` and `apply` under a new digest and a new per-pass approval. The plan is three operations in this order: the trigger create, its pause, and then the scheduler's executor grant. Cloud Scheduler creates the trigger `ENABLED`, but the account holds no grant until the pause has succeeded, and apply stops at a failed operation, so nothing can start the job in between. Check the result with `gcloud scheduler jobs describe tibotattle-analytics-refresh-trigger --location=us-east1 --project=tibotattle-prod --format="value(state)"`, which must read `PAUSED`. If the pause fails the trigger is `ENABLED` but the account holds no grant, so it cannot run the job; re-plan, and the repair plan pauses it and then grants. If the plan blocks on `SCHEDULER_CREATE_EXECUTOR_BOUND:analytics-refresh`, the account already holds a grant on the job (an earlier pass 2 that bound it, or a trigger removed by hand), and an `ENABLED` trigger created now could start the job before its pause: stop, and the owner removes `roles/run.jobsExecutor` for the scheduler account on `tibotattle-analytics-refresh` with an exact-target `gcloud run jobs remove-iam-policy-binding`, then re-plans. Apply never removes a grant |

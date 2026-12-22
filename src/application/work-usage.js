@@ -143,13 +143,32 @@ export function createWorkUsageService({
   idleMs = 300_000,
   maximumSnapshots = 2,
   snapshotStore = null,
+  catalogIdentity = () => null,
 } = {}) {
+  if (typeof catalogIdentity !== "function") throw new TypeError("catalogIdentity must be a function");
   const snapshots = new Map();
   let active = null;
   let closed = false;
   const completed = new Map();
   const writes = new Set();
-  const cacheKey = q => JSON.stringify([q.period, q.scope ?? null]);
+  // The companion starts listening before the held feed finishes loading.
+  // The first query captures its identity after the server's ready gate.
+  let currentCatalog = null;
+  const cacheKey = q => JSON.stringify([currentCatalog, q.period, q.scope ?? null]);
+  function synchronizeCatalog() {
+    const next = catalogIdentity();
+    if (next !== currentCatalog) {
+      currentCatalog = next;
+      for (const entry of snapshots.values()) dispose(entry);
+      completed.clear();
+    }
+    return currentCatalog;
+  }
+  function storeQuery(query, identity) {
+    // Existing compiled snapshots predate catalog identities. Preserve their
+    // storage keys while isolating every remotely bound catalog.
+    return { ...query, ...(identity === null || identity.startsWith("compiled:") ? {} : { catalogIdentity: identity }) };
+  }
   const authoritative = result => result.status === "available"
     && result.generation?.status === "complete" && result.metadata?.status === "available";
   function retain(entry) {
@@ -159,10 +178,10 @@ export function createWorkUsageService({
       fromMs: entry.fromMs, toMs: entry.toMs, namesAvailable: true });
     while (completed.size > maximumSnapshots) completed.delete(completed.keys().next().value);
     if (!snapshotStore) return;
-    const write = Promise.resolve().then(() => snapshotStore.write({
+    const write = Promise.resolve().then(() => snapshotStore.write(storeQuery({
       period: entry.period, scope: entry.requestedScope,
       ...(entry.exactWindow ? { endAt: new Date(entry.toMs).toISOString() } : {}),
-    }, { ...entry.result, fromMs: entry.fromMs, toMs: entry.toMs })).catch(() => {});
+    }, entry.catalogIdentity), { ...entry.result, fromMs: entry.fromMs, toMs: entry.toMs })).catch(() => {});
     writes.add(write);
     void write.finally(() => writes.delete(write));
   }
@@ -188,10 +207,12 @@ export function createWorkUsageService({
     async query(input) {
       const q = validateWorkUsageQuery(input);
       if (closed) throw workUsageError("work_usage_unavailable");
+      const queryCatalog = synchronizeCatalog();
       // Read only a validated local snapshot, never wait for aggregation here.
       let restored = null;
       if (!q.snapshotId && !q.sourceSnapshotId && !completed.has(cacheKey(q)) && snapshotStore) {
-        try { restored = await snapshotStore.read(q); } catch { /* Optional cache. */ }
+        try { restored = await snapshotStore.read(storeQuery(q, queryCatalog)); } catch { /* Optional cache. */ }
+        if (synchronizeCatalog() !== queryCatalog) throw workUsageError("work_usage_snapshot_changed");
         if (closed) throw workUsageError("work_usage_unavailable");
       }
       sweep();
@@ -250,6 +271,7 @@ export function createWorkUsageService({
                 && (retained?.result.generation?.fingerprint ?? retained?.result.generation) !== expectedGeneration))) retained = null;
           entry = {
             id: newId(),
+            catalogIdentity: queryCatalog,
             period: q.period,
             requestedScope: q.scope,
             anchorToMs,
@@ -267,8 +289,10 @@ export function createWorkUsageService({
           active = entry;
           const selected = entry;
           Promise.resolve()
-            .then(() =>
-              build(
+            .then(() => {
+              if (synchronizeCatalog() !== selected.catalogIdentity || selected.controller.signal.aborted)
+                throw workUsageError("work_usage_snapshot_changed");
+              return build(
                 {
                   period: selected.period,
                   exactWindow: selected.exactWindow,
@@ -277,10 +301,10 @@ export function createWorkUsageService({
                   scope: selected.requestedScope,
                 },
                 { signal: selected.controller.signal },
-              ),
-            )
+              );
+            })
             .then((result) => {
-              if (!snapshots.has(selected.id)) return;
+              if (synchronizeCatalog() !== selected.catalogIdentity || !snapshots.has(selected.id)) return;
               if (result.status === "available" && selected.expectedGeneration !== undefined &&
                   selected.expectedGeneration !== (result.generation?.fingerprint ?? result.generation)) {
                 throw workUsageError("work_usage_snapshot_changed");
@@ -384,6 +408,8 @@ export function createWorkUsageService({
         }
       }
       const display = retained?.namesAvailable === false ? {} : await enrich({ result, rows: report.rows });
+      if (synchronizeCatalog() !== queryCatalog)
+        throw workUsageError("work_usage_snapshot_changed");
       if (!snapshots.has(entry.id) || entry.controller.signal.aborted)
         throw workUsageError("work_usage_snapshot_expired");
       return {

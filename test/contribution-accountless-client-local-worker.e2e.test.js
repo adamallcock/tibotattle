@@ -41,6 +41,28 @@ function runBounded(command, args, label) {
   return result.stdout;
 }
 
+// Match the v1.1 retention setup in the Worker accountless ownership tests.
+// Base D1 migrations alone cannot revoke a device with accepted history.
+// Only install these bridges in the disposable local test database.
+function installSyntheticHistoryBridge(stateDirectory) {
+  for (const migration of [
+    "typed-ingestion-migrations/0002_delivery_journal.sql",
+    "ingestion-bridge-migrations/0001_v11_delivery_bridge.sql",
+    "ingestion-bridge-migrations/0002_legacy_fit_authority.sql",
+    "ingestion-isolation-migrations/0005_opt_out_retains_history.sql",
+  ]) {
+    runBounded(wrangler, [
+      "d1", "execute", "USAGE_MONITOR_DB", "--local", "--persist-to", stateDirectory,
+      "--file", resolve(workerDirectory, migration), "--json",
+    ], "local history bridge migration");
+  }
+  assert.deepEqual(d1Rows(stateDirectory, `
+    INSERT INTO storage_source_state(singleton, source_id)
+    VALUES (1, 'synthetic-accountless-client-source')
+    RETURNING singleton
+  `), [{ singleton: 1 }]);
+}
+
 function enableSyntheticV11Cutover(stateDirectory) {
   // The migrated schema intentionally starts v1.1 staged. This explicit
   // cutover is confined to the disposable local D1 used by this proof; it is
@@ -224,6 +246,10 @@ function accountlessCounts(stateDirectory) {
       (SELECT COUNT(*) FROM participants WHERE owner_kind = 'accountless') AS accountless_participants,
       (SELECT COUNT(*) FROM device_credentials WHERE authority_kind = 'accountless') AS accountless_devices,
       (SELECT COUNT(*) FROM device_credentials WHERE authority_kind = 'accountless' AND state = 'active') AS active_accountless_devices,
+      (SELECT COUNT(*) FROM accountless_public_history_retention AS retained
+         JOIN telemetry_v11_domain_heads AS head ON head.participant_id = retained.participant_id
+           AND head.generation_id = retained.generation_id AND head.revision = retained.head_revision
+      ) AS retained_heads,
       (SELECT COUNT(*) FROM telemetry_v11_chunks) AS v11_chunks,
       (SELECT COUNT(*) FROM telemetry_v11_chunks WHERE length(r2_key) > 0) AS encrypted_v11_objects,
       (SELECT COUNT(*) FROM telemetry_v11_records) AS v11_records,
@@ -271,6 +297,7 @@ test("accountless client reaches a migrated local Worker with renewal, replay, d
       "--persist-to",
       stateDirectory,
     ], "local Worker migration");
+    installSyntheticHistoryBridge(stateDirectory);
     enableSyntheticV11Cutover(stateDirectory);
     const ownerFixture = createLocalOwnerFixture({
       origin,
@@ -358,6 +385,7 @@ test("accountless client reaches a migrated local Worker with renewal, replay, d
     await stopWorker(worker);
     worker = null;
     const afterFirst = accountlessCounts(stateDirectory);
+    assert.equal(afterFirst.retained_heads, 0);
     assert.equal(afterFirst.enrollments, 1);
     assert.equal(afterFirst.active_enrollments, 1);
     assert.equal(afterFirst.upload_owners, 1);
@@ -393,7 +421,7 @@ test("accountless client reaches a migrated local Worker with renewal, replay, d
     for (const key of [
       "enrollments", "upload_owners", "v11_authorizations", "accountless_participants",
       "accountless_devices", "v11_chunks", "encrypted_v11_objects", "v11_records", "usage_records", "quota_records",
-      "session_records", "contributions", "accepted_contributions", "upload_authorizations",
+      "retained_heads", "session_records", "contributions", "accepted_contributions", "upload_authorizations",
     ]) assert.equal(afterRetry[key], afterFirst[key], `retry changed ${key}`);
 
     worker = startWorker({ port, stateDirectory, ownerFixture });
@@ -441,12 +469,15 @@ test("accountless client reaches a migrated local Worker with renewal, replay, d
     await stopWorker(worker);
     worker = null;
     const afterDisconnect = accountlessCounts(stateDirectory);
+    assert.equal(afterDisconnect.retained_heads, 1);
     assert.equal(afterDisconnect.active_enrollments, 0);
     assert.equal(afterDisconnect.active_upload_owners, 0);
     assert.equal(afterDisconnect.active_v11_authorizations, 0);
     assert.equal(afterDisconnect.active_accountless_devices, 0);
     assert.equal(afterDisconnect.enrollments, afterFirst.enrollments);
-    assert.equal(afterDisconnect.v11_records, afterFirst.v11_records);
+    for (const key of [
+      "v11_chunks", "encrypted_v11_objects", "v11_records", "usage_records", "quota_records", "session_records",
+    ]) assert.equal(afterDisconnect[key], afterFirst[key], `disconnect changed ${key}`);
 
     await withContributionDeviceSecret({
       backend,

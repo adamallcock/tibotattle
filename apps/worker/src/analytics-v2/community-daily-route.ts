@@ -39,8 +39,28 @@
  *   (cache-windows-sql.ts), omitted when no window has evidence or the read
  *   fails, and withheld unless it is the full 4-window x 10-band shape;
  * - Cache-Control is `public, max-age=300`, or `no-store` when the allowance
- *   read is temporarily unavailable; every error is production's envelope
- *   with `no-store`.
+ *   read is temporarily unavailable, when the catalog binding is degraded
+ *   (compiled_fault or stale), or when a stored stamp is newer than the
+ *   binding's snapshot; every error is production's envelope with `no-store`.
+ *
+ * Catalog binding (S-ORIGIN Phase A, origin-catalog.ts). One snapshot of the
+ * pinned catalog is taken per request (the static compiled snapshot when no
+ * binding is composed, which is exactly the behaviour above):
+ * - spend is current only when its own registry is the pinned catalog's
+ *   (strict, registry-keyed; the row's manifest stamp plays no part), and a
+ *   completed equivalence is accepted only against the snapshot's identity:
+ *   one serving-equivalence read per head batch for the bundled kernel and
+ *   the snapshot's registry and method, under any manifest version of that
+ *   kernel (S-ORIGIN Phase K, reprice-read.ts);
+ * - the stored preview is served only under the stamp it was computed with
+ *   (or as a stamp-1 preview under a compiled-equivalent pin), and the v1.5
+ *   and v1.4 breakdowns name the pinned manifest's public roster (the
+ *   compiled current roster otherwise; drift in that roster withholds the
+ *   breakdowns, never the days, as the legacy handler does since d4bf32371);
+ *   the v1.3 block stays the frozen catalog-baseline roster;
+ * - a daily cell is public only when both its provider and its model are
+ *   catalogued (compiled or pinned) or a sentinel, and cache retention ranks
+ *   catalogued models only; a removed name sets the existing truncation flag.
  *
  * Interim frozen public read (OD-10, interim-public-read.ts). With no
  * published day anywhere in analytics_v2_published_daily and one frozen
@@ -90,13 +110,10 @@ import {
   CACHE_RETENTION_METHOD,
   CACHE_RETENTION_PUBLIC_SCHEMA_VERSION,
   CACHE_RETENTION_WINDOWS,
-  isCurrentCommunityDailySpend,
   type PublicAllowanceBreakdownsCacheRow,
   type PublicCacheRetentionSeries,
 } from "../../vendor/analytics-d43c8f92/entry";
-// The legacy and current preview contracts retain the same byte bound.
-// Read the reviewed frozen bound directly; it is not re-exported by entry.ts.
-import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "../../vendor/analytics-d43c8f92/apps/worker/src/admin-community-allowance";
+import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "../admin-community-allowance";
 import {
   ANALYTICS_V2_CACHE_RETENTION_BAND_IDS,
   composeAnalyticsV2CacheRetentionSeries,
@@ -107,11 +124,11 @@ import { compiledBaselineCatalogManifest } from "../postgres-catalog-store";
 import { ANALYTICS_V2_SINGLETON_ID, ANALYTICS_V2_TABLES, type OriginRouteModule } from "./contract";
 import { analyticsV2BaselineRunStamp, analyticsV2BundledKernelIdentity,
   analyticsV2KernelRegistry, resolveAnalyticsV2Kernel, type AnalyticsV2RunStamp } from "./kernel";
-import { analyticsV2RepriceTarget, readAnalyticsV2RepriceMetadata, validAnalyticsV2RepriceStoredReceipt } from "./reprice-read";
+import { analyticsV2RepriceTarget, readAnalyticsV2RepriceMetadata, readAnalyticsV2ServingEquivalences, validAnalyticsV2RepriceStoredReceipt } from "./reprice-read";
 import { ANALYTICS_V2_REPRICE_LIMITS, ANALYTICS_V2_REPRICE_TABLES } from "./reprice";
 import { readAnalyticsV2ExclusionsFromClient } from "./owners";
 import {
-  isHistoricalPublishedSpend, isKernel10PublishedDailyPayload, isKernel28PublishedDailyPayload,
+  isHistoricalPublishedDailyPayload, isHistoricalPublishedSpend, isKernel10PublishedDailyPayload, isKernel28PublishedDailyPayload,
   KERNEL28_SPEND_IDENTITY, type HistoricalSpendIdentity,
 } from "./published-spend-compatibility";
 import {
@@ -127,6 +144,24 @@ import {
 } from "./public-allowance-breakdowns-v13";
 import { projectPublicAllowanceGraphForGcp, validReadableAdminCommunityAllowancePreview } from "./allowance-projection";
 import { withCurrentPublicModelMetadata } from "./public-model-metadata-current";
+import {
+  COMPILED_ORIGIN_CATALOG_SNAPSHOT,
+  isCurrentSpendFor,
+  originServedNoStore,
+  originUnseenStamp,
+  previewAdmission,
+  sameSpendIdentity,
+  type OriginCatalogSnapshot,
+  type OriginCatalogView,
+  type OriginCatalogPricing,
+  type OriginPublicNames,
+  type SpendIdentity,
+} from "./origin-catalog";
+import { readPriorPreviewCatalog, readPriorPublishedCatalogPricing } from "./origin-published-catalog-pricing";
+import { catalogTrustedKeys, CATALOG_KEY_CHANNELS, type CatalogKeyChannel } from "../catalog-manifest-keys";
+import { originCellIsPublic } from "./origin-catalog-rules";
+import { ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT, readAnalyticsV2CatalogPublicDisclosures,
+  type AnalyticsV2CatalogPublicDisclosure } from "./catalog-recompute-store";
 
 export const ANALYTICS_V2_COMMUNITY_DAILY_PATH = "/api/v1/community/daily" as const;
 export const ANALYTICS_V2_COMMUNITY_DAILY_SCHEMA_VERSION = "community-daily-read-v1.0" as const;
@@ -159,8 +194,15 @@ const DECIMAL_REVISION = /^[1-9][0-9]{0,15}$/u;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const READ_TIMEOUT_MILLISECONDS = 5_000;
 const OPTION_KEYS: ReadonlySet<string> = new Set([
-  "pool", "schema", "clock", "originMode", "assertPublicReadAllowed",
+  "pool", "schema", "clock", "originMode", "assertPublicReadAllowed", "catalogBinding", "catalogKeyChannel",
 ]);
+const CATALOG_STATUSES: ReadonlySet<string> = new Set(["compiled", "bound", "compiled_fault"]);
+
+/** The route's view of the origin catalog binding (origin-catalog-binding.ts). */
+export interface AnalyticsV2CommunityDailyCatalogBinding {
+  snapshot(): OriginCatalogSnapshot;
+  requestRefresh(): void;
+}
 
 export interface AnalyticsV2CommunityDailyRouteOptions {
   readonly pool: PostgresPool;
@@ -177,6 +219,14 @@ export interface AnalyticsV2CommunityDailyRouteOptions {
    * route reads exactly as before.
    */
   readonly assertPublicReadAllowed?: (request: Request) => Promise<void>;
+  /**
+   * The origin's catalog binding. Absent, every request reads under the
+   * static compiled snapshot, which is the pre-binding behaviour exactly
+   * (fast-path, IAM test and test compositions).
+   */
+  readonly catalogBinding?: AnalyticsV2CommunityDailyCatalogBinding;
+  /** The host's pinned signing-key channel, used to reverify prior published heads. */
+  readonly catalogKeyChannel?: CatalogKeyChannel;
 }
 
 /** The IN-1 route-module shape; the composition root wraps it with defineOriginRouteModule(). */
@@ -192,19 +242,25 @@ interface StoredDailyRow {
   readonly released_at: unknown;
   readonly payload_text: unknown;
   readonly payload_sha256: unknown;
+  readonly manifest_version: unknown;
 }
+
+interface StoredPreview { readonly text: string | null; readonly manifestVersion: number; }
 
 type SpendProofHead = { readonly day: string; readonly revision: number; readonly payloadSha256: string };
 type SpendProofTarget = ReturnType<typeof analyticsV2RepriceTarget>;
 
 interface StoredRead {
+  readonly priorPreviewCatalog: OriginCatalogView | null;
   readonly rows: readonly StoredDailyRow[];
   readonly historicalSpendDays: ReadonlySet<string>;
   readonly spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>;
+  readonly priorCatalogPricing: ReadonlyMap<string, OriginCatalogView>;
   /** The preview's jsonb text, null when absent, or undefined when its read failed. */
-  readonly previewText: string | null | undefined;
+  readonly preview: StoredPreview | null | undefined;
   /** The cache windows, or null when their read failed. */
   readonly cacheWindows: readonly AnalyticsV2CacheWindowRows[] | null;
+  readonly catalogDisclosures: readonly AnalyticsV2CatalogPublicDisclosure[];
   /**
    * The frozen export's stored row, only when no day is published anywhere
    * and the export exists; null in every other state.
@@ -212,11 +268,26 @@ interface StoredRead {
   readonly interim: unknown;
 }
 
+// The compiled baseline has no signed document or publication timestamp.
+// Keep that identity distinct from signed descriptors on the public wire.
+const COMPILED_PUBLICATION = Object.freeze({
+  pricing: Object.freeze({ manifestVersion: 1 as const, ...COMPILED_ORIGIN_CATALOG_SNAPSHOT.spendIdentity }),
+  publicNames: COMPILED_ORIGIN_CATALOG_SNAPSHOT.publicNames,
+});
+type PublishedPricing = OriginCatalogPricing | typeof COMPILED_PUBLICATION.pricing;
+
+/** A served day: exactly these keys reach the response. */
 interface PublishedDay {
   readonly day: string;
   readonly revision: number;
   readonly releasedAt: string;
   payload: unknown;
+}
+
+/** A verified day and its stored manifest stamp for provenance and freshness checks. */
+interface VerifiedDay {
+  readonly day: PublishedDay;
+  readonly manifestVersion: number;
 }
 
 function configurationError(code: string): never {
@@ -376,7 +447,8 @@ function dailySql(schema: string): string {
        to_char(p.released_at::timestamptz AT TIME ZONE 'UTC',
          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS released_at,
        p.payload::text AS payload_text,
-       p.payload_sha256::text AS payload_sha256
+       p.payload_sha256::text AS payload_sha256,
+       p.manifest_version::text AS manifest_version
   FROM ${table(schema, ANALYTICS_V2_TABLES.publishedDaily)} p
  WHERE p.day::date BETWEEN $1::date AND $2::date
  ORDER BY p.day::date`;
@@ -423,7 +495,9 @@ async function readInterim(client: PostgresClient, schema: string): Promise<unkn
 }
 
 function previewSql(schema: string): string {
-  return `SELECT v.preview::text AS preview_text
+  return `SELECT CASE WHEN octet_length(v.preview::text) <= ${2 * PREVIEW_CACHE_JSON_LIMIT_BYTES}
+    THEN v.preview::text ELSE NULL END AS preview_text,
+       v.manifest_version::text AS manifest_version
   FROM ${table(schema, ANALYTICS_V2_TABLES.preview)} v
  WHERE v.id = ${ANALYTICS_V2_SINGLETON_ID}`;
 }
@@ -458,6 +532,9 @@ async function readStored(
   from: string,
   to: string,
   nowMs: number,
+  spendIdentity: SpendIdentity,
+  catalog: OriginCatalogSnapshot,
+  catalogKeyChannel?: CatalogKeyChannel,
 ): Promise<StoredRead> {
   return withPostgresRead(pool, async (client) => {
     const daily = await client.query<StoredDailyRow>(dailySql(schema), [from, to]);
@@ -467,25 +544,49 @@ async function readStored(
     if (interim !== null) {
       // The frozen answer is the export alone: this line's own preview and
       // cache bands are not mixed into it.
-      return { rows: daily.rows, historicalSpendDays: new Set<string>(), spendEquivalences: new Map(), previewText: null, cacheWindows: null, interim };
+      return { rows: daily.rows, historicalSpendDays: new Set<string>(), spendEquivalences: new Map(),
+        priorCatalogPricing: new Map(), priorPreviewCatalog: null, preview: null, cacheWindows: null, catalogDisclosures: [], interim };
     }
-    const preview = await optionalRead(client, "analytics_v2_preview_read", async () => {
-      const result = await client.query<{ preview_text: unknown }>(previewSql(schema));
+    const preview = await optionalRead(client, "analytics_v2_preview_read", async (): Promise<StoredPreview | null> => {
+      const result = await client.query<{ preview_text: unknown; manifest_version: unknown }>(previewSql(schema));
       if (!Array.isArray(result?.rows) || result.rows.length > 1) throw new Error("preview shape");
-      const text = result.rows[0]?.preview_text ?? null;
+      const row = result.rows[0];
+      if (row === undefined) return null;
+      const text = row.preview_text ?? null;
       if (text !== null && typeof text !== "string") throw new Error("preview shape");
-      return text;
+      // The column is NOT NULL with CHECK >= 1; anything else is an unreadable preview.
+      if (typeof row.manifest_version !== "string" || !DECIMAL_REVISION.test(row.manifest_version)
+        || !Number.isSafeInteger(Number(row.manifest_version))) throw new Error("preview shape");
+      return { text, manifestVersion: Number(row.manifest_version) };
     });
+    const rollbackPinEventNo = (catalog.pin?.mode === "pinned" || catalog.pin?.mode === "frozen")
+      && catalog.pin.version === catalog.effectiveVersion ? catalog.pinEventNo : null;
+    const priorPreviewCatalog = preview && catalogKeyChannel !== undefined && preview.manifestVersion !== catalog.effectiveVersion
+      ? await optionalRead(client, "analytics_v2_prior_preview_catalog", () => readPriorPreviewCatalog(client, {
+        schema, version: preview.manifestVersion, effectiveVersion: catalog.effectiveVersion,
+        generatedAtMs: previewGeneratedAtMs(preview.text), nowMs, trustedKeys: catalogTrustedKeys(catalogKeyChannel),
+        rollbackPinEventNo,
+      })) : null;
     const cacheWindows = await optionalRead(client, "analytics_v2_cache_read",
       () => readAnalyticsV2CacheWindowRows(client, schema, nowMs));
     const historicalSpendDays = await optionalRead(client, "analytics_v2_historical_spend",
       () => readHistoricalSpendDays(client, schema, daily.rows));
+    // A previously published head keeps its original amount while a newer
+    // catalog is being replayed. Reverify the exact signed manifest named by
+    // each head, with a bounded number of distinct versions per request.
+    const priorCatalogPricing = catalogKeyChannel === undefined || (catalog.effectiveVersion < 2 && rollbackPinEventNo === null)
+      ? new Map<string, OriginCatalogView>()
+      : await optionalRead(client, "analytics_v2_prior_catalogs", () => readPriorPublishedCatalogPricing(client, {
+        schema, rows: daily.rows, effectiveVersion: catalog.effectiveVersion, nowMs,
+        trustedKeys: catalogTrustedKeys(catalogKeyChannel), rollbackPinEventNo,
+      }));
     // Retain completed kernel 28 proofs under their original pricing identity.
     // A current proof takes priority, and neither proof can change stored data.
     const spendEquivalences = await optionalRead(client, "analytics_v2_spend_equivalence", async () => {
       const output = new Map<string, HistoricalSpendIdentity>();
       const identity = analyticsV2BundledKernelIdentity();
       if (identity === null) return output;
+      const catalogCoreSha256 = await catalog.catalogCoreSha256;
       const stamp = analyticsV2BaselineRunStamp(resolveAnalyticsV2Kernel(identity), identity.computeSha256 ?? null);
       const target = analyticsV2RepriceTarget(stamp);
       const retainedKernel = analyticsV2KernelRegistry()[27];
@@ -499,16 +600,26 @@ async function readStored(
         try {
           const payload = JSON.parse(row.payload_text);
           if (!payload || typeof payload !== "object" || Array.isArray(payload)
-            || !payload.apiEquivalentSpend || isCurrentCommunityDailySpend(payload.apiEquivalentSpend)) return [];
+            || !payload.apiEquivalentSpend || isCurrentSpendFor(payload.apiEquivalentSpend, spendIdentity)) return [];
           return [{ day: row.day, revision: Number(row.revision), payloadSha256: row.payload_sha256 }];
         } catch { return []; }
       });
       for (let start = 0; start < heads.length; start += ANALYTICS_V2_REPRICE_LIMITS.days) {
         const batch = heads.slice(start, start + ANALYTICS_V2_REPRICE_LIMITS.days);
-        const proof = await readDailySpendEquivalences(client, schema, stamp, target, batch);
+        if (catalog.effectiveVersion >= 2 && typeof catalogCoreSha256 === "string") {
+          const boundProof = await readAnalyticsV2ServingEquivalences(client, { schema, kernelId: target.kernelId,
+            registrySha256: spendIdentity.registrySha256, pricingMethodVersion: spendIdentity.pricingMethodVersion,
+            catalogCoreSha256, heads: batch });
+          for (const [day, equivalent] of boundProof) output.set(day, equivalent);
+        }
+        // Historical proof identities are valid only under the compiled price identity.
+        if (!sameSpendIdentity(spendIdentity, COMPILED_ORIGIN_CATALOG_SNAPSHOT.spendIdentity)) continue;
+        const remainingBatch = batch.filter(({ day }) => !output.has(day));
+        if (remainingBatch.length === 0) continue;
+        const proof = await readDailySpendEquivalences(client, schema, stamp, target, remainingBatch);
         for (const [day, equivalent] of proof) output.set(day, equivalent);
         if (retainedTarget) {
-          const remaining = batch.filter(({ day }) => !output.has(day) && !historicalSpendDays?.has(day));
+          const remaining = remainingBatch.filter(({ day }) => !output.has(day) && !historicalSpendDays?.has(day));
           if (remaining.length === 0) continue;
           const prior = await readDailySpendEquivalences(client, schema, stamp, retainedTarget, remaining);
           for (const [day, equivalent] of prior) output.set(day, equivalent);
@@ -516,11 +627,25 @@ async function readStored(
       }
       return output;
     });
+    // A completed historical correction is disclosed alongside the exact
+    // published manifest stamp. Read in bounded batches in this same snapshot.
+    const catalogDisclosures: AnalyticsV2CatalogPublicDisclosure[] = [];
+    if (catalog.effectiveVersion >= 2 || rollbackPinEventNo !== null) {
+      const days = daily.rows.flatMap((row) => typeof row.day === "string" ? [row.day] : []);
+      for (let i = 0; i < days.length; i += ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT) {
+        catalogDisclosures.push(...await readAnalyticsV2CatalogPublicDisclosures(client, {
+          schema, days: days.slice(i, i + ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT),
+        }));
+      }
+    }
     return {
       rows: daily.rows,
+      catalogDisclosures,
       historicalSpendDays: historicalSpendDays ?? new Set<string>(),
       spendEquivalences: spendEquivalences ?? new Map(),
-      previewText: preview,
+      priorCatalogPricing: priorCatalogPricing ?? new Map(),
+      priorPreviewCatalog: priorPreviewCatalog ?? null,
+      preview,
       cacheWindows: cacheWindows ?? null,
       interim: null,
     };
@@ -531,18 +656,20 @@ async function readStored(
   });
 }
 
-/** Verify one stored row and return it in production's served order and key order. */
-async function publishedDay(row: StoredDailyRow, from: string, to: string): Promise<PublishedDay> {
+/** Verify one stored row and return it in production's served order and key order, with its stamp. */
+async function publishedDay(row: StoredDailyRow, from: string, to: string): Promise<VerifiedDay> {
   if (row === null || typeof row !== "object"
       || typeof row.day !== "string" || !DAY_PATTERN.test(row.day) || row.day < from || row.day > to
       || typeof row.revision !== "string" || !DECIMAL_REVISION.test(row.revision)
       || typeof row.released_at !== "string" || !Number.isFinite(Date.parse(row.released_at))
       || typeof row.payload_text !== "string"
-      || typeof row.payload_sha256 !== "string" || !SHA256_PATTERN.test(row.payload_sha256)) {
+      || typeof row.payload_sha256 !== "string" || !SHA256_PATTERN.test(row.payload_sha256)
+      || typeof row.manifest_version !== "string" || !DECIMAL_REVISION.test(row.manifest_version)) {
     storageUnavailable();
   }
   const revision = Number(row.revision);
-  if (!Number.isSafeInteger(revision)) storageUnavailable();
+  const manifestVersion = Number(row.manifest_version);
+  if (!Number.isSafeInteger(revision) || !Number.isSafeInteger(manifestVersion)) storageUnavailable();
   let stored: unknown;
   try {
     stored = JSON.parse(row.payload_text);
@@ -573,7 +700,7 @@ async function publishedDay(row: StoredDailyRow, from: string, to: string): Prom
     // unparseable payload with 500 INTERNAL_ERROR.
     throw new ApiError(500, "INTERNAL_ERROR");
   }
-  return { day: row.day, revision, releasedAt: row.released_at, payload };
+  return { day: { day: row.day, revision, releasedAt: row.released_at, payload }, manifestVersion };
 }
 
 /**
@@ -581,7 +708,8 @@ async function publishedDay(row: StoredDailyRow, from: string, to: string): Prom
  * cache row only when the canonical payload is within the byte limit and
  * passes its own version's cache validation at nowMs, else null.
  */
-function previewCacheRow(previewText: string | null | undefined, nowMs: number): PublicAllowanceBreakdownsCacheRow | null {
+function previewCacheRow(previewText: string | null | undefined, nowMs: number,
+  catalog?: import("../admin-community-allowance").BoundAllowanceCatalog): PublicAllowanceBreakdownsCacheRow | null {
   if (typeof previewText !== "string") return null;
   let preview: unknown;
   try {
@@ -594,7 +722,7 @@ function previewCacheRow(previewText: string | null | undefined, nowMs: number):
   if (typeof generatedAt !== "string") return null;
   const payloadJson = canonicalJson(preview);
   if (new TextEncoder().encode(payloadJson).byteLength > PREVIEW_CACHE_JSON_LIMIT_BYTES) return null;
-  if (!validReadableAdminCommunityAllowancePreview(JSON.parse(payloadJson), generatedAt, nowMs)) return null;
+  if (!validReadableAdminCommunityAllowancePreview(JSON.parse(payloadJson), generatedAt, nowMs, catalog)) return null;
   return { payload_json: payloadJson, generated_at: generatedAt };
 }
 
@@ -615,48 +743,80 @@ export function publishableAnalyticsV2CacheRetentionSeries(
     ? series : null;
 }
 
-function composedCacheRetention(windows: readonly AnalyticsV2CacheWindowRows[] | null): PublicCacheRetentionSeries | null {
+function composedCacheRetention(windows: readonly AnalyticsV2CacheWindowRows[] | null,
+  publicModels: ReadonlySet<string>): PublicCacheRetentionSeries | null {
   if (windows === null) return null;
   try {
     // Absence is reported as absence, and a row the vendored validation
     // refuses withholds the series, exactly as production's read does.
-    return composeAnalyticsV2CacheRetentionSeries(windows);
+    return composeAnalyticsV2CacheRetentionSeries(windows, publicModels);
   } catch {
     return null;
   }
 }
 
 /** Remove private fields; retain current spend or independently proven historical spend. */
-function publicDayPayload(day: PublishedDay, historicalSpendDays: ReadonlySet<string>,
-  spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>): void {
+export function analyticsV2PublicDayPayload(day: PublishedDay, historicalSpendDays: ReadonlySet<string>,
+  spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>, identity: SpendIdentity, publicNames: OriginPublicNames,
+  priorCatalogPricing?: PublishedPricing): void {
   if (typeof day.payload !== "object" || day.payload === null || Array.isArray(day.payload)) return;
   const publicPayload = { ...day.payload as Record<string, unknown> };
   // The old diagnostic shape remains private. Only the separate validated
   // allowanceBreakdowns contract exposes plan/model dollar estimates.
   delete publicPayload.capacityByPlanType;
-  const spend = publicPayload.apiEquivalentSpend;
+  let spend = publicPayload.apiEquivalentSpend;
   const totals = publicPayload.totals;
   const usageEvents = totals && typeof totals === "object" && !Array.isArray(totals)
     ? (totals as Record<string, unknown>).usageEvents : undefined;
+  let provenHistorical = false;
   const equivalent = spendEquivalences.get(day.day);
   if (equivalent && spend && typeof spend === "object" && !Array.isArray(spend)) {
-    const candidate = { ...spend as Record<string, unknown>, ...equivalent };
-    if (isHistoricalPublishedSpend(candidate, usageEvents, equivalent)) {
-      // Only the two identity stamps change. Amounts, coverage, non-spend
-      // content and the original revision/date are preserved byte-for-byte.
+    const candidate: Record<string, unknown> = { ...spend as Record<string, unknown>, ...equivalent };
+    if (isCurrentSpendFor(candidate, identity) && usageEvents === candidate.usageEvents) {
+      spend = candidate;
       publicPayload.apiEquivalentSpend = candidate;
-    } else if (!historicalSpendDays.has(day.day)) {
-      delete publicPayload.apiEquivalentSpend;
+    } else if (sameSpendIdentity(identity, COMPILED_ORIGIN_CATALOG_SNAPSHOT.spendIdentity)
+      && sameSpendIdentity(equivalent, KERNEL28_SPEND_IDENTITY)
+      && isHistoricalPublishedSpend(candidate, usageEvents, equivalent)) {
+      publicPayload.apiEquivalentSpend = candidate;
+      spend = candidate;
+      provenHistorical = true;
     }
-  } else if ((!isCurrentCommunityDailySpend(spend) || usageEvents !== spend.usageEvents)
-    && !historicalSpendDays.has(day.day)) {
+  }
+  if (!provenHistorical && (!isCurrentSpendFor(spend, identity) || usageEvents !== spend.usageEvents)
+      && !(historicalSpendDays.has(day.day)
+        && (isKernel10PublishedDailyPayload(day.payload) || isKernel28PublishedDailyPayload(day.payload)))
+      && !(priorCatalogPricing !== undefined && isHistoricalPublishedDailyPayload(day.payload, priorCatalogPricing))) {
     delete publicPayload.apiEquivalentSpend;
   }
   // Typed storage carries no current daily allowance publication, so the
   // per-day allowance block is never public (production dailyAllowanceReady
   // is false for every storage-mode read).
   delete publicPayload.allowance;
+  // F8: a raw name never reaches public JSON before a catalog names it. The
+  // stored totals and spend are untouched; a removed cell is declared through
+  // the existing truncation flag (assignment keeps the key order).
+  const cells = publicPayload.cells;
+  if (Array.isArray(cells)) {
+    const kept = cells.filter((cell) => originCellIsPublic(cell, publicNames));
+    if (kept.length !== cells.length) {
+      publicPayload.cells = kept;
+      if (Object.hasOwn(publicPayload, "cellsTruncated")) publicPayload.cellsTruncated = true;
+    }
+  }
   day.payload = publicPayload;
+}
+
+/** The stored preview's own generation instant, or null when it has none. */
+function previewGeneratedAtMs(text: string | null): number | null {
+  if (typeof text !== "string") return null;
+  try {
+    const generatedAt = (JSON.parse(text) as Record<string, unknown> | null)?.generatedAt;
+    const parsed = typeof generatedAt === "string" ? Date.parse(generatedAt) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -664,10 +824,12 @@ function publicDayPayload(day: PublishedDay, historicalSpendDays: ReadonlySet<st
  * baseline's public roster (manifest_version 1, the compiled d43c8f92
  * projection; owner decision round 7 keeps the compiled registry at cutover),
  * which is exactly the six models the d43c8f92 public page charts and never a
- * model the owner's selected comparison hides. Binding a later manifest here
- * is the post-cutover KM-4 change. Current v1.5 and retained v1.4 response
- * metadata is bound separately to the current preview catalog after the
- * validated projection.
+ * model the owner's selected comparison hides. v1.3 serves only retained
+ * legacy previews, so this block stays frozen in every catalog binding state
+ * (decision record 2026-10-11 origin catalog binding). Current v1.5 and
+ * retained v1.4 response metadata is the pinned manifest's public roster, or
+ * the compiled current roster, bound separately after the validated
+ * projection.
  */
 export function analyticsV2PublicModelMetadata(): readonly PublicModelMetadataEntry[] {
   return buildPublicModelMetadata(compiledBaselineCatalogManifest());
@@ -686,7 +848,7 @@ export function createAnalyticsV2CommunityDailyRoute(
       || Object.keys(options).some((key) => !OPTION_KEYS.has(key))) {
     configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
   }
-  const { pool, schema, clock, originMode, assertPublicReadAllowed } = options;
+  const { pool, schema, clock, originMode, assertPublicReadAllowed, catalogBinding, catalogKeyChannel } = options;
   if (pool === null || typeof pool !== "object" || typeof pool.connect !== "function") {
     configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
   }
@@ -699,6 +861,13 @@ export function createAnalyticsV2CommunityDailyRoute(
     configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
   }
   if (assertPublicReadAllowed !== undefined && typeof assertPublicReadAllowed !== "function") {
+    configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
+  }
+  if (catalogBinding !== undefined && (catalogBinding === null || typeof catalogBinding !== "object"
+      || typeof catalogBinding.snapshot !== "function" || typeof catalogBinding.requestRefresh !== "function")) {
+    configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
+  }
+  if (catalogKeyChannel !== undefined && !CATALOG_KEY_CHANNELS.includes(catalogKeyChannel)) {
     configurationError("ANALYTICS_V2_COMMUNITY_DAILY_CONFIGURATION_INVALID");
   }
   let now: () => number = Date.now;
@@ -741,6 +910,11 @@ export function createAnalyticsV2CommunityDailyRoute(
     // d43c8f92 index.ts:3979: the public-read limiter runs after the
     // publication control and before from/to are validated.
     if (assertPublicReadAllowed !== undefined) await assertPublicReadAllowed(request);
+    // One catalog snapshot per request, for every decision below.
+    const catalog = catalogBinding === undefined ? COMPILED_ORIGIN_CATALOG_SNAPSHOT : catalogBinding.snapshot();
+    if (catalog === null || typeof catalog !== "object" || !CATALOG_STATUSES.has(catalog.status)) {
+      throw new ApiError(500, "INTERNAL_ERROR");
+    }
     const parameters = new URL(request.url).searchParams;
     for (const name of parameters.keys()) {
       if (name !== "from" && name !== "to") bodyInvalid();
@@ -756,27 +930,66 @@ export function createAnalyticsV2CommunityDailyRoute(
 
     let read: StoredRead;
     try {
-      read = await readStored(pool, schema, from, to, nowMs);
+      read = await readStored(pool, schema, from, to, nowMs, catalog.spendIdentity, catalog, catalogKeyChannel);
     } catch {
       storageUnavailable();
     }
     if (read.interim !== null) return await serveInterim(read.interim, from, to);
     if (read.rows.length > ANALYTICS_V2_COMMUNITY_DAILY_MAX_RANGE_DAYS) storageUnavailable();
     const days: PublishedDay[] = [];
-    for (const row of read.rows) days.push(await publishedDay(row, from, to));
+    const stamps: number[] = [];
+    for (const row of read.rows) {
+      const verified = await publishedDay(row, from, to);
+      days.push(verified.day);
+      stamps.push(verified.manifestVersion);
+    }
     if (days.some((day, index) => index > 0 && days[index - 1]!.day >= day.day)) storageUnavailable();
 
-    const cache = previewCacheRow(read.previewText, nowMs);
+    // A retained preview is validated with its own reverified catalog and
+    // retains that catalog's labels until the next preview is committed.
+    const preview = read.preview ?? null;
+    const admission = read.priorPreviewCatalog !== null
+      ? { ok: true as const, roster: read.priorPreviewCatalog.roster!, catalog: read.priorPreviewCatalog.allowanceCatalog }
+      : preview === null ? null : previewAdmission(catalog, preview.manifestVersion);
+    const cache = preview !== null && admission !== null && admission.ok ? previewCacheRow(preview.text, nowMs, admission.catalog) : null;
     const allowanceReadState = cache === null ? "temporarily_unavailable" : "confirmed";
+    const previewCatalog = admission?.ok ? admission.catalog : undefined;
     const graph = withCurrentPublicModelMetadata(projectPublicAllowanceGraphForGcp(cache, {
       publishedDays: days.map((day) => day.day), nowMs,
-    }, modelMetadata));
+    }, modelMetadata, previewCatalog), admission?.ok ? admission.roster : null, previewCatalog?.tupleModelIds);
     const allowanceState = graph !== null ? "ready" : "updating";
     const allowanceBreakdowns = graph?.breakdowns ?? null;
-    for (const day of days) publicDayPayload(day, read.historicalSpendDays, read.spendEquivalences);
+    const publishedCatalogPricing = new Map<number, PublishedPricing & { days: string[] }>();
+    for (const [index, day] of days.entries()) {
+      // On first activation or re-advance after a rollback, a head may still
+      // have the compiled stamp. Only a verified day with the exact compiled
+      // registry and method can retain that price under the new selection.
+      const prior = stamps[index] === 1 && catalogKeyChannel !== undefined && catalog.current !== null
+        && catalog.pinEventNo !== null && isHistoricalPublishedDailyPayload(day.payload, COMPILED_PUBLICATION.pricing)
+        ? COMPILED_PUBLICATION : read.priorCatalogPricing.get(day.day);
+      analyticsV2PublicDayPayload(day, read.historicalSpendDays, read.spendEquivalences,
+        catalog.spendIdentity, prior?.publicNames ?? catalog.publicNames, prior?.pricing);
+      const payload = day.payload as Record<string, unknown> | null;
+      if (prior === undefined || payload === null || isCurrentSpendFor(payload.apiEquivalentSpend, catalog.spendIdentity)
+        || !isHistoricalPublishedDailyPayload(payload, prior.pricing)) continue;
+      const group = publishedCatalogPricing.get(prior.pricing.manifestVersion) ?? { ...prior.pricing, days: [] };
+      group.days.push(day.day);
+      publishedCatalogPricing.set(prior.pricing.manifestVersion, group);
+    }
     const cacheRetention = publishableAnalyticsV2CacheRetentionSeries(
-      composedCacheRetention(read.cacheWindows),
+      composedCacheRetention(read.cacheWindows, catalog.publicNames.models),
     );
+    // A stamp newer than the snapshot, written after its read started: a
+    // writer saw a pin this origin has not read yet. Never cached; one kick.
+    const unseen = days.some((day, index) => originUnseenStamp(catalog, stamps[index]!, Date.parse(day.releasedAt)))
+      || (preview !== null && originUnseenStamp(catalog, preview.manifestVersion, previewGeneratedAtMs(preview.text)));
+    if (unseen && catalogBinding !== undefined) {
+      try {
+        catalogBinding.requestRefresh();
+      } catch {
+        // A kick is advisory; the snapshot's own interval still refreshes it.
+      }
+    }
     return jsonResponse(
       {
         schemaVersion: ANALYTICS_V2_COMMUNITY_DAILY_SCHEMA_VERSION,
@@ -786,11 +999,19 @@ export function createAnalyticsV2CommunityDailyRoute(
         allowanceReadState,
         ...(allowanceBreakdowns === null ? {} : { allowanceBreakdowns }),
         ...(cacheRetention === null ? {} : { cacheRetention }),
+        ...(catalog.current === null ? {} : { catalogPricing: catalog.current.pricing }),
+        // The edge may ship a different compiled table. After rollback it
+        // still needs the active method and registry once replay has replaced
+        // the last retained signed head. An unbound or failed read has no pin.
+        ...(catalog.status === "compiled" && catalog.pinEventNo !== null
+          ? { compiledCatalogPricing: catalog.spendIdentity } : {}),
+        ...(publishedCatalogPricing.size === 0 ? {} : { publishedCatalogPricing: [...publishedCatalogPricing.values()] }),
+        ...(read.catalogDisclosures.length === 0 ? {} : { catalogDisclosures: read.catalogDisclosures }),
         days,
       },
       200,
       {
-        "cache-control": allowanceReadState === "temporarily_unavailable"
+        "cache-control": allowanceReadState === "temporarily_unavailable" || originServedNoStore(catalog) || unseen
           ? "no-store" : ANALYTICS_V2_COMMUNITY_DAILY_PUBLIC_CACHE_CONTROL,
       },
     );

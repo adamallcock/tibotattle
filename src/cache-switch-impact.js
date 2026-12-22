@@ -1,6 +1,5 @@
 import {
   codexCacheReasoningConfiguration,
-  REVIEWED_CODEX_MODEL_IDS,
 } from "@app-usagemonitor/telemetry-contract";
 import {
   emptySpeedWeightingCrossing,
@@ -25,8 +24,10 @@ export const MAX_CACHE_SWITCH_RECENT_DETAILS = 250;
 // product show how the pattern changes with age without asserting a cache TTL.
 export const CACHE_CONTINUITY_MINIMUM_GAP_MS = 0;
 export const MAX_CACHE_CONTINUITY_RECENT_DETAILS = 250;
+// Each model carries complete gap and outcome breakdowns for every period.
+// Bound this expensive optional projection independently of catalog size.
+// Overflow makes the model breakdown unavailable while preserving totals.
 export const MAX_CACHE_CONTINUITY_MODELS = 128;
-const CONTINUITY_MODELS = new Set(REVIEWED_CODEX_MODEL_IDS);
 export const CACHE_CONTINUITY_OUTCOME_DISPLAY_MAXIMUM_GAP_MS =
   7 * 24 * 60 * 60_000;
 
@@ -683,11 +684,14 @@ function newContinuityPeriod(period, nowMs) {
   };
 }
 
-function continuityModelCohort(period, model) {
+function continuityModelCohort(period, model, recognition) {
   if (period.byModel === null) return null;
   // Model labels are registry values, never arbitrary provider strings. Keep
   // the all-model evidence readable if a future model exceeds this contract.
-  if (!CONTINUITY_MODELS.has(model)
+  if (recognition !== "recognized"
+      || typeof model !== "string"
+      || !/^[a-z0-9][a-z0-9._:-]{0,63}$/u.test(model)
+      || ["unknown", "unrecognized", "missing", "other", "constructor", "prototype"].includes(model)
       || (!period.byModel.has(model)
         && period.byModel.size >= MAX_CACHE_CONTINUITY_MODELS)) {
     period.byModel = null;
@@ -964,8 +968,8 @@ export function analyzeCacheContinuityRows(rows, {
     if (compactionBetween) {
       const postCompactionDrop = materialDropFor(row);
       for (const period of applicablePeriods) {
-        const model = CONTINUITY_MODELS.has(row.model_id)
-          ? continuityModelCohort(period, row.model_id)
+        const model = recognizedModel(row.model_id, row.model_recognition)
+          ? continuityModelCohort(period, row.model_id, row.model_recognition)
           : null;
         for (const cohort of [period, model].filter(Boolean)) {
           cohort.postCompactionRequests += 1;
@@ -989,7 +993,7 @@ export function analyzeCacheContinuityRows(rows, {
     // Accumulate from the complete evidence stream; the recent drop list is
     // bounded and cannot supply either model choices or cohort denominators.
     const cohorts = applicablePeriods.flatMap((period) => [
-      period, continuityModelCohort(period, row.model_id),
+      period, continuityModelCohort(period, row.model_id, row.model_recognition),
     ]).filter(Boolean);
     const targets = cohorts.flatMap((cohort) => [
       cohort.summary,

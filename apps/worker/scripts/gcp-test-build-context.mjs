@@ -32,10 +32,11 @@ const SECRET_PATH_PARTS = new Set([
   "credentials.json",
   "service-account.json",
 ]);
-// Primary only: the frozen ledger fragments stay in the repository (owner
-// action OA-4) and never enter the qualification image.
+// The frozen ledger and staged fragments never enter the qualification image.
 const EXPECTED_PRIMARY_MIGRATION_COUNT = 78;
 const EXPECTED_PRIMARY_MIGRATION_TAIL = "0078_classification_link_lookup_indexes.sql";
+const EXPECTED_CATALOG_MIGRATION_COUNT = 6;
+const EXPECTED_CATALOG_MIGRATION_TAIL = "0006_classification_correction_v2.sql";
 
 const ALLOWLIST = Object.freeze([
   Object.freeze({ source: "gcp-test/package.json", destination: "apps/worker/gcp-test/package.json" }),
@@ -49,6 +50,8 @@ const ALLOWLIST = Object.freeze([
   Object.freeze({ source: "cloud-run/postgres-migrations.mjs", destination: "apps/worker/cloud-run/postgres-migrations.mjs" }),
   Object.freeze({ source: "cloud-run/postgres-runtime-grants.mjs", destination: "apps/worker/cloud-run/postgres-runtime-grants.mjs" }),
   Object.freeze({ source: "postgres/migrations/primary", destination: "apps/worker/postgres/migrations/primary" }),
+  Object.freeze({ source: "postgres/catalog-migrations/primary",
+    destination: "apps/worker/postgres/catalog-migrations/primary" }),
   Object.freeze({ source: "cloud-run/postgres-community-graph-benchmark.mjs", destination: "apps/worker/cloud-run/postgres-community-graph-benchmark.mjs" }),
   Object.freeze({ source: "cloud-run/postgres-community-graph-benchmark.check.mjs", destination: "apps/worker/cloud-run/postgres-community-graph-benchmark.check.mjs" }),
 ]);
@@ -149,23 +152,32 @@ async function validateSource() {
     role: "primary",
     rootDirectory: join(WORKER_ROOT, "postgres", "migrations"),
   });
+  const catalog = await readPostgresMigrations({
+    role: "primary", series: "catalog", rootDirectory: join(WORKER_ROOT, "postgres", "migrations"),
+  });
   if (primary.length === 0) fail("GCP_TEST_CONTEXT_MIGRATIONS_EMPTY");
   if (primary.length !== EXPECTED_PRIMARY_MIGRATION_COUNT
-      || primary.at(-1)?.name !== EXPECTED_PRIMARY_MIGRATION_TAIL) {
+      || primary.at(-1)?.name !== EXPECTED_PRIMARY_MIGRATION_TAIL
+      || catalog.length !== EXPECTED_CATALOG_MIGRATION_COUNT
+      || catalog.at(-1)?.name !== EXPECTED_CATALOG_MIGRATION_TAIL) {
     fail("GCP_TEST_CONTEXT_MIGRATION_SET_UNEXPECTED");
   }
   const primaryPaths = files.filter((file) =>
     file.destination.startsWith("apps/worker/postgres/migrations/primary/"),
   );
+  const catalogPaths = files.filter((file) =>
+    file.destination.startsWith("apps/worker/postgres/catalog-migrations/primary/"),
+  );
   const otherPostgresPaths = files.filter((file) =>
     file.destination.startsWith("apps/worker/postgres/")
-      && !file.destination.startsWith("apps/worker/postgres/migrations/primary/"),
+      && !file.destination.startsWith("apps/worker/postgres/migrations/primary/")
+      && !file.destination.startsWith("apps/worker/postgres/catalog-migrations/primary/"),
   );
-  if (primaryPaths.length !== primary.length || otherPostgresPaths.length !== 0) {
+  if (primaryPaths.length !== primary.length || catalogPaths.length !== catalog.length || otherPostgresPaths.length !== 0) {
     fail("GCP_TEST_CONTEXT_MIGRATION_PATH_SET_UNEXPECTED");
   }
   const digest = await digestFiles(files);
-  return Object.freeze({ files, digest, primary });
+  return Object.freeze({ files, digest, primary, catalog });
 }
 
 async function digestCopiedFiles(target, files) {
@@ -236,6 +248,7 @@ try {
       mode: "check",
       fileCount: source.files.length,
       primaryMigrations: source.primary.length,
+      catalogMigrations: source.catalog.length,
       sourceContentDigest: source.digest,
     }, null, 2));
   } else {
@@ -246,6 +259,7 @@ try {
       output: target,
       fileCount: source.files.length,
       primaryMigrations: source.primary.length,
+      catalogMigrations: source.catalog.length,
       sourceContentDigest: source.digest,
     }, null, 2));
   }

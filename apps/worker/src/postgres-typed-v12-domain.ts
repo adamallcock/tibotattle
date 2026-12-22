@@ -1,4 +1,6 @@
-import { preparePostgresClassificationActivation } from "./postgres-classification-activation";
+import {
+  postgresClassificationCatalogOption, preparePostgresClassificationActivation, type PostgresClassificationCatalog,
+} from "./postgres-classification-activation";
 import { postgresClassificationLinkPredicate } from "./postgres-classification-links";
 import { PostgresClassificationCorrectionError } from "./postgres-classification-correction";
 import {
@@ -238,7 +240,11 @@ function activationResult(row: ActiveDomainRow, replay: boolean): TelemetryV12Do
 /** Current-main v1.2 day-domain operations on the same primary PostgreSQL schema. */
 export function createPostgresTypedV12Domain(
   pool: PostgresPool,
-  options: { readonly schema?: PostgresSchemaConfig } = {},
+  options: {
+    readonly schema?: PostgresSchemaConfig;
+    /** S-ORIGIN F4: the pinned catalog's Codex ids for correction-v2 intake (absent: v1 only). */
+    readonly classificationCatalog?: PostgresClassificationCatalog;
+  } = {},
 ): {
   createPredecessor(
     principal: PostgresTypedV12Principal,
@@ -253,6 +259,7 @@ export function createPostgresTypedV12Domain(
   const config = createPostgresSchemaConfig(options.schema ?? {});
   const schema = quotePostgresIdentifier(config.primarySchema);
   const authorityOptions = { schema: config };
+  const classificationCatalog = postgresClassificationCatalogOption(options.classificationCatalog);
 
   return Object.freeze({
     async createPredecessor(principal: PostgresTypedV12Principal, nowEpoch = Date.now()) {
@@ -480,6 +487,7 @@ export function createPostgresTypedV12Domain(
             previousGenerationId:predecessor.previous_generation_id,generationId,
             predecessorTokenHash:tokenHash,inputRevision:revision(predecessor.input_revision),
             manifestDigest:manifest.manifestDigest,days:manifest.days,predecessorDays:existingDays as DomainDayReference[],
+            catalogedCodexModelIds:classificationCatalog?.catalogedCodexModelIds(),
           });
         } catch(error) {
           if(error instanceof PostgresClassificationCorrectionError) throw conflict();

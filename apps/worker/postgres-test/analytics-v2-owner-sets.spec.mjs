@@ -24,7 +24,7 @@ import { after, before, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
-import { readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
+import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
 import {
   NO_ANALYTICS_V2_EXCLUSIONS_SHA256,
   applyStockAndStagedMigrations,
@@ -81,7 +81,7 @@ before(async () => {
   contract = await vite.ssrLoadModule("/src/analytics-v2/contract.ts");
   store = await vite.ssrLoadModule("/src/analytics-v2/store.ts");
   ownerSets = await vite.ssrLoadModule("/src/analytics-v2/owner-sets.ts");
-  specStamp = store.analyticsV2BaselineRunStamp(store.analyticsV2KernelRegistry()[0]);
+  specStamp = store.analyticsV2BaselineRunStamp({ ...store.analyticsV2KernelRegistry().at(-1), kernelId: 1 });
   if (ENDPOINT !== null) {
     pool = new pg.Pool({ ...ENDPOINT, ssl: false, max: 4, connectionTimeoutMillis: 5_000,
       application_name: "analytics-v2-owner-sets-spec", options: "-c search_path=pg_catalog" });
@@ -111,6 +111,7 @@ async function createSchema({ ownerSetsMigration = true } = {}) {
   if (ownerSetsMigration || promoted === undefined) {
     await applyStockAndStagedMigrations({ role: "primary", schema, pool,
       stagedFiles: ownerSetsMigration ? [OWNER_SETS_FILE] : [] });
+    if (ownerSetsMigration) await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     return schema;
   }
   // Promoted: the stock chain before the owner-sets migration, from a copy of

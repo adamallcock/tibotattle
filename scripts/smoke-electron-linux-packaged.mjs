@@ -853,19 +853,28 @@ export async function runExactAsarSnapshot(identity, {
 } = {}) {
   const base = absolutePath(environment.XDG_RUNTIME_DIR);
   if (base === null) fail(SNAPSHOT_FAILURE_CODES.fixture);
+  let fixture = null;
   let root = null;
+  let home = null;
   let child = null;
   let stopped = true;
   let output = Buffer.alloc(0);
   let oversized = false;
   try {
     try {
-      root = await mkdtemp(join(base, "tibotattle-snapshot-"));
+      fixture = await mkdtemp(join(base, "tibotattle-snapshot-"));
+      await chmod(fixture, 0o700);
+      root = join(fixture, "snapshot");
+      home = join(fixture, "electron-home");
+      await mkdir(root, { mode: 0o700 });
+      await mkdir(home, { mode: 0o700 });
       await chmod(root, 0o700);
+      await chmod(home, 0o700);
     } catch { fail(SNAPSHOT_FAILURE_CODES.fixture); }
     const selected = sessionEnvironment(environment);
     selected.ELECTRON_RUN_AS_NODE = "1";
-    selected.HOME = root;
+    // Electron may create its cache in HOME before the snapshot script runs.
+    selected.HOME = home;
     selected.CODEX_HOME = join(root, "home", ".codex");
     try {
       child = spawnChild(appPath, [SCRIPT_FILE, "--inside-exact-asar-snapshot",
@@ -906,8 +915,8 @@ export async function runExactAsarSnapshot(identity, {
       try { stopped = await stopChild(child); } catch { stopped = false; }
     }
     if (!stopped) fail(SNAPSHOT_FAILURE_CODES.cleanup);
-    if (root !== null) {
-      try { await rm(root, { recursive: true, force: false }); }
+    if (fixture !== null) {
+      try { await rm(fixture, { recursive: true, force: false }); }
       catch { fail(SNAPSHOT_FAILURE_CODES.cleanup); }
     }
   }

@@ -114,6 +114,22 @@ quota day already indexed. Earlier usage keeps reviewed labels or `unknown`.
 Names outside the allowed format or blocked by privacy checks are shared
 as `unrecognized`. Only reviewed names appear in public model breakdowns.
 
+### Model catalog and pricing
+
+After you install a version with catalog updates, the desktop app can learn
+new Codex names and API prices without another download of the app. It checks
+for signed data after startup and about every six hours, even with sharing
+off. The [network details](reference/local-data-and-privacy.md#model-and-price-checks)
+explain what the service sees. Offline, the app keeps using the last verified
+catalog or its built-in copy.
+
+Look for **Model catalog and pricing** on the usage dashboard to see the
+source, the last check and any missing price coverage. A model can have a
+reviewed name before it has a price. A later price or correction can change
+historical API estimates for events in its effective window. The app keeps
+your token counts and sharing choices unchanged. Subscription allowances
+and provider bills are separate from these estimates.
+
 For GPT-6.2 Astra and GPT-6.2 Sol, the API-equivalent Ultrafast price uses
 the date of the activity. It is 3× Standard through February 28, 2027,
 Pacific time, and 6× beginning March 1. Included Codex allowance uses 6×

@@ -40,7 +40,7 @@
  * EP-7's template, invoked only by the edge-invoker account and the
  * read-only verifier (OD-CR-7), whose ID tokens the operator mints through a
  * roles/iam.serviceAccountTokenCreator grant on the verifier alone. The fast
- * path renders exactly three Cloud Run Jobs (JOB_NAMES): the OPS-10 production
+ * path renders the managed Cloud Run Jobs (JOB_NAMES): the OPS-10 production
  * migration, the analytics-refresh job, in the production refresh-job
  * contract (ANALYTICS_REFRESH_JOB_CONTRACT, the dense task profile until
  * MEAS-3), and the MP-2-lite maintenance job (MAINTENANCE_JOB_CONTRACT, D-OPS4).
@@ -153,8 +153,8 @@ export const OWNER_PLACEHOLDER_PATHS = Object.freeze(["project", "projectNumber"
  */
 export const PROJECT_TENANCIES = Object.freeze(["dedicated", "shared"]);
 
-/** The fast-path Cloud Run Jobs, and nothing else (OPS-3-lite). */
-export const JOB_NAMES = Object.freeze(["production-migrate", "analytics-refresh", "maintenance"]);
+/** Managed Cloud Run jobs, including manual catalog operations. */
+export const JOB_NAMES = Object.freeze(["production-migrate", "analytics-refresh", "maintenance", "catalog-operator"]);
 /** Jobs a Cloud Scheduler trigger runs. production-migrate is manual (OPS-10). */
 export const SCHEDULED_JOB_NAMES = Object.freeze(["analytics-refresh", "maintenance"]);
 /**
@@ -240,7 +240,7 @@ export const RETIRED_PRODUCTION_SECRET_NAMES = RETIRED_SOCIAL_SIGN_IN_SECRET_NAM
 export const PRODUCTION_OMITTABLE_SECRET_NAMES = Object.freeze(["DISTRIBUTION_GITHUB_API_TOKEN"]);
 
 export const SERVICE_ACCOUNT_ROLES = Object.freeze([
-  "runtime", "migrator", "scheduler", "builder", "edgeInvoker", "verifier",
+  "runtime", "migrator", "scheduler", "builder", "edgeInvoker", "verifier", "catalogOperator",
 ]);
 
 /**
@@ -256,6 +256,7 @@ export const SERVICE_ACCOUNT_ROLES = Object.freeze([
 export const PROJECT_ROLE_POLICY = Object.freeze({
   runtime: Object.freeze(["roles/cloudsql.client", "roles/cloudsql.instanceUser"]),
   migrator: Object.freeze(["roles/cloudsql.client", "roles/cloudsql.instanceUser"]),
+  catalogOperator: Object.freeze(["roles/cloudsql.client", "roles/cloudsql.instanceUser"]),
   scheduler: Object.freeze([]),
   builder: Object.freeze(["roles/logging.logWriter"]),
   edgeInvoker: Object.freeze([]),
@@ -460,6 +461,18 @@ export const JOB_DEFINITIONS = Object.freeze({
       ANALYTICS_REFRESH_JOB_CONTRACT.entry, ANALYTICS_REFRESH_JOB_CONTRACT.mode,
       ...(ANALYTICS_REFRESH_TASK_PROFILE.workers > 1 ? [`--workers=${ANALYTICS_REFRESH_TASK_PROFILE.workers}`] : [])]),
     timeoutSeconds: ANALYTICS_REFRESH_TASK_PROFILE.timeoutSeconds,
+    cpu: ANALYTICS_REFRESH_TASK_PROFILE.cpu,
+    memory: ANALYTICS_REFRESH_TASK_PROFILE.memory,
+    env: Object.freeze([...ANALYTICS_REFRESH_JOB_CONTRACT.configurationEnv,
+      ...ANALYTICS_REFRESH_JOB_CONTRACT.provenanceEnv]),
+  }),
+  // Manual operator job. Argument overrides select shadow/load/pin. Its
+  // dedicated database identity has no scheduled invocation or secret mounts.
+  "catalog-operator": Object.freeze({
+    account: "catalogOperator",
+    command: Object.freeze(["node", "dist/catalog-manifest-ops.mjs"]),
+    args: Object.freeze(["status"]),
+    timeoutSeconds: 900,
     cpu: ANALYTICS_REFRESH_TASK_PROFILE.cpu,
     memory: ANALYTICS_REFRESH_TASK_PROFILE.memory,
     env: Object.freeze([...ANALYTICS_REFRESH_JOB_CONTRACT.configurationEnv,
@@ -798,6 +811,19 @@ export function deriveQuarantineStorePermissions({ readSource = defaultReadSourc
   return Object.freeze([...permissions].sort());
 }
 
+/** The operator and shadow run separately under the same job identity. */
+export function catalogOperatorPoolMax({ readSource = defaultReadSource } = {}) {
+  const pools = [
+    ["cloud-run/catalog-manifest-ops.mjs", "CATALOG_MANIFEST_OPS_POOL_MAX"],
+    ["cloud-run/analytics-catalog-shadow.mjs", "ANALYTICS_CATALOG_SHADOW_POOL_MAX"],
+  ].map(([source, name]) => {
+    const matches = [...readSource(source).matchAll(new RegExp("^export const " + name + " = ([1-9][0-9]?);$", "gmu"))];
+    if (matches.length !== 1) fail("CATALOG_OPERATOR_POOL_MAX_UNRESOLVED");
+    return Number(matches[0][1]);
+  });
+  return Math.max(...pools);
+}
+
 /** analytics-refresh.mjs's own pool maximum, read from its source. */
 export function analyticsRefreshPoolMax({ readSource = defaultReadSource } = {}) {
   const matches = [...readSource(ANALYTICS_REFRESH_SOURCE).matchAll(/^const POOL_MAX = ([1-9][0-9]?);$/gmu)];
@@ -1031,7 +1057,7 @@ export function connectionBudget({ service, jobs, cloudSql }) {
   }
   const instances = service.maxInstances + service.rolloutOverlapInstances;
   const serviceConnections = instances * perInstance;
-  const jobBudget = SCHEDULED_JOB_NAMES.reduce((sum, name) => sum + jobs[name].maxConnections, 0);
+  const jobBudget = [...SCHEDULED_JOB_NAMES, "catalog-operator"].reduce((sum, name) => sum + jobs[name].maxConnections, 0);
   const migration = jobs["production-migrate"].maxConnections;
   const total = serviceConnections + jobBudget + migration + SUPERUSER_RESERVED_CONNECTIONS + CONNECTION_HEADROOM;
   return Object.freeze({
@@ -1233,6 +1259,9 @@ export function validateDesiredState(input, { readSource = defaultReadSource } =
   if (jobs["production-migrate"].maxConnections < PRODUCTION_MIGRATION_JOB.pools.primary) {
     fail("JOB_POOL_MAX_UNDERDECLARED:production-migrate");
   }
+  if (jobs["catalog-operator"].maxConnections < catalogOperatorPoolMax({ readSource })) {
+    fail("JOB_POOL_MAX_UNDERDECLARED:catalog-operator");
+  }
   if (jobs.maintenance.maxConnections < MAINTENANCE_JOB_CONTRACT.poolMax) {
     fail("JOB_POOL_MAX_UNDERDECLARED:maintenance");
   }
@@ -1266,6 +1295,7 @@ export function validateDesiredState(input, { readSource = defaultReadSource } =
 
   const runtimeIamUser = serviceAccounts.runtime.email.slice(0, -".gserviceaccount.com".length);
   const migratorIamUser = serviceAccounts.migrator.email.slice(0, -".gserviceaccount.com".length);
+  const catalogOperatorIamUser = serviceAccounts.catalogOperator.email.slice(0, -".gserviceaccount.com".length);
 
   const names = [
     // A shared plane lives in a test-estate project by design; every
@@ -1283,6 +1313,7 @@ export function validateDesiredState(input, { readSource = defaultReadSource } =
         [`serviceAccounts.${role}.email`, account.email]]),
     ["iamUser.runtime", runtimeIamUser],
     ["iamUser.migrator", migratorIamUser],
+    ["iamUser.catalogOperator", catalogOperatorIamUser],
     ["plane:cloudSql.instance", cloudSql.instance],
     ["plane:bucket.name", bucket.name],
     // OPS-10 also requires the plane marker on the image repository and the
@@ -1336,7 +1367,7 @@ export function validateDesiredState(input, { readSource = defaultReadSource } =
     serviceAccounts,
     customRole,
     secrets,
-    cloudSql: { ...cloudSql, runtimeIamUser, migratorIamUser },
+    cloudSql: { ...cloudSql, runtimeIamUser, migratorIamUser, catalogOperatorIamUser },
     bucket,
     buildSource,
     service,
@@ -1745,7 +1776,8 @@ function jobEnv(desired, job, sourceCommit) {
     PRIMARY_INSTANCE_CONNECTION_NAME: () => desired.cloudSql.connectionName,
     PRIMARY_DATABASE: () => desired.cloudSql.database,
     PRIMARY_SCHEMA: () => desired.cloudSql.schema,
-    POSTGRES_IAM_USER: () => desired.cloudSql.runtimeIamUser,
+    POSTGRES_IAM_USER: () => job === "catalog-operator"
+      ? desired.cloudSql.catalogOperatorIamUser : desired.cloudSql.runtimeIamUser,
     POSTGRES_MIGRATOR_IAM_USER: () => desired.cloudSql.migratorIamUser,
     POSTGRES_RUNTIME_IAM_USER: () => desired.cloudSql.runtimeIamUser,
     DEPLOYMENT_SOURCE_COMMIT: () => sourceCommit,
@@ -1833,7 +1865,7 @@ export function renderJob(desired, job, { imageDigest, sourceCommit }) {
               serviceAccountName: desired.serviceAccounts[definition.account].email,
               containers: [{
                 image: `${desired.artifactRegistry.imageRepository}@sha256:${imageDigest}`,
-                command: ["node"],
+                command: [...(definition.command ?? ["node"])],
                 args: [...definition.args],
                 env: [...jobEnv(desired, job, sourceCommit), ...jobSecretEnv(desired, job)],
                 resources: { limits: { cpu: definition.cpu, memory: definition.memory } },
@@ -2037,7 +2069,7 @@ export function deployedJobNames(desired = null) {
 /** The keys of OPS-10's closed RolloutTarget (scripts/gcp-production-rollout.mjs). */
 export const ROLLOUT_TARGET_KEYS = Object.freeze([
   "environment", "project", "projectNumber", "region", "service", "migrationJob", "jobNames", "primaryInstance",
-  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob",
+  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob", "catalogOperatorJob",
 ]);
 
 /**
@@ -2086,6 +2118,7 @@ export function rolloutTargetFromDesiredState(desired) {
     verifierServiceAccount: desired.serviceAccounts.verifier.email,
     originAudience: desired.service.audience,
     maintenanceJob: deployed.includes(MAINTENANCE_JOB_KEY) ? desired.jobs[MAINTENANCE_JOB_KEY].name : null,
+    catalogOperatorJob: desired.jobs["catalog-operator"].name,
   });
 }
 

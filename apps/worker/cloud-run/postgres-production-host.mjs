@@ -167,6 +167,10 @@ import {
 import { createPostgresAdminAccessChokepoint } from "../src/postgres-admin-access.ts";
 import { runPostgresLifecyclePass } from "../src/postgres-lifecycle-pass.ts";
 import { createAnalyticsV2CommunityDailyRoute } from "../src/analytics-v2/community-daily-route.ts";
+import {
+  ORIGIN_CATALOG_STARTUP_DEADLINE_MS,
+  createOriginCatalogBindingForPool,
+} from "../src/analytics-v2/origin-catalog-binding.ts";
 import { closeCloudSqlResources, createGoogleAccessTokenProvider, createIamPool } from "./cloud-sql.mjs";
 import { createOriginIntakeComposition } from "./origin-intake-composition.mjs";
 import { createAdminConsoleHandlers } from "./routes/admin-console.mjs";
@@ -242,6 +246,55 @@ export const ORIGIN_MAINTENANCE_CYCLE_MILLISECONDS = 60_000;
 
 /** The listen addresses the origin may bind. */
 export const ORIGIN_LISTEN_HOSTS = Object.freeze({ loopback: "127.0.0.1", cloudRun: "0.0.0.0" });
+
+/**
+ * The classification-correction intake adapter over the origin catalog
+ * binding (S-ORIGIN Phase K, section 5.1): the pinned manifest's Codex model
+ * ids while the binding is `bound`, an empty set otherwise (compiled,
+ * compiled_fault or unread), which is exactly classification-correction-v1.
+ * Each activation reads one snapshot when it reaches pair work; two instances
+ * may disagree for up to one binding interval, and a refusal is retried by the
+ * client. The empty answer is a fresh set per call, so no caller can widen a
+ * shared one.
+ */
+export function originClassificationCatalog(catalogBinding) {
+  if (catalogBinding === null || typeof catalogBinding !== "object" || typeof catalogBinding.snapshot !== "function") {
+    refuse(ORIGIN_COMPOSITION_INVALID);
+  }
+  return Object.freeze({
+    catalogedCodexModelIds() {
+      const snapshot = catalogBinding.snapshot();
+      return snapshot?.status === "bound" && snapshot.current?.codexModelIds instanceof Set
+        ? snapshot.current.codexModelIds : new Set();
+    },
+  });
+}
+
+function validClassificationCatalog(value) {
+  return value === undefined || (value !== null && typeof value === "object"
+    && typeof value.catalogedCodexModelIds === "function");
+}
+
+/**
+ * The v1.2 domain factory the families hand the v1.2 dispatch: each domain it
+ * creates receives `classificationCatalog` (S-ORIGIN Phase K; undefined keeps
+ * the domain exactly classification-correction-v1), and its activations are
+ * observed as "v1.2". createDomain is the real domain factory except in checks.
+ */
+export function originTypedV12DomainFactory({
+  createDomain = createPostgresTypedV12Domain, classificationCatalog, observeActivation,
+}) {
+  if (typeof createDomain !== "function" || typeof observeActivation !== "function"
+      || !validClassificationCatalog(classificationCatalog)) {
+    refuse(ORIGIN_COMPOSITION_INVALID);
+  }
+  return (pool, options = {}, ...rest) => {
+    const domain = createDomain(pool,
+      classificationCatalog === undefined ? options : { ...options, classificationCatalog }, ...rest);
+    return Object.freeze({ ...domain, activate: (...activationArgs) =>
+      observeActivation("v1.2", () => domain.activate(...activationArgs)) });
+  };
+}
 
 const V12_ROUTE_IDS = Object.freeze([
   "envelope_key",
@@ -434,11 +487,11 @@ export function createLifecyclePassMaintenance({ pool, objectStore, primarySchem
 /** The same owner maintenance composition is exercised by the PostgreSQL
  * HTTP test. Optional tasks belong inside maintenance, not route options. */
 export function createPostgresOwnerMaintenance({ pool, objectStore, primarySchema,
-  cursorSecret, clock = Date.now, observeActivation, distributionEnabled = false, fetcher = fetch } = {}) {
+  classificationCatalog, cursorSecret, clock = Date.now, observeActivation, distributionEnabled = false, fetcher = fetch } = {}) {
   return Object.freeze({
     ...createLifecyclePassMaintenance({ pool, objectStore, primarySchema, distributionEnabled, fetcher, clock }),
     v11EvidenceAdoption: createPostgresV11EvidenceAdoption({ pool, schema: { primarySchema },
-      cursorSecret, clock, observeActivation }),
+      cursorSecret, clock, classificationCatalog, observeActivation }),
   });
 }
 
@@ -467,6 +520,10 @@ function isPool(value) {
  * - intakeClock: null, or the fastpath-test origin's test clock for the v1.1
  *   intake routes (createRuntime passes it in that mode only);
  * - adminHandlers: null, or C-ADMIN's six handlers (Map by route id).
+ * - classificationCatalog: undefined, or the correction-v2 intake adapter
+ *   ({ catalogedCodexModelIds() }, originClassificationCatalog) handed to the
+ *   v1.1 intake and to every v1.2 domain; undefined keeps both domains
+ *   exactly classification-correction-v1.
  *
  * Returns {handlers, routeModules, routeModuleContext, dispatchers}: handlers
  * maps every route id the composition serves to its built-in (the registry
@@ -483,8 +540,10 @@ export function composeOriginFamilies(deps) {
     productionConfiguration = null, objectStore, envelopePublicJwk, envelopePrivateJwk, requestContext,
     uploadIngress, statusDispatchers, routeModules = [], routeModuleContext, composeIntake = true,
     adminHandlers = null, intakeClock = null, observeActivation = (_protocol, invoke) => invoke(),
+    classificationCatalog,
   } = deps;
   if (intakeClock !== null && typeof intakeClock !== "function") refuse(ORIGIN_COMPOSITION_INVALID);
+  if (!validClassificationCatalog(classificationCatalog)) refuse(ORIGIN_COMPOSITION_INVALID);
   if (!isPool(dataPool) || typeof primarySchema !== "string"
       || admissionEnv === null || typeof admissionEnv !== "object" || !Object.isFrozen(admissionEnv)
       || storageGate === null || typeof storageGate !== "object" || typeof storageGate.probe !== "function"
@@ -588,6 +647,7 @@ export function composeOriginFamilies(deps) {
     admissionEnv,
     requestContext,
     ...(intakeClock === null ? {} : { clock: intakeClock }),
+    ...(classificationCatalog === undefined ? {} : { classificationCatalog }),
     assertAdmissionBindings,
     assertAttemptAllowed,
     assertUploadAuthorizationBindings,
@@ -644,11 +704,7 @@ export function composeOriginFamilies(deps) {
     readPostgresV12DayCandidates,
     publicEnvelopeKey,
     sourceNamespace: sourceIdentity.sourceNamespace,
-    createPostgresTypedV12Domain: (...args) => {
-      const domain = createPostgresTypedV12Domain(...args);
-      return Object.freeze({ ...domain, activate: (...activationArgs) =>
-        observeActivation("v1.2", () => domain.activate(...activationArgs)) });
-    },
+    createPostgresTypedV12Domain: originTypedV12DomainFactory({ classificationCatalog, observeActivation }),
     readPostgresTelemetryV12EffectivePage,
     registerPostgresTypedV12DayManifest,
     claimPostgresDeviceUploadAuthorization,
@@ -749,14 +805,23 @@ export function createOriginRouteRegistry(families, portedRouteIds) {
   });
 }
 
-/** The analytics-v2 community-daily route module (mandatory on the production plane). */
-export function analyticsCommunityDailyModule({ factory, pool, primarySchema, admissionEnv, clock = null, originMode }) {
+/**
+ * The analytics-v2 community-daily route module (mandatory on the production
+ * plane). `catalogBinding`, when given, is the origin catalog binding the
+ * route reads one snapshot of per request; without it the route serves the
+ * static compiled snapshot (the fast-path and test compositions).
+ */
+export function analyticsCommunityDailyModule({
+  factory, pool, primarySchema, admissionEnv, clock = null, originMode, catalogBinding, catalogKeyChannel,
+}) {
   if (typeof factory !== "function") refuse("ANALYTICS_V2_COMMUNITY_DAILY_ROUTE_UNAVAILABLE");
   const built = factory({
     pool,
     schema: primarySchema,
     ...(originMode === undefined ? {} : { originMode }),
     ...(clock === null ? {} : { clock }),
+    ...(catalogBinding === undefined ? {} : { catalogBinding }),
+    ...(catalogKeyChannel === undefined ? {} : { catalogKeyChannel }),
     // d43c8f92 index.ts handleCommunityDaily: the public-read limiter (the
     // edge's replayed outcome behind EP-6).
     assertPublicReadAllowed: (request) => assertPublicAggregateReadAllowed(
@@ -826,10 +891,21 @@ export function assertEdgeTierBindings({
  * dependencies (tests and the composition root only): createConnector,
  * createIamPool, createGoogleAccessTokenProvider,
  * createGcsQuarantineObjectStore, createAnalyticsV2CommunityDailyRoute
- * (required), clock (EP-6 and the status families), logger (the request
- * log sink). Returns {productionDispatch, hostOrigin, listenHost,
- * listenPort, pools, connector, configuration, registry}; on a startup
- * refusal it closes what it opened and rethrows the closed code.
+ * (required), createOriginCatalogBinding (the origin catalog binding over
+ * the data pool; tests only), clock (EP-6, the status families and the
+ * catalog binding), logger (the request log sink). Returns
+ * {productionDispatch, hostOrigin, listenHost, listenPort, pools, connector,
+ * configuration, registry, catalogBinding}; on a startup refusal it closes
+ * the catalog binding and what it opened, and rethrows the closed code.
+ *
+ * The catalog binding reads the pinned catalog of the primary schema with the
+ * code-pinned keys of the host mode's channel (production or staging). Its
+ * first read runs before the runtime is returned (so before listen), bounded
+ * by ORIGIN_CATALOG_STARTUP_DEADLINE_MS; a failed or slow read never refuses
+ * startup: the route then serves the compiled catalog with no-store until a
+ * later read succeeds. The same binding feeds the classification-correction
+ * intake of the v1.1 and v1.2 domains (originClassificationCatalog): the
+ * pinned manifest's Codex ids only while it is bound, else exactly v1.
  */
 export async function createPostgresProductionRuntime({
   processEnv,
@@ -867,7 +943,9 @@ export async function createPostgresProductionRuntime({
     ? dependencies.createConnector()
     : new Connector();
   const createPool = dependencies.createIamPool ?? createIamPool;
+  const createCatalogBinding = dependencies.createOriginCatalogBinding ?? createOriginCatalogBindingForPool;
   const pools = [];
+  let catalogBinding = null;
   try {
     const openPool = async (name) => {
       const pool = await createPool({
@@ -882,6 +960,16 @@ export async function createPostgresProductionRuntime({
       return pool;
     };
     const dataPool = await openPool("data");
+    catalogBinding = createCatalogBinding({
+      pool: dataPool,
+      schema: primarySchema,
+      channel: PRODUCTION_HOST_MODES[hostMode],
+      clock,
+      onTransition: (line) => {
+        try { console.log(line); } catch { /* a log sink failure never changes the binding */ }
+      },
+    });
+    await catalogBinding.start({ deadlineMs: ORIGIN_CATALOG_STARTUP_DEADLINE_MS });
     const admissionPool = await openPool("admission");
     const readinessPool = await openPool("readiness");
     const keyHashSecret = revealProductionSecret(configuration.secrets.POSTGRES_RATE_LIMIT_SECRET);
@@ -935,6 +1023,9 @@ export async function createPostgresProductionRuntime({
         clock,
       }),
     });
+    // Share the live binding. Both paths consult the current snapshot on
+    // activation and require duplicate checks before accepting a correction.
+    const classificationCatalog = originClassificationCatalog(catalogBinding);
     const adminHandlers = adminOpen
       ? createAdminConsoleHandlers({
         requestContext,
@@ -942,8 +1033,9 @@ export async function createPostgresProductionRuntime({
         // analytics_v2 lives in primary (0059): no separate analytics pool.
         pools: { primary: dataPool },
         schemaOptions: { primarySchema },
+        catalogBinding,
         maintenance: createPostgresOwnerMaintenance({ pool: dataPool, objectStore, primarySchema,
-          cursorSecret: env.POSTGRES_RATE_LIMIT_SECRET, clock,
+          classificationCatalog, cursorSecret: env.POSTGRES_RATE_LIMIT_SECRET, clock,
           observeActivation: (invoke) => observeActivation("v1.1", invoke),
           distributionEnabled: configuration.plane === "production" }),
       })
@@ -964,8 +1056,10 @@ export async function createPostgresProductionRuntime({
       uploadIngress: createUploadIngressAuthority(),
       statusDispatchers,
       routeModules: [analyticsCommunityDailyModule({
-        factory: createAnalyticsRoute, pool: dataPool, primarySchema, admissionEnv: env,
+        factory: createAnalyticsRoute, pool: dataPool, primarySchema, admissionEnv: env, catalogBinding,
+        catalogKeyChannel: PRODUCTION_HOST_MODES[hostMode],
       })],
+      classificationCatalog,
       routeModuleContext: (request) => Object.freeze({
         origin: configuration.origins.public,
         hostMode,
@@ -1009,8 +1103,10 @@ export async function createPostgresProductionRuntime({
       connector,
       configuration,
       registry,
+      catalogBinding,
     });
   } catch (error) {
+    try { catalogBinding?.close(); } catch { /* closing is best effort on a refused startup */ }
     await closeCloudSqlResources({ pools, connector }).catch(() => undefined);
     if (typeof error?.code === "string" && /^[A-Z0-9_]+$/u.test(error.code)) {
       throw compositionError(error.code);

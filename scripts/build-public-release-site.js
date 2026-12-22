@@ -49,9 +49,26 @@ import {
   createPublicReleaseSourceProvenance,
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
 } from "./public-release-provenance.js";
+import {
+  CATALOG_PUBLISHED_DIRECTORY,
+  PRODUCTION_CATALOG_TRUST,
+  catalogFeedFiles,
+  catalogFeedManifestBlock,
+  readPublishedCatalog,
+  verifyPublishedCatalog,
+} from "./lib/catalog-published.mjs";
 
 const REPOSITORY_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const DEFAULT_SOURCE = join(REPOSITORY_ROOT, "apps", "web", "public");
+/**
+ * The signed catalog records the site serves as its static feed (K-MANIFEST
+ * KC-5b). Production builds always read the checkout's directory; only tests
+ * pass another one, through the function seam. The command line has no flag.
+ */
+const DEFAULT_CATALOG_PUBLISHED_DIRECTORY = join(
+  REPOSITORY_ROOT,
+  ...CATALOG_PUBLISHED_DIRECTORY.split("/"),
+);
 const SOCIAL_PREVIEW_FILENAME = "social-preview.png";
 const ROBOTS_FILENAME = "robots.txt";
 const SITEMAP_FILENAME = "sitemap.xml";
@@ -1518,9 +1535,101 @@ async function validateCrossPlatformReleaseArtifact({
   });
 }
 
+/**
+ * Select the static catalog feed (K-MANIFEST KC-5b) before any output write:
+ * the published records verify (closed directory, anchors, contiguity, the
+ * CONTRACT validators and successor rule, every envelope under `catalogTrust`,
+ * one registry SHA per registry pair), and the served files are
+ * `catalog/v1/manifest-<N>.json` for every signed version from 3 on plus
+ * `catalog/v1/latest.json` (the latest promoted version). Pending payloads and historical
+ * versions are never served. Returns null for a site without a feed.
+ *
+ * The feed's source provenance is rooted at the published directory's
+ * repository-relative path, `config/catalog/published`: the repository is the
+ * directory's third parent, so a directory anywhere else cannot claim that
+ * root and the feed block refuses it.
+ */
+async function selectPublishedCatalogFeed({
+  catalogPublishedDirectory,
+  catalogTrust,
+  output,
+}) {
+  if (typeof catalogPublishedDirectory !== "string" || !isAbsolute(catalogPublishedDirectory)) {
+    throw new TypeError("Catalog published directory must be an absolute path");
+  }
+  const directory = await canonicalReleasePath(
+    catalogPublishedDirectory,
+    "Catalog published directory",
+    { allowMissing: true },
+  );
+  const releaseOutput = await canonicalReleasePath(output, "Release output", {
+    allowMissing: true,
+  });
+  if (isWithin(releaseOutput, directory) || isWithin(directory, releaseOutput)) {
+    throw new TypeError(
+      "Release output must stay outside the published catalog records",
+    );
+  }
+  const verified = await verifyPublishedCatalog(
+    await readPublishedCatalog({ directory: catalogPublishedDirectory }),
+    { catalogTrust, publishedOnly: true },
+  );
+  const files = catalogFeedFiles(verified);
+  if (files.length === 0) return null;
+  const source = await createPublicReleaseSourceProvenance({
+    repositoryRoot: resolve(catalogPublishedDirectory, "..", "..", ".."),
+    sourceRoot: catalogPublishedDirectory,
+    sourceFiles: [...new Set([
+      ...files.map(({ sourcePath }) => sourcePath),
+      ...verified.promotions.map(({ sourcePath }) => sourcePath),
+    ])].map((sourcePath) => join(catalogPublishedDirectory, sourcePath)),
+  });
+  return Object.freeze({
+    directory: catalogPublishedDirectory,
+    files,
+    block: catalogFeedManifestBlock(verified, source),
+  });
+}
+
+/**
+ * After the writes: every served feed file holds exactly its verified
+ * envelope bytes, and every source record still has the bytes its provenance
+ * captured, so a record changed during the build cannot ship.
+ */
+async function verifyPublishedCatalogFeed({ output, catalogFeed }) {
+  for (const file of catalogFeed.files) {
+    const digest = await digestRegularFile(
+      resolve(output, file.path),
+      `Published catalog feed file ${file.path}`,
+      null,
+      output,
+    );
+    if (digest.bytes !== file.bytes || digest.sha256 !== file.sha256) {
+      throw new Error(
+        `Published catalog feed file does not match its signed record: ${file.path}`,
+      );
+    }
+  }
+  for (const expected of catalogFeed.block.source.files) {
+    const digest = await digestRegularFile(
+      resolve(catalogFeed.directory, expected.path),
+      `Published catalog record ${expected.path}`,
+      null,
+      catalogFeed.directory,
+    );
+    if (digest.bytes !== expected.bytes || digest.sha256 !== expected.sha256) {
+      throw new Error(
+        `Published catalog record changed after provenance capture: ${expected.path}`,
+      );
+    }
+  }
+}
+
 export async function buildPublicReleaseSite(rawArgs, {
   validateInstallerArtifact = validateMacOSDMG,
   verifyPublishedInstaller = verifyPublishedInstallerRemote,
+  catalogPublishedDirectory = DEFAULT_CATALOG_PUBLISHED_DIRECTORY,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
 } = {}) {
   if (typeof validateInstallerArtifact !== "function") {
     throw new TypeError("validateInstallerArtifact must be a function");
@@ -1580,6 +1689,11 @@ export async function buildPublicReleaseSite(rawArgs, {
     `Public release source ${SITE_INDEX_SOURCE_BASENAME}`,
     TypeError,
   );
+  const catalogFeed = await selectPublishedCatalogFeed({
+    catalogPublishedDirectory,
+    catalogTrust,
+    output: options.output,
+  });
   const electronRelease = options.electronPublication
     ? await readElectronSitePublication({ ...options.electronPublication, verifyPublishedInstaller })
     : options.electronPublishedRelease
@@ -1774,6 +1888,14 @@ export async function buildPublicReleaseSite(rawArgs, {
     robots,
     { encoding: "utf8", mode: 0o644 },
   );
+  for (const file of catalogFeed?.files ?? []) {
+    const outputFile = join(options.output, ...file.path.split("/"));
+    await mkdir(dirname(outputFile), { recursive: true, mode: 0o755 });
+    await writeFile(outputFile, file.text, { encoding: "utf8", mode: 0o644 });
+  }
+  if (catalogFeed) {
+    await verifyPublishedCatalogFeed({ output: options.output, catalogFeed });
+  }
   await verifyPublishedSourceClosure({
     source: options.source,
     output: options.output,
@@ -1804,6 +1926,7 @@ export async function buildPublicReleaseSite(rawArgs, {
     ROBOTS_FILENAME,
     SITEMAP_FILENAME,
     SOCIAL_PREVIEW_FILENAME,
+    ...(catalogFeed?.files ?? []).map(({ path }) => path),
   ]);
   for (const publishedName of publishedNames) {
     if (!generatedNames.has(publishedName)) {
@@ -1831,6 +1954,8 @@ export async function buildPublicReleaseSite(rawArgs, {
       verificationScope: electronRelease.verificationScope, downloads: electronRelease.downloads,
     } } : {}),
     source: sourceProvenance,
+    // Absent for a site without a signed feed.
+    ...(catalogFeed ? { catalogFeed: catalogFeed.block } : {}),
     site: {
       canonicalUrl: options.siteUrl,
       releaseNotesUrl: options.releaseNotesUrl,
@@ -1976,6 +2101,7 @@ export async function buildPublicReleaseSite(rawArgs, {
     installer: manifest.installer ?? null,
     intelInstaller: manifest.intelInstaller ?? null,
     source: manifest.source,
+    catalogFeed: manifest.catalogFeed ?? null,
     fileCount: manifest.files.length + 1,
   };
 }

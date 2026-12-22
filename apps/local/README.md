@@ -78,6 +78,11 @@ evidence without advancing retained history. Manual **Refresh** updates quota
 and detailed accounting together, replacing retained or unavailable details
 only after its generation-bound full projection completes.
 
+When a previous version can supply only a positive Standard-rate subtotal,
+the dashboard marks its price coverage as unknown. It never borrows a newer
+period’s coverage or speed weighting to qualify that amount. A retained zero
+without a matching rate stays unavailable.
+
 To let the personal loopback dashboard read central-service health and use the
 fixed hosted identity/participation relay:
 
@@ -394,6 +399,105 @@ JSON contracts. Detailed reports and browser assets use fixed allowlists.
 Every API response is `no-store`, and no CORS permission is emitted. The
 companion's `/api/local/contribution/sync-next` operation is `POST`; use the
 canonical reference rather than retaining a partial route list here.
+
+## Signed model catalog
+
+The companion reads a signed catalog of reviewed model names and API prices
+(`apps/local/catalog-feed.js`). With no accepted update the offline catalog
+compiled into the binary is authoritative. A refresh may evaluate a candidate
+before any user-facing read switches to it.
+
+- **Who polls.** Only a companion whose environment carries
+  `USAGE_MONITOR_CATALOG_FEED=production-v1` polls: 90-150 seconds after the
+  first snapshot settles when the last successful check is older than 6 h,
+  otherwise 6 h ± 30 min after it, with exponential backoff (1 h doubling to
+  24 h) on transport failures and a persisted floor of one attempt per hour.
+  The stable production desktop shell sets the marker for its companion.
+  Development, unpackaged, QA and rehearsal launches never poll. Legacy
+  accounting mode pins the compiled catalog and never polls.
+- **The request.** One fixed `GET` of `<public origin>/catalog/v1/latest.json`
+  (and `manifest-<N>.json` to walk version gaps), with
+  constant `User-Agent` and `Accept` headers only: no cookies, credentials,
+  locale, identifiers or conditional validators. Redirects are refused,
+  responses are bounded to 1 MiB and 15 s, and response headers are never
+  stored. Each attempt can fetch up to 32 intermediate envelopes.
+  First adoption starts at the pinned version 3. Longer gaps resume at the
+  next permitted attempt. On restart the companion re-verifies the saved
+  intermediate and checks the starting and target digests before continuing.
+  A checkpoint alone never changes displayed names or prices.
+- **Trust and verification.** Every envelope is re-verified on every load
+  under the code-pinned production keys (never keys from the environment or a
+  file), must descend from the held manifest by the signed hash chain, must
+  preserve every original card and pass the shared runtime policy. A new
+  effective date splits a card into immutable replacements. The prior rate
+  stays in effect for its earlier window. Corrections also require new IDs.
+  Gaps remain unpriced. Refusals use closed counters.
+- **When reads change.** A newly adopted manifest is a *candidate*. Reads move
+  to it only after a refresh run durably wrote an accounting cache stamped
+  with its identity (or at the next start when such a cache is found), or at
+  once when it has the same cache identity as the current reads, as the pinned
+  version 3 does over this compiled catalog. A manifest with a future activation instant
+  waits as *pending*. Polls and activations wait while a refresh run is open,
+  for at most 6 h: a run that never ends stops holding them once it is 6 h
+  old, and polling then continues on its normal schedule.
+- **Reads under a catalog.** Each snapshot, projection, window breakdown and
+  work-usage read captures the read catalog once and recognises and prices
+  every event under it; workers and the accounting-rebuild child receive it as
+  the signed payload text and its digest and rebuild it. A refresh run builds
+  the accounting cache under the staged candidate and stamps the cache with
+  its identity (`priceCatalogManifest: {version, digest}`, absent for the
+  compiled catalog and for manifests equivalent to it, so today's caches stay
+  byte-identical). An unrecognised in-grammar model name the index stored
+  (`model_token`) reads as the catalog's own id when the read catalog names it
+  and as `unknown` otherwise; a stored name never becomes a key, cache field
+  or DTO value by itself. The dashboard receives the confirmed catalog's
+  reviewed model rows and price status through the local catalog route.
+- **Coverage at the time of use.** A recognized model can have usage before
+  its first rate or during a gap between rates. The companion reports fully
+  priced, partially priced and unpriced event counts for each model and
+  period. Amounts sum the priced portion. The dashboard withholds the
+  amount and cost share when no price applies, labels mixed subtotals and
+  preserves a priced zero at the existing six-decimal reporting precision.
+  The standard-price chart leaves a gap when an interval lacks complete
+  pricing. Token and event counts remain visible. Trends reports the count
+  of partially priced events separately from wholly unpriced events for
+  each window, model and speed. Both the dashboard and the share card
+  qualify estimates when only some components have a price.
+- **Quarantine.** A candidate whose refresh run fails three times (typed
+  accounting failures, or a run still open when the process died) is
+  quarantined: reads never leave the confirmed catalog and that digest is not
+  adopted again. A clean quit or a parent-death exit is not a strike.
+- **State.** `private/catalog-manifests-v1.json` holds the signed envelopes
+  (confirmed, candidate, pending and an optional checkpoint for a partial
+  chain) and `private/catalog-feed-state-v1.json`
+  the schedule, run breadcrumb, quarantine list and counters. Both are
+  owner-only and forward-only: state this build cannot interpret (an unknown
+  file schema, a newer payload schema, an unknown signing key, or a manifest
+  only a newer release accepts) puts the feed in read-only mode, in which it
+  never fetches, stages or writes either file.
+- **Route.** `GET /api/local/catalog` (snapshot-independent, `GET` only, no
+  query) returns the closed `local-model-catalog-v1` DTO: the active catalog's
+  identity, its Codex model rows, the candidate and pending versions, and the
+  feed's state, reason, instants and counters. It never carries a URL,
+  header, error text, key material or unrecognised token. The dashboard
+  separates a completed check from the catalog actually in use. A verified
+  candidate waits for accounting to finish before the dashboard switches.
+
+The owner-only manifests file can also hold one signed checkpoint while a
+chain is incomplete. This uses a v2 record at the existing path, bounded to
+four 1 MiB envelopes plus 8 KiB. Completed slots and checkpoints rely on
+the integrity of local owner-only state for previously verified history.
+Restarts recheck each retained signature and available adjacent link. The
+companion does not retain every historical envelope. The accounting cache
+uses format 0.20 for up to 4,096 card identities of at most 160 characters.
+An intact compatible 0.19 cache may be shown as stale during reconstruction.
+If more than 128 models contribute to the cache continuity analysis, overall
+figures remain available and the detailed model breakdown is withheld.
+
+The bundled baseline (`apps/local/catalog-bundled-envelopes.js`) starts empty;
+adding an owner-signed published envelope to it is a reviewed release edit.
+Manifests never reach an upload: contribution chunks and the performance
+stream are built without them.
 
 ## Development identity override
 

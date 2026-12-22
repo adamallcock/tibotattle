@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Connector } from "@google-cloud/cloud-sql-connector";
 import { readPostgresMigrations } from "./postgres-migrations.mjs";
+import { POSTGRES_RUNTIME_MIGRATIONS } from "../src/postgres-runtime-schema.ts";
 import {
   closeCloudSqlResources,
   createIamPool as createCloudSqlIamPool,
@@ -209,15 +210,15 @@ async function verifyPostgres17(client) {
   }
 }
 
-async function verifyMigrationReceipt(client, expected) {
+async function verifyMigrationReceipt(client, expected, table = MIGRATION_HISTORY_TABLE) {
   const rows = await queryRows(
     client,
     `SELECT version, name, checksum_sha256
-       FROM ${MIGRATION_HISTORY_TABLE}
+       FROM ${table}
       ORDER BY version FOR SHARE`,
     "POSTGRES_TEST_ACTIVATION_MIGRATION_RECEIPT_READ_FAILED",
   );
-  if (rows.length !== expected.length || rows.at(-1)?.version !== EXPECTED_MIGRATION_COUNT) {
+  if (rows.length !== expected.length || rows.at(-1)?.version !== expected.length) {
     fail("POSTGRES_TEST_ACTIVATION_MIGRATION_RECEIPT_MISMATCH");
   }
   for (let index = 0; index < expected.length; index += 1) {
@@ -452,6 +453,8 @@ async function activateTransaction(pool, migrations) {
       await client.query("SET LOCAL lock_timeout='5000ms'");
       await verifyPostgres17(client);
       await verifyMigrationReceipt(client, migrations);
+      await verifyMigrationReceipt(client, POSTGRES_RUNTIME_MIGRATIONS.catalog,
+        `"${TEST_ACTIVATION_TARGET.schema}"."_tibotattle_catalog_migration_history"`);
       const before = classifyActivationState(await readActivationState(client));
       if (before === "staged") {
         await updateSingleton(
@@ -521,7 +524,7 @@ async function activateTransaction(pool, migrations) {
         status: "ok",
         mode: "activate_v12_test",
         job: TEST_ACTIVATION_JOB,
-        migrationReceipt: Object.freeze({ primaryVersion: EXPECTED_MIGRATION_COUNT }),
+        migrationReceipt: Object.freeze({ primaryVersion: EXPECTED_MIGRATION_COUNT, catalogVersion: POSTGRES_RUNTIME_MIGRATIONS.catalog.length }),
         changed: before === "staged" || before === "legacy_active_operational",
         runtimes: Object.freeze({ legacy: "active", typed: "active" }),
         collectionControls: Object.freeze({

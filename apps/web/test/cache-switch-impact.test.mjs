@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 import { normalizeDashboardPayload } from "../public/data-client.js";
+import { installLocalModelCatalog } from "../public/local-model-catalog.js";
+import { COMPILED_LOCAL_CATALOG_CONTEXT } from "../../../src/local-catalog-context.js";
+import { projectLocalModelCatalog } from "../../local/catalog-feed-composition.js";
+import { CATALOG_FEED_COUNTER_KEYS } from "../../local/catalog-feed.js";
 import {
   SUPPORTED_LOCALES,
   translate,
@@ -1653,6 +1657,37 @@ test("model continuity breakdowns retain only validated complete cohort partitio
     assert.equal(result.status, "available", "a malformed optional filter must preserve validated all-model evidence");
     assert.equal(result.byModel, null);
     assert.equal(result.comparableReturns, 1);
+  }
+});
+
+test("continuity cohorts accept pinned remote identities only while catalog is installed", () => {
+  const model = "gpt-99-terra";
+  const catalog = projectLocalModelCatalog({
+    readContext: {
+      ...COMPILED_LOCAL_CATALOG_CONTEXT, source: "fetched", equivalence: "manifest",
+      manifestVersion: 1, manifestDigest: "1".padStart(64, "0"),
+      models: [...COMPILED_LOCAL_CATALOG_CONTEXT.models, {
+        id: model, label: "GPT-99 Terra", provider: "openai_codex",
+        pricingStatus: "known_unpriced", allowanceTrack: "primary", hidden: false,
+      }],
+    },
+    diagnostics: {
+      state: "waiting", reason: null, lastAttemptAt: null, lastSuccessAt: null,
+      nextAttemptAt: null, consecutiveFailures: 0,
+      counters: Object.fromEntries(CATALOG_FEED_COUNTER_KEYS.map(key => [key, 0])),
+    },
+  });
+  const source = continuityImpact();
+  source.recent[0].configuration.model = model;
+  source.byModel = [{ ...continuityPeriod(), model, recent: source.recent }];
+  source.periods[0] = { ...source.periods[0], recent: source.recent, byModel: source.byModel };
+  try {
+    installLocalModelCatalog(null);
+    assert.equal(normalizedContinuityImpact(source).byModel, null);
+    assert.ok(installLocalModelCatalog(catalog));
+    assert.equal(normalizedContinuityImpact(source).byModel[0].model, model);
+  } finally {
+    installLocalModelCatalog(null);
   }
 });
 

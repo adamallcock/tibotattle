@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
+import { statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,6 +75,36 @@ async function fixture() {
   };
 }
 
+function assertPrivateCollectorFile(metadata) {
+  assert.equal(metadata.isFile(), true);
+  assert.equal(metadata.nlink, 1);
+  if (process.platform !== "win32") {
+    assert.equal(metadata.mode & 0o777, 0o600);
+  }
+}
+
+test("the accounting cache database is private from the first SQLite statement through commit", async (t) => {
+  const value = await fixture();
+  const exec = DatabaseSync.prototype.exec;
+  let opened;
+  t.mock.method(DatabaseSync.prototype, "exec", function (...args) {
+    opened ??= statSync(value.stateFile);
+    return exec.apply(this, args);
+  });
+  try {
+    const cache = { priceRegistryVersion: "test" };
+    await writeLocalCollectorAccountingCache({ stateFile: value.stateFile, cache });
+    assertPrivateCollectorFile(opened);
+    const committed = await stat(value.stateFile);
+    assertPrivateCollectorFile(committed);
+    assert.equal(committed.dev, opened.dev);
+    assert.equal(committed.ino, opened.ino);
+    assert.deepEqual((await readLocalCollectorState({ stateFile: value.stateFile })).accountingCache, cache);
+  } finally {
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
 test("accounting caches use compact JSON while old caches and canonical collector bytes remain compatible", async () => {
   const value = await fixture();
   const cache = {
@@ -136,9 +167,7 @@ test("SQLite commits collector records and checkpoints atomically", async () => 
     const durable = await readLocalCollectorState({ stateFile: value.stateFile });
     assert.deepEqual(durable.checkpoint, first);
     assert.deepEqual(durable.records, [record("first")]);
-    if (process.platform !== "win32") {
-      assert.equal((await stat(value.stateFile)).mode & 0o777, 0o600);
-    }
+    assertPrivateCollectorFile(await stat(value.stateFile));
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }

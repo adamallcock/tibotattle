@@ -31,6 +31,7 @@ import {
   resolveLocalLegacyReportReadPath,
 } from "../../src/local-legacy-report-storage.js";
 import {
+  createAccountingPricer,
   refreshReplaySafeAccountingCache,
 } from "../../src/replay-safe-accounting-cache.js";
 import {
@@ -69,6 +70,8 @@ import {
   PERFORMANCE_RECORD_SCHEMA_VERSION,
   TELEMETRY_SCHEMA_VERSION,
 } from "@app-usagemonitor/telemetry-contract";
+import { catalogTrustedKeys } from "@app-usagemonitor/telemetry-contract/catalog-manifest-keys";
+import { CATALOG_RELEASE_ANCHOR } from "@app-usagemonitor/telemetry-contract/catalog-manifest";
 import {
   acquireAutomaticContributionRetirementLock,
   retireAutomaticContributionState,
@@ -96,7 +99,20 @@ import {
   selectLocalAccountlessProductionProfile,
 } from "./accountless-contribution.js";
 import { createAccountlessDiagnosticRecorder } from "./accountless-diagnostics.js";
-import { readLocalCollectorCheckpoint } from "../../src/local-collector-state.js";
+import {
+  readLocalCollectorAccountingCacheIdentity,
+  readLocalCollectorCheckpoint,
+} from "../../src/local-collector-state.js";
+import {
+  COMPILED_LOCAL_CATALOG_CONTEXT,
+  createLocalCatalogContext,
+} from "../../src/local-catalog-context.js";
+import { createCatalogManifestFeed } from "./catalog-feed.js";
+import {
+  projectLocalModelCatalog,
+  selectCatalogFeedConfiguration,
+} from "./catalog-feed-composition.js";
+import { BUNDLED_CATALOG_ENVELOPES } from "./catalog-bundled-envelopes.js";
 import {
   HostedSignInHandoffError,
   createHostedSignInHandoffController,
@@ -128,7 +144,11 @@ import {
   removeContributionDeviceCapability,
   withContributionDeviceSecret,
 } from "../../src/contribution-device-capability.js";
-import { createTelemetryPerformanceEnvelope } from "../../src/platform/index.js";
+import {
+  NODE_CATALOG_CRYPTO,
+  createOwnerOnlyAutomaticContributionStorageContext,
+  createTelemetryPerformanceEnvelope,
+} from "../../src/platform/index.js";
 import { readJsonIfExists, writeJsonOwnerOnlyAtomic } from "../../src/storage.js";
 import {
   EXPORT_IDENTITY_KEYCHAIN_CAPABILITIES,
@@ -621,6 +641,19 @@ function projectionAborted() {
   return error;
 }
 
+// One memoised accounting pricer per read catalog context (contexts are
+// frozen and replaced, never mutated, so a context's pricer never goes stale).
+const CATALOG_PRICERS = new WeakMap();
+
+function catalogPricer(catalogContext) {
+  let pricer = CATALOG_PRICERS.get(catalogContext);
+  if (pricer === undefined) {
+    pricer = createAccountingPricer({ catalog: catalogContext });
+    CATALOG_PRICERS.set(catalogContext, pricer);
+  }
+  return pricer;
+}
+
 /** Reuse cloneable accounting results, with one cancellable build per exact key. */
 export function createCachedLocalUnifiedProjectionReader({
   reader = createLocalUnifiedCompanionProjectionReader(),
@@ -662,9 +695,12 @@ export function createCachedLocalUnifiedProjectionReader({
     const select = controls.selectProjection ?? (value => value);
     if (options?.mode !== "full") return select(await reader(options, controls));
     const nowMs = options.nowMs;
+    // A projection is priced and recognised under one catalog, so the read
+    // catalog's identity is part of the key (compiled when none is named).
     const key = JSON.stringify([
       options.indexFile, options.declaredSpeedBaselines ?? [],
       options.includeWorkUsage === true, options.exactWindow === true, options.codexHome ?? null, options.secretFile ?? null,
+      options.catalogIdentityKey ?? "compiled",
     ]);
     const expectedFingerprint = controls.reuse?.generationFingerprint
       ?? (options.includeWorkUsage ? await readGeneration(options) : null);
@@ -987,6 +1023,7 @@ const REPORT_ROUTES = createLocalCompanionReportRoutes(
 const API_ROUTES = new Set([
   "/api/local/health",
   "/api/local/desktop-status",
+  "/api/local/catalog",
   "/api/local/diagnostics/contribution",
   "/api/local/diagnostics/note",
   "/api/local/identity/hosted-signin-handoff",
@@ -1031,10 +1068,12 @@ function isAccountlessProductionClosedLocalRoute(path) {
 
 // Routes that do not read the Codex dashboard snapshot must answer while that
 // snapshot is still being built (or even if it fails): readiness, diagnostics,
-// and the independently reconstructed timing analysis.
+// the active model catalog, and the independently reconstructed timing
+// analysis.
 const SNAPSHOT_INDEPENDENT_API_ROUTES = new Set([
   "/api/local/health",
   "/api/local/desktop-status",
+  "/api/local/catalog",
   "/api/local/diagnostics/contribution",
   "/api/local/diagnostics/note",
   "/api/local/identity/hosted-signin-handoff",
@@ -3083,7 +3122,14 @@ function startParentDeathWatchdog({
   server,
   expectedParentPid,
   terminateProcess,
+  // Optional async shutdown work (the signed catalog feed closes its run
+  // breadcrumb here, so a parent death is not counted against a candidate).
+  // It runs beside the server close and is bounded by the same grace timer.
+  beforeExit = null,
 }) {
+  if (beforeExit !== null && typeof beforeExit !== "function") {
+    throw new TypeError("beforeExit must be a function or null");
+  }
   if (expectedParentPid === null) {
     return Object.freeze({ stop() {} });
   }
@@ -3103,12 +3149,15 @@ function startParentDeathWatchdog({
         PARENT_WATCHDOG_EXIT_GRACE_MS,
       );
     }
-    void closeHttpServer(server)
-      .catch(() => {})
-      .then(() => {
-        if (forcedExit !== null) clearTimeout(forcedExit);
-        if (terminateProcess) process.exit(0);
-      });
+    void Promise.all([
+      closeHttpServer(server).catch(() => {}),
+      beforeExit === null
+        ? undefined
+        : Promise.resolve().then(beforeExit).catch(() => {}),
+    ]).then(() => {
+      if (forcedExit !== null) clearTimeout(forcedExit);
+      if (terminateProcess) process.exit(0);
+    });
   }, PARENT_WATCHDOG_INTERVAL_MS);
   timer.unref?.();
   return Object.freeze({
@@ -3280,6 +3329,10 @@ export function createLocalCompanionServer(options = {}) {
   });
 }
 
+function publishedCatalog(dataStore, catalogFeed) {
+  return dataStore.getPublishedCatalogContext?.() ?? catalogFeed.readContext();
+}
+
 function createPreparedLocalCompanionServer({
   environment,
   accountlessChannel = process,
@@ -3307,61 +3360,102 @@ function createPreparedLocalCompanionServer({
     ledgerFile: statePaths.codexSpeedBaselineFile,
     configFile: join(codexHome, "config.toml"),
   }),
+  // The signed model-catalog feed. It polls only in the stable production
+  // app (the environment marker), trusts only the code-pinned production
+  // keys, keeps its state in two owner-only private files and never reaches
+  // an upload. Legacy accounting mode pins the compiled catalog. Every read
+  // closure below waits for its held state to load, so no read runs before
+  // the feed knows which catalog is active.
+  catalogFetch = globalThis.fetch,
+  catalogFeed = createCatalogManifestFeed({
+    feed: selectCatalogFeedConfiguration({ environment }),
+    trustedKeys: catalogTrustedKeys("production"),
+    bundledEnvelopes: BUNDLED_CATALOG_ENVELOPES,
+    releaseAnchor: CATALOG_RELEASE_ANCHOR,
+    crypto: NODE_CATALOG_CRYPTO,
+    createContext: createLocalCatalogContext,
+    compiledContext: COMPILED_LOCAL_CATALOG_CONTEXT,
+    storage: createOwnerOnlyAutomaticContributionStorageContext({
+      createError: (code) => Object.assign(new Error(code), { code }),
+    }),
+    manifestsFile: statePaths.catalogManifestsFile,
+    stateFile: statePaths.catalogFeedStateFile,
+    readStoredCacheIdentity: () => readLocalCollectorAccountingCacheIdentity({
+      stateFile: statePaths.collectorStateFile,
+    }),
+    fetch: catalogFetch,
+    now: () => clock(),
+    pinCompiled: accountingSourceMode === "legacy",
+  }),
   sharedProjectionReader = createCachedLocalUnifiedProjectionReader(),
+  // The snapshot builder names its captured read catalog in `options`
+  // (`catalog` transport and `catalogIdentityKey`, absent when compiled), so
+  // this reader forwards rather than re-reading the feed mid-snapshot.
   unifiedProjectionReader = async (options, controls) => {
+    await catalogFeed.ready();
     return sharedProjectionReader({ ...options, includeWorkUsage: true, codexHome }, {
       ...controls, selectProjection: projection => projection.companion ?? projection,
     });
   },
   dataStore = new LocalCompanionDataStore({
     snapshotFile: statePaths.authoritativeDashboardSnapshotFile,
+    catalogReader: catalogFeed,
     builder: async ({
+      catalogContext,
       purpose = "full",
       signal = null,
       unifiedProjectionReuse = null,
-    } = {}) => buildLocalCompanionSnapshot({
-      root: resourceRoot,
-      collectorStateFile: statePaths.collectorStateFile,
-      archiveIndexFile: accountingSourceMode === "legacy"
-        ? statePaths.archiveAccountingIndexFile
-        : null,
-      unifiedIndexFile: statePaths.unifiedIndexFile,
-      codexHome,
-      accountingSourceMode,
-      unifiedProjectionMode: ["startup", "quick"].includes(purpose)
-        ? "deferred"
-        : "full",
-      unifiedProjectionReader,
-      unifiedProjectionReuse,
-      signal,
-      allowDevelopmentArtifactFallback:
-        environment.USAGE_MONITOR_DEVELOPMENT_ARTIFACT_FALLBACK === "1",
-      includeDevelopmentSideChatEstimates:
-        environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_ESTIMATES === "1",
-      developmentSideChatHistoricalGapDate:
-        environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_DATE ?? null,
-      developmentSideChatHistoricalGapTimeZone:
-        environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_TIME_ZONE
-          ?? "America/New_York",
-      developmentSideChatHistoricalGapAssumedSpeed:
-        environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_SPEED
-          ?? "fast",
-      // Timestamped declared baselines. They fill only the turns the rollout
-      // log left unobserved and that a reading actually covers; an observed
-      // tier always wins, and an unreadable ledger is simply no coverage.
-      codexSpeedBaselines: await codexSpeedBaseline.readWindows(),
-    }),
+    } = {}) => {
+      return buildLocalCompanionSnapshot({
+        root: resourceRoot,
+        now: clock,
+        catalogContext,
+        collectorStateFile: statePaths.collectorStateFile,
+        archiveIndexFile: accountingSourceMode === "legacy"
+          ? statePaths.archiveAccountingIndexFile
+          : null,
+        unifiedIndexFile: statePaths.unifiedIndexFile,
+        codexHome,
+        accountingSourceMode,
+        unifiedProjectionMode: ["startup", "quick"].includes(purpose)
+          ? "deferred"
+          : "full",
+        unifiedProjectionReader,
+        unifiedProjectionReuse,
+        signal,
+        allowDevelopmentArtifactFallback:
+          environment.USAGE_MONITOR_DEVELOPMENT_ARTIFACT_FALLBACK === "1",
+        includeDevelopmentSideChatEstimates:
+          environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_ESTIMATES === "1",
+        developmentSideChatHistoricalGapDate:
+          environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_DATE ?? null,
+        developmentSideChatHistoricalGapTimeZone:
+          environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_TIME_ZONE
+            ?? "America/New_York",
+        developmentSideChatHistoricalGapAssumedSpeed:
+          environment.USAGE_MONITOR_DEVELOPMENT_SIDE_CHAT_BACKCAST_SPEED
+            ?? "fast",
+        // Timestamped declared baselines. They fill only the turns the rollout
+        // log left unobserved and that a reading actually covers; an observed
+        // tier always wins, and an unreadable ledger is simply no coverage.
+        codexSpeedBaselines: await codexSpeedBaseline.readWindows(),
+      });
+    },
   }),
   // Reprice the usage events inside a bounded [from, to] window from the
   // unified local index, grouped by model and observed speed. Injected so a
   // test can drive the route's range validation and response shape without a
   // real index on disk; in production it reads the same index the snapshot
   // draws from, strictly read-only.
-  windowBreakdownProvider = ({ fromMs, toMs }) => readLocalUnifiedWindowBreakdown({
-    indexFile: statePaths.unifiedIndexFile,
-    fromMs,
-    toMs,
-  }),
+  windowBreakdownProvider = async ({ fromMs, toMs }) => {
+    await catalogFeed.ready();
+    return readLocalUnifiedWindowBreakdown({
+      indexFile: statePaths.unifiedIndexFile,
+      fromMs,
+      toMs,
+      pricer: catalogPricer(publishedCatalog(dataStore, catalogFeed)),
+    });
+  },
   modelPerformanceProvider = null,
   // Never enrich the persisted overview or report DTOs with names. This
   // optional, transient read resolves only rows from the attested snapshot.
@@ -3370,12 +3464,22 @@ function createPreparedLocalCompanionServer({
     codexHome,
     overview,
   }),
-  workUsageBuild = async (query, controls) => sharedProjectionReader({
+  workUsageBuild = async (query, controls) => {
+    await catalogFeed.ready();
+    const catalogContext = publishedCatalog(dataStore, catalogFeed);
+    return sharedProjectionReader({
       mode: "full", nowMs: query.toMs, includeWorkUsage: true, exactWindow: query.exactWindow === true,
       indexFile: statePaths.unifiedIndexFile, codexHome,
       declaredSpeedBaselines: await codexSpeedBaseline.readWindows(),
-    }, { ...controls, selectProjection: projection => selectSharedWorkUsageSnapshot(projection, query) }),
-  workUsageEnrich = (query) => enrichWorkUsageRows({ ...query, codexHome }),
+      ...(catalogContext.transport === null ? {} : {
+        catalog: catalogContext.transport, catalogIdentityKey: catalogContext.identityKey,
+      }),
+    }, { ...controls, selectProjection: projection => selectSharedWorkUsageSnapshot(projection, query) });
+  },
+  workUsageEnrich = async (query) => {
+    await catalogFeed.ready();
+    return enrichWorkUsageRows({ ...query, codexHome });
+  },
   // This is a programmatic, development-only gate: no environment variable,
   // settings control, route, or UI surface enables Claude usage collection.
   // A caller must explicitly opt into the production-shaped local shadow.
@@ -3413,6 +3517,9 @@ function createPreparedLocalCompanionServer({
         })
     ),
     refreshAccounting: refreshReplaySafeAccountingCache,
+    // Each accounting step runs under the feed's staged candidate (if any)
+    // and confirms it only from the durable cache identity it writes.
+    beginAccountingCatalogRun: () => catalogFeed.beginRun(),
     refreshClaudeUsageShadow: claudeShadowEnabled
       ? ({ signal }) => claudeShadowController.refresh({ signal })
       : null,
@@ -3564,19 +3671,34 @@ function createPreparedLocalCompanionServer({
   // This optional analysis owns neither accounting refresh nor snapshot
   // readiness. Create its controller only when its page is first requested.
   let modelPerformanceController = null;
+  let modelPerformanceCatalogKey = null;
+  let modelPerformanceTransition = Promise.resolve();
   let modelPerformanceShutdown = null;
-  const readModelPerformance = modelPerformanceProvider ?? ((period, options) => {
-    if (modelPerformanceShutdown !== null) {
-      throw new Error("model_performance_unavailable");
-    }
-    modelPerformanceController ??= createModelPerformanceController({
-      directory: join(stateRoot, "inference-timing-v2"),
-      codexHome,
+  const getModelPerformanceController = async () => {
+    await catalogFeed.ready();
+    const transition = modelPerformanceTransition.then(async () => {
+      if (modelPerformanceShutdown !== null) throw new Error("model_performance_unavailable");
+      const catalogContext = publishedCatalog(dataStore, catalogFeed);
+      if (modelPerformanceController !== null && modelPerformanceCatalogKey !== catalogContext.identityKey) {
+        await modelPerformanceController.close();
+        modelPerformanceController = null;
+      }
+      if (modelPerformanceController === null) {
+        modelPerformanceController = createModelPerformanceController({
+          directory: join(stateRoot, "inference-timing-v2"), codexHome, catalogContext,
+        });
+        modelPerformanceCatalogKey = catalogContext.identityKey;
+      }
+      return modelPerformanceController;
     });
-    return modelPerformanceController.read(period, options);
+    modelPerformanceTransition = transition.catch(() => {});
+    return transition;
+  };
+  const readModelPerformance = modelPerformanceProvider ?? (async (period, options) => {
+    return (await getModelPerformanceController()).read(period, options);
   });
   const closeModelPerformance = () => {
-    modelPerformanceShutdown ??= Promise.resolve().then(() => (
+    modelPerformanceShutdown ??= modelPerformanceTransition.then(() => (
       modelPerformanceController?.close()
     ));
     return modelPerformanceShutdown;
@@ -4322,11 +4444,7 @@ function createPreparedLocalCompanionServer({
           fetchImpl: accountlessPerformanceOptions?.fetchImpl ?? centralFetch,
           readPreparedDay: accountlessPerformanceOptions?.readPreparedDay
             ?? (async ({ day, nowEpoch }) => {
-              modelPerformanceController ??= createModelPerformanceController({
-                directory: join(stateRoot, "inference-timing-v2"),
-                codexHome,
-              });
-              return modelPerformanceController.preparePerformanceDay({
+              return (await getModelPerformanceController()).preparePerformanceDay({
                 day, provider: "openai_codex", nowEpoch,
               });
             }),
@@ -4511,10 +4629,7 @@ function createPreparedLocalCompanionServer({
       },
       readPreparedDay: options.readPreparedDay
         ?? (async ({ day, nowEpoch }) => {
-          modelPerformanceController ??= createModelPerformanceController({
-            directory: join(stateRoot, "inference-timing-v2"), codexHome,
-          });
-          return modelPerformanceController.preparePerformanceDay({
+          return (await getModelPerformanceController()).preparePerformanceDay({
             day, provider: "openai_codex", nowEpoch,
           });
         }),
@@ -4874,7 +4989,8 @@ function createPreparedLocalCompanionServer({
     return authorization;
   };
 
-  const workUsage = createWorkUsageService({ build: workUsageBuild, enrich: workUsageEnrich,
+  const workUsage = createWorkUsageService({ build: workUsageBuild, enrich: workUsageEnrich, clock,
+    catalogIdentity: () => publishedCatalog(dataStore, catalogFeed).identityKey,
     snapshotStore: createWorkUsageSnapshotStore({
       snapshotFile: join(stateRoot, "work-usage-snapshot.json"),
       codexHome, indexFile: statePaths.unifiedIndexFile,
@@ -4882,6 +4998,8 @@ function createPreparedLocalCompanionServer({
   });
   let workUsageShutdown = null;
   const closeWorkUsage = () => workUsageShutdown ??= workUsage.close();
+  // Idempotent: a clean close ends the feed's run breadcrumb without a strike.
+  const closeCatalogFeed = () => Promise.resolve(catalogFeed.close());
   const server = createServer(async (request, response) => {
     try {
       if (!isLoopbackPeer(request)) {
@@ -5075,6 +5193,21 @@ function createPreparedLocalCompanionServer({
         }));
         return;
       }
+      if (path === "/api/local/catalog") {
+        if (request.method !== "GET") {
+          sendError(response, 405, "method_not_allowed");
+          return;
+        }
+        // The active model catalog (compiled, or a verified signed manifest),
+        // its Codex model rows and closed, content-free feed diagnostics. A
+        // read never fetches: polling is the feed's own schedule.
+        await catalogFeed.ready();
+        send(response, 200, projectLocalModelCatalog({
+          readContext: publishedCatalog(dataStore, catalogFeed),
+          diagnostics: catalogFeed.diagnostics(),
+        }));
+        return;
+      }
       if (path === "/api/local/diagnostics/contribution") {
         if (request.method !== "GET") {
           sendError(response, 405, "method_not_allowed");
@@ -5180,7 +5313,10 @@ function createPreparedLocalCompanionServer({
         let query;
         try { query = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
         catch { sendError(response, 400, "invalid_json"); return; }
-        try { send(response, 200, await workUsage.query(query)); }
+        try {
+          await catalogFeed.ready();
+          send(response, 200, await workUsage.query(query));
+        }
         catch (error) {
           const code = /^work_usage_[a-z_]+$/u.test(error?.code ?? "") ? error.code : "work_usage_unavailable";
           sendError(response, code.includes("snapshot") ? 409 : code.includes("query") ? 400 : 503, code);
@@ -6271,6 +6407,7 @@ function createPreparedLocalCompanionServer({
   server.on("close", () => {
     void closeWorkUsage().catch(() => onError("work_usage_shutdown_failed"));
     void Promise.resolve(sharedProjectionReader.close?.()).catch(() => onError("local_projection_shutdown_failed"));
+    void closeCatalogFeed().catch(() => onError("catalog_feed_shutdown_failed"));
   });
 
   return {
@@ -6294,6 +6431,8 @@ function createPreparedLocalCompanionServer({
     shutdownContributionRuntime,
     closeModelPerformance,
     closeWorkUsage,
+    catalogFeed,
+    closeCatalogFeed,
   };
 }
 
@@ -6317,6 +6456,7 @@ export async function startLocalCompanionServer({
     server: app.server,
     expectedParentPid,
     terminateProcess: terminateProcessOnParentDeath,
+    beforeExit: () => app.closeCatalogFeed(),
   });
   try {
     // Single-instance exclusion still decides whether this process may serve at
@@ -6344,6 +6484,7 @@ export async function startLocalCompanionServer({
     parentWatchdog.stop();
     await closeHttpServer(app.server).catch(() => {});
     await app.shutdownContributionRuntime().catch(() => {});
+    await app.closeCatalogFeed().catch(() => {});
     throw error;
   }
   // Started behind the open port. The read routes await this same promise, and
@@ -6351,6 +6492,16 @@ export async function startLocalCompanionServer({
   // it still stops contribution activity and releases the retirement lock.
   const snapshotReady = app.buildSnapshot();
   snapshotReady.catch(() => {});
+  // The catalog feed arms its timers only once the first snapshot settled, so
+  // a poll never competes with startup. It is a no-op unless this is the
+  // stable production app.
+  void snapshotReady.then(
+    () => app.catalogFeed.start(),
+    () => app.catalogFeed.start(),
+  ).catch(() => {
+    // A feed that cannot arm its timers simply does not poll; reads keep
+    // the catalog it loaded.
+  });
   // Warm the outbound connection to the contribution service off the hot path
   // with a best-effort pre-warm ping. A no-op unless this process is talking to
   // the real production service with Node's own fetch, and it never blocks
@@ -6368,6 +6519,7 @@ export async function startLocalCompanionServer({
         app.closeModelPerformance(),
         app.closeWorkUsage(),
         app.shutdownContributionRuntime(),
+        app.closeCatalogFeed(),
       ]);
     },
   };

@@ -15,6 +15,7 @@ import {
   telemetryV12RequiredConsent,
 } from "@app-usagemonitor/telemetry-contract";
 import { applyPostgresMigrations, readPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { CATALOG_E2E_MODEL, catalogE2eSequence } from "../scripts/catalog-e2e-fixtures.mjs";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
 import {
   grantScaleV11, initializeScaleV11, scaleDays, scaleSession, scaleUsage, scaleV11DomainManifest, stageScaleV11Day,
@@ -119,6 +120,7 @@ async function withSchema(run, correctionSourceState = "staged") {
   try {
     await pool.query(`CREATE SCHEMA "${schema}"`); created = true;
     await applyPostgresMigrations({ role: "primary", schema, pool });
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
     const table = name => `"${schema}"."${name}"`;
     const now = new Date().toISOString();
     for (const name of ["telemetry_v12_runtime", "telemetry_v12_typed_runtime"]) {
@@ -148,7 +150,7 @@ async function withSchema(run, correctionSourceState = "staged") {
   }
 }
 
-async function seedParticipant(context, label) {
+async function seedParticipant(context, label, { fresh = false } = {}) {
   const { table } = context;
   const now = new Date().toISOString();
   const expires = new Date(Date.now() + 30 * 24 * HOUR_MS).toISOString();
@@ -160,12 +162,14 @@ async function seedParticipant(context, label) {
   await pool.query(`INSERT INTO ${table("web_sessions")}(
     id, participant_id, secret_hash, csrf_hash, issued_at, expires_at, last_used_at
   ) VALUES ($1,$2,$3,$4,$5,$6,$5)`, [sessionId, participantId, randomBytes(32), randomBytes(32), now, expires]);
-  await pool.query(`INSERT INTO ${table("storage_v11_owner_links")}(participant_id, owner_digest, state)
-    VALUES ($1,$2,'active')`, [participantId, ownerDigest]);
-  await pool.query(`INSERT INTO ${table("analytics_owner_state")}(
-    source_id, owner_digest, revision, authority_epoch, state
-  ) VALUES ($1,$2,1,1,'active')`, [SOURCE_ID, ownerDigest]);
-  return { participantId, sessionId, ownerDigest, now, expires };
+  if (!fresh) {
+    await pool.query(`INSERT INTO ${table("storage_v11_owner_links")}(participant_id, owner_digest, state)
+      VALUES ($1,$2,'active')`, [participantId, ownerDigest]);
+    await pool.query(`INSERT INTO ${table("analytics_owner_state")}(
+      source_id, owner_digest, revision, authority_epoch, state
+    ) VALUES ($1,$2,1,1,'active')`, [SOURCE_ID, ownerDigest]);
+  }
+  return { participantId, sessionId, ownerDigest: fresh ? null : ownerDigest, now, expires };
 }
 
 async function seedDevice(context, participant, label, { v12 = true } = {}) {
@@ -313,6 +317,650 @@ async function refused(context, principal, manifest) {
   await assert.rejects(context.domain.activate(principal, manifest), CONFLICT);
   assert.deepEqual(await snapshot(context), before, "refusal rolls back links, head, predecessor consumption and journal");
 }
+
+// V2 classification admission is exercised through the actual domain writers.
+// The synthetic catalog names are deliberately absent from the compiled list.
+const k2V1 = "classification-correction-v1";
+const k2V2 = "classification-correction-v2";
+const k2Catalogued = "gpt-e2e-zeta";
+const k2Uncatalogued = "gpt-e2e-eta";
+const k2Catalog = ids => Object.freeze({ catalogedCodexModelIds: () => new Set(ids) });
+const k2V12 = (context, ids) => modules.createPostgresTypedV12Domain(pool, ids === undefined
+  ? context.options : { ...context.options, classificationCatalog: k2Catalog(ids) });
+const k2Sort = rows => rows.map(row => JSON.stringify(row)).sort().map(row => JSON.parse(row));
+const k2Relabel = record => ({ ...record, provider: "openai_codex", modelId: k2Catalogued });
+async function k2Methods(context) {
+  return (await pool.query(`SELECT method_version,kind FROM ${context.table("telemetry_classification_correction_links")}
+    ORDER BY id`)).rows.map(row => [row.method_version, row.kind]);
+}
+async function k2Refused(context, activate, expected, v11 = false) {
+  const names = v11 ? [...new Set([...SNAPSHOT_TABLES, "telemetry_v11_domains", "telemetry_v11_domain_days",
+    "telemetry_v11_domain_heads", "telemetry_v11_domain_predecessors", "storage_v11_event_sources"])] : SNAPSHOT_TABLES;
+  const snapshotOf = async () => {
+    const rows = {};
+    for (const name of names) rows[name] = (await pool.query(`SELECT count(*)::integer AS n,
+      md5(COALESCE(string_agg(row::text,E'\\n' ORDER BY row::text),'')) AS digest FROM ${context.table(name)} row`)).rows[0];
+    return rows;
+  };
+  const before = await snapshotOf();
+  await assert.rejects(activate, expected);
+  assert.deepEqual(await snapshotOf(), before, "refusal preserves heads, links, predecessors and journal");
+}
+async function k2Usage(context, participant, day) {
+  const { usage } = await evidence(context, participant, { fromDay: day, throughDay: day });
+  return k2Sort((usage.get(day) ?? []).map(row => {
+    const record = JSON.parse(row.recordJson);
+    return [row.status, record.eventId, record.provider, record.modelId];
+  }));
+}
+// A compiled-only job masks names first seen in v1.2. Check that output
+// separately from the stored proof and its signed-catalog projection.
+async function k2SignedUsage(context, participant, day, expected) {
+  const hidden = expected.map(([status, id]) => [status, id, "unknown", "unknown"]);
+  assert.deepEqual(await k2Usage(context, participant, day), k2Sort(hidden));
+  const { readLinks } = await vite.ssrLoadModule("/src/postgres-classification-links.ts");
+  const { telemetryV12AnalyticalProjection } = await vite.ssrLoadModule("/src/telemetry-v12-compatibility.ts");
+  const { catalogPublicUsageRecord } = await vite.ssrLoadModule("/src/analytics-v2/catalog-observation.ts");
+  const records = await readLinks(pool, `"${context.schema}"`, participant.participantId, "usage",
+    expected.map(([, id]) => id));
+  const compiled = new Set(REVIEWED_CODEX_MODEL_IDS);
+  const reviewed = new Set([...compiled, k2Catalogued]);
+  const projected = records.filter(row => row.method_version === k2V2).map(row => {
+    assert.equal(Number(row.after_format), 12);
+    const raw = telemetryV12AnalyticalProjection("usage", JSON.parse(row.after_record_json));
+    const record = JSON.parse(catalogPublicUsageRecord(raw, compiled, reviewed));
+    return [record.eventId, record.provider, record.modelId];
+  });
+  assert.deepEqual(k2Sort(projected), k2Sort(expected.map(row => row.slice(1))));
+}
+
+async function k2Proof(context, format, principal, manifest, token, ids) {
+  const input = await proofInput(context, format, principal, manifest, token);
+  return runProof(modules.activation.preparePostgresClassificationActivation, context,
+    ids === undefined ? input : { ...input, catalogedCodexModelIds: new Set(ids) });
+}
+function k2GuardRefused(proof, label) {
+  assert.equal(proof.outcome, REFUSED, label);
+  assert.equal(proof.links.length, 0, label);
+  guardStatement(proof.statements);
+  assert.deepEqual(pairWork(proof.statements), [], `${label}: refused before pair work`);
+  assert.equal(historyProbes(proof.statements).length, 1, `${label}: checked accepted history`);
+}
+
+test("K2.1 v1.1 accepts a catalogued model only with the pinned catalog", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  assert.equal(REVIEWED_CODEX_MODEL_IDS.includes(k2Catalogued), false);
+  await withSchema(async context => {
+    const today = new Date().toISOString().slice(0, 10);
+    const participant = await seedParticipant(context, "k2-v11");
+    const principal = await seedDevice(context, participant, "k2-v11", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = ids => modules.live.createPostgresTelemetryV11Domain(pool,
+      ids === undefined ? options : { ...options, classificationCatalog: k2Catalog(ids) });
+    const stageDay = records => stageScaleV11Day(modules, pool, context.schema, options, principal, today, records);
+    const manifestFor = async days => scaleV11DomainManifest(await domain().createPredecessor(principal), days);
+    const originals = [v11At(today, 0), v11At(today, 1, { provider: "openai_codex" })];
+    const original = await stageDay(originals);
+    assert.equal((await domain().activate(principal, await manifestFor([original]))).replay, false);
+    const relabel = await stageDay(originals.map(k2Relabel));
+    const manifest = await manifestFor([relabel]);
+    for (const ids of [undefined, [], [k2Uncatalogued]]) {
+      await k2Refused(context, () => domain(ids).activate(principal, manifest),
+        { status: 409, code: "TELEMETRY_COMPATIBILITY_PROOF_UNAVAILABLE" }, true);
+    }
+    const activated = await domain([k2Catalogued]).activate(principal, manifest);
+    assert.equal(activated.replay, false);
+    assert.deepEqual(k2Sort(await k2Methods(context)), [[k2V2, "usage-model"], [k2V2, "usage-model-provider"]]);
+    assert.deepEqual(await k2Usage(context, participant, today), k2Sort(originals.map(record =>
+      ["compatible", record.eventId, "openai_codex", k2Catalogued])));
+  });
+});
+
+test("K2.2 v1.2 writes v2 links only for the pinned catalog and replays without writes", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "k2-v12");
+    const principal = await seedDevice(context, participant, "k2-v12");
+    const original = await stage(context, principal, DAY_TWO, "usage",
+      [usageAt(DAY_TWO, 0), usageAt(DAY_TWO, 1, { provider: "openai_codex" })]);
+    await context.domain.activate(principal, await prepared(context, principal, [original]));
+    const relabel = await stage(context, principal, DAY_TWO, "usage",
+      [usageAt(DAY_TWO, 0, { provider: "openai_codex", modelId: k2Catalogued }),
+        usageAt(DAY_TWO, 1, { provider: "openai_codex", modelId: k2Catalogued })]);
+    const manifest = await prepared(context, principal, [relabel]);
+    for (const ids of [undefined, [], [k2Uncatalogued], [k2Catalogued.toUpperCase()]]) {
+      await k2Refused(context, () => k2V12(context, ids).activate(principal, manifest), CONFLICT);
+    }
+    const activated = await k2V12(context, [k2Catalogued]).activate(principal, manifest);
+    assert.equal(activated.replay, false);
+    assert.deepEqual(await head(context, principal), { generation_id: activated.generationId, revision: 2 });
+    assert.deepEqual(k2Sort(await k2Methods(context)), [[k2V2, "usage-model"], [k2V2, "usage-model-provider"]]);
+    for (const row of await links(context)) {
+      assert.equal(row.generation_id, activated.generationId);
+      assert.equal(row.before_digest, sha256Hex(row.before_record_json));
+      assert.equal(row.after_digest, sha256Hex(row.after_record_json));
+      assert.equal(JSON.parse(row.after_record_json).modelId, k2Catalogued);
+    }
+    await k2SignedUsage(context, participant, DAY_TWO, k2Sort([0, 1].map(index =>
+      ["compatible", usageAt(DAY_TWO, index).eventId, "openai_codex", k2Catalogued])));
+    const quiet = await snapshot(context);
+    for (const ids of [[k2Catalogued], undefined]) {
+      const retry = await k2V12(context, ids).activate(principal, manifest);
+      assert.equal(retry.replay, true);
+      assert.equal(retry.generationId, activated.generationId);
+    }
+    assert.deepEqual(await snapshot(context), quiet);
+  });
+});
+
+test("K2.3 intake requires exact catalog membership and refuses aliases and unknown providers", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const correction = await vite.ssrLoadModule("/src/postgres-classification-correction.ts");
+    const participant = await seedParticipant(context, "v2-refused");
+    const principal = await seedDevice(context, participant, "v2-refused");
+    const original = await stage(context, principal, DAY_TWO, "usage", [usageAt(DAY_TWO, 0), usageAt(DAY_TWO, 1, KNOWN)]);
+    const accepted = await context.domain.activate(principal, await prepared(context, principal, [original]));
+    const promote = { provider: "openai_codex", modelId: k2Uncatalogued };
+    const pair = { beforeFormat: 12, afterFormat: 12, stream: "usage",
+      beforeRecordJson: canonicalTelemetryV12Json(usageAt(DAY_TWO, 0)),
+      afterRecordJson: canonicalTelemetryV12Json(usageAt(DAY_TWO, 0, promote)) };
+    await assert.rejects(correction.preparePostgresClassificationCorrection(pair),
+      { code: "POSTGRES_CLASSIFICATION_CORRECTION_INVALID" }, "v1 refuses the pair");
+    assert.deepEqual((await correction.preparePostgresClassificationCorrection({ ...pair, method: k2V2 })).comparableAfter,
+      { provider: "openai_codex", modelId: k2Uncatalogued }, "the static v2 rule proves it");
+    const uncatalogued = await stage(context, principal, DAY_TWO, "usage", [usageAt(DAY_TWO, 0, promote), usageAt(DAY_TWO, 1, KNOWN)]);
+    // Membership is exact and case-preserving: a differently cased id is another token.
+    for (const ids of [[k2Catalogued], [k2Uncatalogued.toUpperCase()], [`${k2Uncatalogued}-x`], []]) {
+      const manifest = await prepared(context, principal, [uncatalogued]);
+      await k2Refused(context, () => k2V12(context, ids).activate(principal, manifest), CONFLICT);
+    }
+    // A catalogued id never licenses the alias case: a known model stays known.
+    const alias = await stage(context, principal, DAY_TWO, "usage",
+      [usageAt(DAY_TWO, 0), usageAt(DAY_TWO, 1, { provider: "openai_codex", modelId: k2Catalogued })]);
+    const aliasManifest = await prepared(context, principal, [alias]);
+    await k2Refused(context, () => k2V12(context, [k2Catalogued, MODEL]).activate(principal, aliasManifest), CONFLICT);
+    // A newly named model still requires its matching provider.
+    const relabelUnderUnknown = await stage(context, principal, DAY_TWO, "usage",
+      [usageAt(DAY_TWO, 0, { modelId: k2Catalogued }), usageAt(DAY_TWO, 1, KNOWN)]);
+    const unknownManifest = await prepared(context, principal, [relabelUnderUnknown]);
+    await k2Refused(context, () => k2V12(context, [k2Catalogued]).activate(principal, unknownManifest), CONFLICT);
+    assert.deepEqual(await head(context, principal), { generation_id: accepted.generationId, revision: 1 });
+    assert.equal((await links(context)).length, 0);
+  });
+});
+
+test("K2.4 v1 corrections keep the frozen digest with a signed catalog", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "v2-parity");
+    const principal = await seedDevice(context, participant, "v2-parity");
+    const original = await stage(context, principal, DAY_TWO, "usage",
+      [usageAt(DAY_TWO, 0), usageAt(DAY_TWO, 1, { provider: "openai_codex" })]);
+    await context.domain.activate(principal, await prepared(context, principal, [original]));
+    const known = await stage(context, principal, DAY_TWO, "usage", [usageAt(DAY_TWO, 0, KNOWN), usageAt(DAY_TWO, 1, KNOWN)]);
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [known]);
+    const catalogued = new Set([k2Catalogued, MODEL]);
+    const parity = await proofParity(context, 12, principal, manifest, predecessor.token, ACCEPTED,
+      "v1 pair under a pinned catalog", catalogued);
+    assert.equal(parity.live.links.length, 2);
+    assert.ok(parity.live.links.every(row => row.method_version === k2V1), "v1 remains the preferred method");
+    const activated = await k2V12(context, [...catalogued]).activate(principal, manifest);
+    assert.equal(activated.replay, false);
+    assert.deepEqual(k2Sort(await k2Methods(context)), [[k2V1, "usage-model"], [k2V1, "usage-model-provider"]]);
+  });
+});
+
+test("K2.5 stored v1/v2 chains re-prove each method and reject tampered evidence", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "k2-chain");
+    const principal = await seedDevice(context, participant, "k2-chain");
+    const original = await stage(context, principal, DAY_TWO, "usage", usageAt(DAY_TWO, 0));
+    await context.domain.activate(principal, await prepared(context, principal, [original]));
+    const provider = await stage(context, principal, DAY_TWO, "usage", usageAt(DAY_TWO, 0, { provider: "openai_codex" }));
+    await context.domain.activate(principal, await prepared(context, principal, [provider]));
+    const model = await stage(context, principal, DAY_TWO, "usage",
+      usageAt(DAY_TWO, 0, { provider: "openai_codex", modelId: k2Catalogued }));
+    await k2V12(context, [k2Catalogued]).activate(principal, await prepared(context, principal, [model]));
+    assert.deepEqual(await k2Methods(context), [[k2V1, "usage-provider"], [k2V2, "usage-model"]]);
+    const linksModule = await vite.ssrLoadModule("/src/postgres-classification-links.ts");
+    const schema = `"${context.schema}"`;
+    const read = client => linksModule.readLinks(client, schema, participant.participantId, "usage", [usageAt(DAY_TWO, 0).eventId]);
+    assert.deepEqual((await read(pool)).map(row => row.method_version), [k2V1, k2V2]);
+    for (const [label, set] of [
+      ["v2 relabelled v1", `method_version='${k2V1}'`],
+      ["invariant digest", `invariant_digest=decode('${"0".repeat(64)}','hex')`],
+      ["after record", `after_record_json=replace(after_record_json,'${k2Catalogued}','${k2Uncatalogued}')`],
+    ]) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SET LOCAL session_replication_role=replica");
+        const changed = await client.query(`UPDATE ${context.table("telemetry_classification_correction_links")}
+          SET ${set} WHERE method_version='${k2V2}'`);
+        assert.equal(changed.rowCount, 1, label);
+        await assert.rejects(() => read(client), { code: "POSTGRES_CLASSIFICATION_CORRECTION_INVALID" }, label);
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
+    }
+    assert.deepEqual((await read(pool)).map(row => row.method_version), [k2V1, k2V2]);
+    const predicate = linksModule.postgresClassificationLinkPredicate(schema, "$1::bigint", "$2::bigint", 12, 12, "NULL::text");
+    const linked = async (sql, before, after) => (await pool.query(`SELECT ${sql} AS linked`, [before, after])).rows[0].linked;
+    const [a] = original.ids, [b] = provider.ids, [c] = model.ids;
+    assert.equal(await linked(predicate, a, b), true);
+    assert.equal(await linked(predicate, b, c), true);
+    assert.equal(await linked(predicate, a, c), true, "v1 then v2 composes");
+    assert.equal(await linked(predicate, c, a), false, "links are directed");
+    const v1Only = predicate.replaceAll(`IN ('${k2V1}','${k2V2}')`, `IN ('${k2V1}')`);
+    assert.notEqual(v1Only, predicate);
+    assert.equal(await linked(v1Only, a, c), false);
+    const later = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0));
+    assert.equal((await context.domain.activate(principal, await prepared(context, principal, [model, later]))).replay, false);
+    assert.equal((await k2Methods(context)).length, 2, "a catalog rollback retains the proved chain");
+    await k2SignedUsage(context, participant, DAY_TWO, [["compatible", usageAt(DAY_TWO, 0).eventId, "openai_codex", k2Catalogued]]);
+  });
+});
+
+async function k2AcceptedV11(context, label) {
+  const today = new Date().toISOString().slice(0, 10);
+  const participant = await seedParticipant(context, label);
+  const principal = await seedDevice(context, participant, label, { v12: false });
+  const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+  await initializeScaleV11(modules, pool, context.schema, options);
+  await grantScaleV11(modules, pool, participant, principal, options);
+  const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+  const legacy = [0, 1, 2].map(index => v11At(today, index));
+  const day = await stageScaleV11Day(modules, pool, context.schema, options, principal, today, legacy);
+  assert.equal((await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), [day]))).replay, false);
+  await enableV12(context, principal);
+  const fresh = async days => {
+    const predecessor = await context.domain.createPredecessor(principal);
+    return { predecessor, manifest: domainManifest(predecessor, days) };
+  };
+  return { today, participant, principal, legacy, fresh };
+}
+
+test("K2.7 same-occurrence v2 relabel passes the re-key guard and a later re-key refuses", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => {
+    const { today, participant, principal, legacy, fresh } = await k2AcceptedV11(context, "k2-relabel");
+    const relabel = await stage(context, principal, today, "usage", legacy.map(record => asV12(k2Relabel(record))));
+    const { predecessor, manifest } = await fresh([relabel]);
+    for (const ids of [undefined, [], [k2Uncatalogued]]) {
+      const proof = await k2Proof(context, 12, principal, manifest, predecessor.token, ids);
+      assert.equal(proof.outcome, REFUSED);
+      guardStatement(proof.statements);
+      assert.deepEqual(historyProbes(proof.statements), [], "same occurrence has no re-key twin");
+      assert.notDeepEqual(pairWork(proof.statements), [], "the v1 pair rule refuses");
+      await k2Refused(context, () => k2V12(context, ids).activate(principal, manifest), CONFLICT);
+    }
+    const proof = await k2Proof(context, 12, principal, manifest, predecessor.token, [k2Catalogued]);
+    assert.equal(proof.outcome, ACCEPTED);
+    guardStatement(proof.statements);
+    assert.deepEqual(historyProbes(proof.statements), []);
+    assert.deepEqual(proof.links.map(row => [row.method_version, row.kind, Number(row.before_format), Number(row.after_format)]),
+      legacy.map(() => [k2V2, "usage-model-provider", 11, 12]));
+    assert.equal((await k2V12(context, [k2Catalogued]).activate(principal, manifest)).replay, false);
+    const expected = k2Sort(legacy.map(record => ["compatible", record.eventId, "openai_codex", k2Catalogued]));
+    await k2SignedUsage(context, participant, today, expected);
+    const rekeyed = await stage(context, principal, today, "usage", legacy.map((record, index) =>
+      asV12(k2Relabel(index === 2 ? { ...record, eventId: rekeyedId("k2-after-v2") } : record))));
+    const later = await fresh([rekeyed]);
+    k2GuardRefused(await k2Proof(context, 12, principal, later.manifest, later.predecessor.token, [k2Catalogued]),
+      "re-key after v2");
+    await k2Refused(context, () => k2V12(context, [k2Catalogued]).activate(principal, later.manifest), CONFLICT);
+    await k2SignedUsage(context, participant, today, expected);
+  });
+});
+
+test("K2.8 a catalogued re-key is refused before pair work across v1.1 and v1.2", {
+  skip: !PG_TEST_SOCKET, timeout: 240_000,
+}, async () => {
+  await withSchema(async context => {
+    const { today, participant, principal, legacy, fresh } = await k2AcceptedV11(context, "k2-rekey-v12");
+    const rekeyed = await stage(context, principal, today, "usage", legacy.map((record, index) =>
+      asV12(k2Relabel(index === 2 ? { ...record, eventId: rekeyedId("k2-v12") } : record))));
+    const { predecessor, manifest } = await fresh([rekeyed]);
+    for (const ids of [[k2Catalogued], [k2Catalogued, MODEL], [], undefined]) {
+      k2GuardRefused(await k2Proof(context, 12, principal, manifest, predecessor.token, ids), "v1.2 re-key");
+      await k2Refused(context, () => k2V12(context, ids).activate(principal, manifest), CONFLICT);
+    }
+    assert.deepEqual(await k2Usage(context, participant, today), k2Sort(legacy.map(record =>
+      ["compatible", record.eventId, "unknown", "unknown"])));
+  });
+  await withSchema(async context => {
+    const today = new Date().toISOString().slice(0, 10);
+    const participant = await seedParticipant(context, "k2-rekey-v11");
+    const principal = await seedDevice(context, participant, "k2-rekey-v11", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await v1Ready(context, participant);
+    // Legacy intake establishes owner authority before the one-way v1.1 floor.
+    await appendSyntheticJournal(context, participant, "owner-active");
+    const head = await journalOwnerHead(context, participant);
+    const legacy = [0, 1, 2].map(index => v11At(today, index));
+    const project = record => JSON.parse(modules.compatibility.telemetryV11LegacyProjection("usage", record).canonicalRecord);
+    const v1 = await seedTypedV1Chunk(modules, pool, context.schema, { ...principal, principal },
+      { day: today, stream: "usage", chunkSeq: 0, records: legacy.map(project) });
+    await v1.admit({ ownerDigest: participant.ownerDigest, firstSourceRowId: 1 });
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = ids => modules.live.createPostgresTelemetryV11Domain(pool,
+      ids === undefined ? options : { ...options, classificationCatalog: k2Catalog(ids) });
+    const stageDay = records => stageScaleV11Day(modules, pool, context.schema, options, principal, today, records);
+    const manifestFor = async day => {
+      const predecessor = await domain().createPredecessor(principal);
+      return { predecessor, manifest: scaleV11DomainManifest(predecessor, [day]) };
+    };
+    const rekeyed = await stageDay(legacy.map((record, index) =>
+      k2Relabel(index === 2 ? { ...record, eventId: rekeyedId("k2-v11") } : record)));
+    const { predecessor, manifest } = await manifestFor(rekeyed);
+    for (const ids of [[k2Catalogued], [], undefined]) {
+      k2GuardRefused(await k2Proof(context, 11, principal, manifest, predecessor.token, ids), "v1.1 re-key");
+      await k2Refused(context, () => domain(ids).activate(principal, manifest),
+        { status: 409, code: "TELEMETRY_COMPATIBILITY_PROOF_UNAVAILABLE" }, true);
+    }
+    assert.deepEqual(await k2Methods(context), []);
+    const control = await manifestFor(await stageDay(legacy.map(k2Relabel)));
+    const proof = await k2Proof(context, 11, principal, control.manifest, control.predecessor.token, [k2Catalogued]);
+    assert.equal(proof.outcome, ACCEPTED);
+    guardStatement(proof.statements);
+    assert.deepEqual(historyProbes(proof.statements), []);
+    assert.deepEqual(proof.links.map(row => [row.method_version, row.kind, Number(row.before_format), Number(row.after_format)]),
+      legacy.map(() => [k2V2, "usage-model-provider", 10, 11]));
+    assert.deepEqual(proof.links.map(row => [row.owner_revision, row.authority_epoch]),
+      legacy.map(() => [head.revision, head.authority_epoch]));
+    assert.equal((await domain([k2Catalogued]).activate(principal, control.manifest)).replay, false);
+    assert.deepEqual(await k2Usage(context, participant, today), k2Sort(legacy.map(record =>
+      ["compatible", record.eventId, "openai_codex", k2Catalogued])));
+  });
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "k2-rekey-same");
+    const principal = await seedDevice(context, participant, "k2-rekey-same");
+    const original = await stage(context, principal, DAY_TWO, "usage", [usageAt(DAY_TWO, 0), usageAt(DAY_TWO, 1)]);
+    await context.domain.activate(principal, await prepared(context, principal, [original]));
+    const rekeyed = await stage(context, principal, DAY_TWO, "usage", [k2Relabel(usageAt(DAY_TWO, 0)),
+      k2Relabel(usageAt(DAY_TWO, 1, { eventId: rekeyedId("k2-same") }))]);
+    const manifest = await prepared(context, principal, [rekeyed]);
+    for (const ids of [[k2Catalogued], undefined]) {
+      await k2Refused(context, () => k2V12(context, ids).activate(principal, manifest), CONFLICT);
+    }
+    assert.deepEqual(await k2Methods(context), []);
+    const kept = await stage(context, principal, DAY_TWO, "usage", [0, 1].map(index => k2Relabel(usageAt(DAY_TWO, index))));
+    assert.equal((await k2V12(context, [k2Catalogued]).activate(principal, await prepared(context, principal, [kept]))).replay, false);
+    assert.deepEqual(await k2Methods(context), [[k2V2, "usage-model-provider"], [k2V2, "usage-model-provider"]]);
+  });
+});
+
+// The v1.2 bridge creates the authoritative owner head on ordinary activation.
+// Its source and epoch come from the journal, without a legacy analytics row.
+async function journalOwnerHead(context, participant) {
+  const rows = (await pool.query(`SELECT link.owner_digest,head.source_id,head.revision::text,
+    head.authority_epoch::text,head.state FROM ${context.table("storage_v11_owner_links")} link
+    JOIN ${context.table("storage_source_state")} source ON source.singleton=1
+    JOIN ${context.table("storage_owner_revisions")} head
+      ON head.source_id=source.source_id AND head.owner_digest=link.owner_digest
+    WHERE link.participant_id=$1 AND link.state='active'`, [participant.participantId])).rows;
+  assert.equal(rows.length, 1, "one source-qualified journal head");
+  assert.equal(rows[0].source_id, SOURCE_ID);
+  assert.equal(rows[0].state, "active");
+  assert.ok(BigInt(rows[0].revision) > 0n && BigInt(rows[0].authority_epoch) > 0n);
+  return rows[0];
+}
+
+async function assertFreshJournal(context, participant) {
+  const head = await journalOwnerHead(context, participant);
+  participant.ownerDigest = head.owner_digest;
+  const legacy = await pool.query(`SELECT 1 FROM ${context.table("analytics_owner_state")}
+    WHERE owner_digest=$1`, [head.owner_digest]);
+  assert.equal(legacy.rows.length, 0, "fresh owner has no legacy analytics authority");
+  return head;
+}
+
+async function assertProofOwner(context, participant, generationId, expected, method) {
+  const rows = (await pool.query(`SELECT owner_digest,owner_revision::text,authority_epoch::text,method_version
+    FROM ${context.table("telemetry_classification_correction_links")}
+    WHERE participant_id=$1 AND generation_id=$2`, [participant.participantId, generationId])).rows;
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], { owner_digest: Buffer.from(expected.owner_digest, "hex"),
+    owner_revision: expected.revision, authority_epoch: expected.authority_epoch, method_version: method });
+}
+
+async function appendSyntheticJournal(context, participant, kind) {
+  const digests = Array.from({ length: 3 }, () => randomBytes(32).toString("hex"));
+  await pool.query(`SELECT ${context.table("storage_journal_append")}($1,$2,$3,$4,$5)`,
+    [kind, participant.ownerDigest, ...digests]);
+}
+
+test("K3 journal authority binds compiled and signed corrections to each pre-activation head", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
+    const participant = await seedParticipant(context, "journal-fresh", { fresh: true });
+    const principal = await seedDevice(context, participant, "journal-fresh");
+    const domain = modules.createPostgresTypedV12Domain(pool,
+      { ...context.options, classificationCatalog: catalog.classificationCatalog });
+    const scoped = { ...context, domain };
+    const initial = [0, 1].map(index => usageAt(DAY_TWO, index));
+    const first = await stage(scoped, principal, DAY_TWO, "usage", initial);
+    assert.equal((await domain.activate(principal, await prepared(scoped, principal, [first]))).replay, false);
+    const beforeFirst = await assertFreshJournal(context, participant);
+    const compiled = [{ ...initial[0], ...KNOWN }, initial[1]];
+    const second = await stage(scoped, principal, DAY_TWO, "usage", compiled);
+    const firstResult = await domain.activate(principal, await prepared(scoped, principal, [second]));
+    assert.equal(firstResult.replay, false);
+    await assertProofOwner(context, participant, firstResult.generationId, beforeFirst, k2V1);
+
+    // Advance independently of the classification writer, preserving the
+    // authority epoch for a source update. The next proof must use this head.
+    const beforeUpdate = await journalOwnerHead(context, participant);
+    await appendSyntheticJournal(context, participant, "source-updated");
+    const beforeSecond = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(beforeSecond.revision), BigInt(beforeUpdate.revision) + 1n);
+    assert.equal(beforeSecond.authority_epoch, beforeUpdate.authority_epoch);
+    assert.equal((await catalog.pin(5)).effectiveVersion, 5);
+    const signed = [compiled[0], { ...initial[1], provider: "openai_codex", modelId: CATALOG_E2E_MODEL }];
+    const third = await stage(scoped, principal, DAY_TWO, "usage", signed);
+    const manifest = await prepared(scoped, principal, [third]);
+    const secondResult = await domain.activate(principal, manifest);
+    assert.equal(secondResult.replay, false);
+    await assertProofOwner(context, participant, secondResult.generationId, beforeSecond, k2V2);
+    await assertFreshJournal(context, participant);
+    const quiet = await snapshot(context);
+    const retry = await domain.activate(principal, manifest);
+    assert.equal(retry.replay, true);
+    assert.equal(retry.generationId, secondResult.generationId);
+    assert.deepEqual(await snapshot(context), quiet, "replay does not advance journal or proofs");
+  }));
+});
+
+test("K3 signed correction binds an existing owner to the journal while analytics delivery lags", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
+    const participant = await seedParticipant(context, "journal-stale");
+    const principal = await seedDevice(context, participant, "journal-stale");
+    const domain = modules.createPostgresTypedV12Domain(pool,
+      { ...context.options, classificationCatalog: catalog.classificationCatalog });
+    const scoped = { ...context, domain };
+    await appendSyntheticJournal(context, participant, "owner-active");
+    const original = await stage(scoped, principal, DAY_TWO, "usage", usage());
+    assert.equal((await domain.activate(principal, await prepared(scoped, principal, [original]))).replay, false);
+    const head = await journalOwnerHead(context, participant);
+    const delivered = async () => (await pool.query(`SELECT revision::text,authority_epoch::text,state
+      FROM ${context.table("analytics_owner_state")} WHERE source_id=$1 AND owner_digest=$2`,
+      [SOURCE_ID, participant.ownerDigest])).rows;
+    const stale = [{ revision: "1", authority_epoch: "1", state: "active" }];
+    assert.deepEqual(await delivered(), stale);
+    assert.ok(BigInt(head.revision) > 1n && BigInt(head.authority_epoch) > 1n);
+    assert.equal((await catalog.pin(5)).effectiveVersion, 5);
+    const changed = await stage(scoped, principal, DAY_TWO, "usage",
+      usage({ provider: "openai_codex", modelId: CATALOG_E2E_MODEL }));
+    const manifest = await prepared(scoped, principal, [changed]);
+    const result = await domain.activate(principal, manifest);
+    assert.equal(result.replay, false);
+    await assertProofOwner(context, participant, result.generationId, head, k2V2);
+    assert.deepEqual(await delivered(), stale, "classification does not advance analytics delivery");
+    const quiet = await snapshot(context);
+    assert.equal((await domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await snapshot(context), quiet);
+  }));
+});
+
+test("K3 an active link and journal cannot authorize a participant entering deletion", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "journal-deleting");
+    const principal = await seedDevice(context, participant, "journal-deleting");
+    const initial = await stage(context, principal, DAY_TWO, "usage", usage());
+    await context.domain.activate(principal, await prepared(context, principal, [initial]));
+    const changed = await stage(context, principal, DAY_TWO, "usage", usage(KNOWN));
+    const predecessor = await context.domain.createPredecessor(principal);
+    const manifest = domainManifest(predecessor, [changed]);
+    const prove = () => k2Proof(context, 12, principal, manifest, predecessor.token);
+    assert.equal((await prove()).outcome, ACCEPTED);
+    const head = await journalOwnerHead(context, participant);
+    const result = await pool.query(`UPDATE ${context.table("participants")} SET state='deleting'
+      WHERE id=$1 AND state='active'`, [participant.participantId]);
+    assert.equal(result.rowCount, 1);
+    assert.deepEqual(await journalOwnerHead(context, participant), head);
+    const denied = await prove();
+    assert.equal(denied.outcome, REFUSED);
+    assert.deepEqual(denied.links, []);
+  });
+});
+
+test("K3 journal authority holds both pending bridges through correction publication", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const { table } = context;
+    // Transferred heads can predate their publication triggers. Leave both
+    // formats pending for one active owner who already has a journal head.
+    const publications = async action => {
+      for (const version of [11, 12]) {
+        await pool.query(`ALTER TABLE ${table(`telemetry_v${version}_domain_heads`)}
+          ${action} TRIGGER storage_v${version}_head_publication`);
+      }
+    };
+    await publications("DISABLE");
+    let owner;
+    try {
+      owner = await k2AcceptedV11(context, "journal-backfill");
+      await appendSyntheticJournal(context, owner.participant, "owner-active");
+      const original = await stage(context, owner.principal, owner.today, "usage", owner.legacy.map(record => asV12(record)));
+      const { manifest } = await owner.fresh([original]);
+      assert.equal((await context.domain.activate(owner.principal, manifest)).replay, false);
+    } finally {
+      await publications("ENABLE");
+    }
+    const { participant, principal, today, legacy, fresh } = owner;
+    // Each backfill runs in its own transaction, just as it does in maintenance.
+    const pair = async operation => {
+      const counts = {};
+      for (const version of [11, 12]) {
+        const fn = table(`storage_v${version}_bridge_${operation}`);
+        counts[`v${version}`] = (await pool.query(
+          `SELECT ${fn}(${operation === "backfill" ? "1" : ""})::int AS n`)).rows[0].n;
+      }
+      return counts;
+    };
+    assert.deepEqual(await pair("pending_count"), { v11: 1, v12: 1 });
+    const before = await journalOwnerHead(context, participant);
+    const relabel = await stage(context, principal, today, "usage", legacy.map(record => asV12(k2Relabel(record))));
+    const { manifest } = await fresh([relabel]);
+    let attempted;
+    // Stop the real activation after its first proof insert. Another
+    // connection runs the maintenance functions with the publication open.
+    const interleaved = { async connect() {
+      const client = await pool.connect();
+      return {
+        async query(sql, params) {
+          const result = await client.query(sql, params);
+          if (!attempted && sql.includes(`INSERT INTO ${table("telemetry_classification_correction_links")}`)) {
+            attempted = await pair("backfill");
+          }
+          return result;
+        },
+        release: client.release.bind(client),
+      };
+    } };
+    const domain = modules.createPostgresTypedV12Domain(interleaved,
+      { ...context.options, classificationCatalog: k2Catalog([k2Catalogued]) });
+    const result = await domain.activate(principal, manifest);
+    assert.equal(result.replay, false);
+    assert.deepEqual(attempted, { v11: 0, v12: 0 });
+    const proofs = (await pool.query(`SELECT owner_revision::text,authority_epoch::text FROM
+      ${table("telemetry_classification_correction_links")} WHERE generation_id=$1`, [result.generationId])).rows;
+    assert.deepEqual(proofs, legacy.map(() => ({ owner_revision: before.revision, authority_epoch: before.authority_epoch })));
+    const after = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(after.revision), BigInt(before.revision) + 1n);
+    assert.deepEqual(await pair("pending_count"), { v11: 1, v12: 0 });
+    assert.deepEqual(await pair("backfill"), { v11: 1, v12: 0 });
+    assert.deepEqual(await pair("pending_count"), { v11: 0, v12: 0 });
+    const repaired = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(repaired.revision), BigInt(after.revision) + 1n);
+    assert.equal((await domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await journalOwnerHead(context, participant), repaired);
+  });
+});
+
+test("K3 journal authority refuses stale analytics for missing, foreign and inactive owners", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  for (const scenario of ["missing", "wrong-source", "withdrawn", "erased", "inactive-link"]) {
+    await withSchema(async context => {
+      // Suppress only the bridge on the initial exact activation to construct
+      // the historical unbridged case. All later operations use normal triggers.
+      const missing = scenario === "missing";
+      const participant = await seedParticipant(context, `journal-${scenario}`, { fresh: !missing });
+      const principal = await seedDevice(context, participant, `journal-${scenario}`);
+      const initial = await stage(context, principal, DAY_TWO, "usage", usage());
+      if (missing) await pool.query(`ALTER TABLE ${context.table("telemetry_v12_domain_heads")}
+        DISABLE TRIGGER storage_v12_head_publication`);
+      try {
+        assert.equal((await context.domain.activate(principal, await prepared(context, principal, [initial]))).replay, false);
+      } finally {
+        if (missing) await pool.query(`ALTER TABLE ${context.table("telemetry_v12_domain_heads")}
+          ENABLE TRIGGER storage_v12_head_publication`);
+      }
+      if (!missing) await assertFreshJournal(context, participant);
+      if (scenario === "wrong-source") {
+        await pool.query(`UPDATE ${context.table("storage_source_state")} SET source_id=$1 WHERE singleton=1`,
+          ["synthetic-other-source"]);
+      } else if (scenario === "withdrawn" || scenario === "erased") {
+        await appendSyntheticJournal(context, participant, `owner-${scenario}`);
+      } else if (scenario === "inactive-link") {
+        await pool.query(`UPDATE ${context.table("storage_v11_owner_links")} SET state='withdrawn'
+          WHERE participant_id=$1`, [participant.participantId]);
+      }
+      const sourceId = scenario === "wrong-source" ? "synthetic-other-source" : SOURCE_ID;
+      if (!missing) {
+        await pool.query(`INSERT INTO ${context.table("analytics_owner_state")}
+          (source_id,owner_digest,revision,authority_epoch,state) VALUES ($1,$2,999,999,'active')`,
+          [sourceId, participant.ownerDigest]);
+      }
+      const authority = (await pool.query(`SELECT head.state FROM ${context.table("storage_owner_revisions")} head
+        WHERE head.source_id=$1 AND head.owner_digest=$2`, [sourceId, participant.ownerDigest])).rows;
+      if (missing || scenario === "wrong-source") assert.equal(authority.length, 0);
+      else assert.equal(authority[0]?.state, scenario === "inactive-link" ? "active" : scenario);
+      const next = await stage(context, principal, DAY_TWO, "usage", usage(KNOWN));
+      await refused(context, principal, await prepared(context, principal, [next]));
+      assert.deepEqual(await links(context), [], `${scenario} cannot use the stale analytics row`);
+    });
+  }
+});
 
 test("private model vocabulary resolves only against the reviewed server catalog after reconciliation", {
   skip: !PG_TEST_SOCKET, timeout: 120_000,
@@ -1114,9 +1762,10 @@ async function runProof(prepare, context, input, { explain = false } = {}) {
   }
 }
 
-async function proofParity(context, format, principal, manifest, token, expected, label) {
+async function proofParity(context, format, principal, manifest, token, expected, label, catalogedCodexModelIds) {
   const input = await proofInput(context, format, principal, manifest, token);
-  const live = await runProof(modules.activation.preparePostgresClassificationActivation, context, input, { explain: true });
+  const liveInput = catalogedCodexModelIds === undefined ? input : { ...input, catalogedCodexModelIds };
+  const live = await runProof(modules.activation.preparePostgresClassificationActivation, context, liveInput, { explain: true });
   const frozen = await runProof(modules.oracle.preparePostgresClassificationActivation, context, input);
   assert.equal(frozen.outcome, expected, `${label}: frozen outcome`);
   assert.equal(live.outcome, frozen.outcome, `${label}: outcome`);
@@ -1547,15 +2196,25 @@ test("v1.2 activation refuses a same-instant re-key of this device's accepted v1
     assert.equal((await evidence(context, participant, range)).usage.get(today).length, 4,
       "the absent legacy event and the new event each count once");
 
-    // (c) Every id preserved: identical to the frozen proof, and the union
-    // still counts each event once.
+    // (c) Analytics delivery catches up after v1.2 publication. The frozen
+    // implementation reads analytics_owner_state. Give it the same authority
+    // as the live writer so the full link rows and digests must still match.
+    const head = await journalOwnerHead(context, participant);
+    assert.ok(BigInt(head.revision) > 1n && BigInt(head.authority_epoch) > 1n);
+    const delivery = await pool.query(`UPDATE ${context.table("analytics_owner_state")}
+      SET revision=$3, authority_epoch=$4
+      WHERE source_id=$1 AND owner_digest=$2 AND state='active' AND revision=1 AND authority_epoch=1`,
+      [SOURCE_ID, head.owner_digest, head.revision, head.authority_epoch]);
+    assert.equal(delivery.rowCount, 1);
     const preserved = await fresh([await v12Day([...legacy, v11At(today, 3)].map(known))]);
     const kept = await proofParity(context, 12, principal, preserved.manifest, preserved.predecessor.token, ACCEPTED,
       "all ids preserved");
     assert.equal(guardStatement(kept.live.statements), guard);
     assert.equal(kept.live.links.length, 1, "the last unknown v1.1 original takes its exact link");
     assert.ok(kept.live.links.every(row => Number(row.before_format) === 11));
-    assert.equal((await context.domain.activate(principal, preserved.manifest)).replay, false);
+    const activation = await context.domain.activate(principal, preserved.manifest);
+    assert.equal(activation.replay, false);
+    await assertProofOwner(context, participant, activation.generationId, head, k2V1);
     const accepted = await evidence(context, participant, range);
     assert.equal(accepted.usage.get(today).length, 4, "each preserved occurrence counts once");
     assert.ok(accepted.usage.get(today).every(row => JSON.parse(row.recordJson)?.modelId === MODEL));
@@ -1681,7 +2340,16 @@ async function deployedDomains() {
     plugins: [{ name: "classification-deployed-proof", enforce: "pre", resolveId(source, importer) {
       if (source !== "./postgres-classification-activation" || !importer?.startsWith(resolve(WORKER_ROOT, "src"))) return null;
       importers.push(importer.slice(WORKER_ROOT.length));
-      return oracle;
+      return "\0classification-deployed-proof";
+    }, load(id) {
+      if (id !== "\0classification-deployed-proof") return null;
+      // The frozen proof predates the optional catalog adapter. These tests
+      // use its default (absent) setting and must never silently accept one.
+      return `export * from ${JSON.stringify(oracle)};
+        export function postgresClassificationCatalogOption(value) {
+          if (value !== undefined) throw new TypeError("FROZEN_PROOF_CATALOG_UNAVAILABLE");
+          return undefined;
+        }`;
     } }, ...(analyticsV2Config.plugins ?? [])], resolve: analyticsV2Config.resolve,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null }, appType: "custom" });
   deployed = { server,
@@ -1689,6 +2357,10 @@ async function deployedDomains() {
     live: await server.ssrLoadModule("/src/postgres-telemetry-v11-live-admission.ts") };
   assert.deepEqual([...new Set(importers)].sort(), ["/src/postgres-telemetry-v11-live-admission.ts", "/src/postgres-typed-v12-domain.ts"],
     "both domains run the frozen proof");
+  assert.throws(() => deployed.v12.createPostgresTypedV12Domain(pool, { classificationCatalog: {} }),
+    /FROZEN_PROOF_CATALOG_UNAVAILABLE/u, "the frozen proof cannot accept a catalog adapter");
+  assert.throws(() => deployed.live.createPostgresTelemetryV11Domain(pool, { classificationCatalog: {} }),
+    /FROZEN_PROOF_CATALOG_UNAVAILABLE/u, "the frozen proof cannot accept a catalog adapter");
   return deployed;
 }
 after(async () => { await deployed?.server.close(); });
@@ -2335,11 +3007,15 @@ test("migration76 is a forward-only addition to the current75 ledger and fences 
       resolve(WORKER_ROOT,"postgres/migrations/primary",migration.name), resolve(prefixRoot,"primary",migration.name));
     await pool.query(`CREATE SCHEMA "${schema}"`);
     await applyPostgresMigrations({role:"primary",schema,pool,rootDirectory:prefixRoot});
-    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"current");
+    // This image also requires the independent catalog receipt. A historical
+    // primary prefix alone cannot admit the current reader.
+    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"receipt_mismatch");
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"receipt_mismatch");
     assert.equal((await pool.query("SELECT to_regclass($1)::text AS name", [`${schema}.telemetry_classification_correction_links`])).rows[0].name,null);
     const oldHistory=(await pool.query(`SELECT * FROM "${schema}"."_tibotattle_migration_history" ORDER BY version`)).rows;
     await applyPostgresMigrations({role:"primary",schema,pool});
+    assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"receipt_mismatch");
+    await applyPostgresMigrations({role:"primary",series:"catalog",schema,pool});
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected}),"current");
     assert.equal(await modules.readSchemaReceipt(pool,{schema,expected:expected.slice(0,75)}),"receipt_mismatch");
     assert.ok((await pool.query("SELECT to_regclass($1)::text AS name", [`${schema}.telemetry_classification_correction_links`])).rows[0].name);
@@ -2351,4 +3027,133 @@ test("migration76 is a forward-only addition to the current75 ledger and fences 
     await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await rm(prefixRoot,{recursive:true,force:true});
   }
+});
+
+// The catalog is signed and loaded through the real operator, and the origin
+// reads it through the real pool binding with an ephemeral test-only key.
+// Loading a release alone must never widen classification intake.
+async function withSignedClassificationCatalog(context, run) {
+  const ops = await vite.ssrLoadModule("/src/catalog-operations.ts");
+  const bindingModule = await vite.ssrLoadModule("/src/analytics-v2/origin-catalog-binding.ts");
+  const host = await vite.ssrLoadModule("/cloud-run/postgres-production-host.mjs");
+  const { trustedKeys, envelopes } = await catalogE2eSequence();
+  const nowMs = Date.parse("2026-12-21T12:00:01.000Z");
+  const catalog = { schema: context.schema, target: null, channel: "staging", nowMs, trustedKeys,
+    kernel: (await vite.ssrLoadModule("/src/analytics-v2/kernel.ts")).analyticsV2KernelRegistry().at(-1) };
+  const binding = bindingModule.createOriginCatalogBinding({
+    read: bindingModule.originCatalogPoolRead({ pool, schema: context.schema, trustedKeys }),
+    clock: () => nowMs,
+  });
+  const pin = async version => {
+    const input = { ...catalog, request: { mode: "pinned", version, reason: "staging",
+      unfreeze: false, shadow: null, acceptVerdict: null } };
+    const plan = await ops.planCatalogPin(pool, input);
+    await ops.applyCatalogPin(pool, { ...input, expectedPlanSha256: plan.planSha256 });
+    return binding.refresh();
+  };
+  try {
+    for (const envelope of envelopes.filter(entry => entry.version <= 5)) {
+      const input = { ...catalog, envelopeText: envelope.envelopeText, expectedVersion: envelope.version,
+        allowEffectiveChange: false };
+      const plan = await ops.planCatalogManifestLoad(pool, input);
+      await ops.applyCatalogManifestLoad(pool, { ...input, expectedPlanSha256: plan.planSha256 });
+      if (envelope.version === 3) assert.equal((await pin(3)).effectiveVersion, 3);
+    }
+    assert.equal(binding.snapshot().status, "bound");
+    const classificationCatalog = host.originClassificationCatalog(binding);
+    assert.equal(classificationCatalog.catalogedCodexModelIds().has(CATALOG_E2E_MODEL), false,
+      "a loaded but unpinned model is unavailable to intake");
+    await run({ binding, classificationCatalog, pin });
+  } finally { binding.close(); }
+}
+
+async function classifiedV2Links(context) {
+  return (await pool.query(`SELECT method_version,kind,before_record_json,after_record_json
+    FROM ${context.table("telemetry_classification_correction_links")} ORDER BY id`)).rows;
+}
+
+
+async function verifySignedClassification({ context, participant, day, pin, classificationCatalog, attempt }) {
+  const range = { fromDay: day, throughDay: day };
+  const read = () => evidence(context, participant, range);
+  const counts = () => usageCounts(context, participant, day, day);
+  const baseline = await read();
+  assert.equal(JSON.parse(only(baseline.usage, day).recordJson).modelId, "unknown");
+  const journal = await journalCount(context);
+  await attempt("unbound");
+  assert.equal(await journalCount(context), journal, "unbound refusal writes no journal entry");
+  assert.deepEqual(await read(), baseline);
+  assert.deepEqual(await classifiedV2Links(context), []);
+
+  const active = await pin(5);
+  assert.equal(active.effectiveVersion, 5);
+  assert.equal(classificationCatalog.catalogedCodexModelIds().has(CATALOG_E2E_MODEL), true);
+  const beforeActivation = await assertFreshJournal(context, participant);
+  await attempt("bound");
+  const stored = await classifiedV2Links(context);
+  assert.equal(stored.length, 1, "one correction is stored");
+  assert.equal(stored[0].method_version, "classification-correction-v2");
+  const proofOwner = (await pool.query(`SELECT owner_digest,owner_revision::text,authority_epoch::text
+    FROM ${context.table("telemetry_classification_correction_links")} WHERE participant_id=$1`,
+  [participant.participantId])).rows;
+  assert.deepEqual(proofOwner, [{ owner_digest: Buffer.from(beforeActivation.owner_digest, "hex"),
+    owner_revision: beforeActivation.revision, authority_epoch: beforeActivation.authority_epoch }]);
+  assert.equal(stored[0].kind, "usage-model-provider");
+  assert.equal(JSON.parse(stored[0].before_record_json).modelId, "unknown");
+  assert.equal(JSON.parse(stored[0].after_record_json).modelId, CATALOG_E2E_MODEL);
+  assert.deepEqual(await counts(), { [day]: 1 });
+  assert.equal(await journalCount(context), journal + 1);
+  const accepted = await read();
+  assert.notEqual(accepted.fingerprints.get(day), baseline.fingerprints.get(day), "the day needs a refresh");
+  // This test process evaluated its occurrence reader with the compiled
+  // catalog. Project the accepted proof with the origin's live roster too.
+  const { telemetryV12AnalyticalProjection } = await vite.ssrLoadModule("/src/telemetry-v12-compatibility.ts");
+  const { catalogPublicUsageRecord } = await vite.ssrLoadModule("/src/analytics-v2/catalog-observation.ts");
+  const compiled = new Set(REVIEWED_CODEX_MODEL_IDS);
+  const corrected = telemetryV12AnalyticalProjection("usage", JSON.parse(stored[0].after_record_json));
+  const project = () => JSON.parse(catalogPublicUsageRecord(corrected, compiled, classificationCatalog.catalogedCodexModelIds()));
+  assert.equal(project().modelId, CATALOG_E2E_MODEL);
+  assert.equal(JSON.parse(only(accepted.usage, day).recordJson).modelId, "unknown");
+
+  assert.equal((await pin(3)).effectiveVersion, 3);
+  assert.equal(classificationCatalog.catalogedCodexModelIds().has(CATALOG_E2E_MODEL), false);
+  assert.equal(project().modelId, "unknown");
+  assert.deepEqual(await read(), accepted, "existing links re-prove after rollback");
+  await attempt("replay");
+  assert.equal(await journalCount(context), journal + 1, "replay adds no journal entry");
+  assert.deepEqual(await counts(), { [day]: 1 });
+  assert.deepEqual(await classifiedV2Links(context), stored);
+  assert.deepEqual(await read(), accepted, "replay preserves the corrected evidence");
+}
+
+test("signed catalog activation admits an ordinary v1.2 classification only after pinning", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
+    const participant = await seedParticipant(context, "signed-activation", { fresh: true });
+    const principal = await seedDevice(context, participant, "signed");
+    const host = await vite.ssrLoadModule("/cloud-run/postgres-production-host.mjs");
+    let observed = 0;
+    const domain = host.originTypedV12DomainFactory({
+      classificationCatalog: catalog.classificationCatalog,
+      observeActivation(kind, invoke) {
+        assert.equal(kind, "v1.2");
+        observed++;
+        return invoke();
+      },
+    })(pool, context.options);
+    const scoped = { ...context, domain };
+    const initial = await stage(scoped, principal, DAY_TWO, "usage", usage());
+    await domain.activate(principal, await prepared(scoped, principal, [initial]));
+    const next = await stage(scoped, principal, DAY_TWO, "usage",
+      usage({ provider: "openai_codex", modelId: CATALOG_E2E_MODEL }));
+    await assertFreshJournal(context, participant);
+    const manifest = await prepared(scoped, principal, [next]);
+    await verifySignedClassification({ context, participant, day: DAY_TWO, ...catalog, async attempt(state) {
+      if (state === "unbound") return refused(scoped, principal, manifest);
+      const result = await domain.activate(principal, manifest);
+      assert.equal(result.replay, state === "replay");
+    } });
+    assert.equal(observed, 4, "production composition observes initial, refused, accepted and replay activations");
+  }));
 });

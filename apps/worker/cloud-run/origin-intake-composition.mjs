@@ -158,6 +158,7 @@ function compositionError(message) {
  *   sourceNamespace: string,
  *   envelopePublicJwk: string,
  *   envelopePrivateJwk: string,
+ *   classificationCatalog?: { catalogedCodexModelIds: () => ReadonlySet<string> },
  * }} options
  */
 export function createOriginIntakeComposition(options) {
@@ -215,6 +216,9 @@ export function createOriginIntakeComposition(options) {
     maxRequestBytes,
     requestContext,
     ...(options.clock === undefined ? {} : { clock: options.clock }),
+    // S-ORIGIN Phase K: the correction-v2 intake adapter reaches every v1.1
+    // domain the routes create (validated there); absent keeps them v1-only.
+    ...(options.classificationCatalog === undefined ? {} : { classificationCatalog: options.classificationCatalog }),
     socialConsentVersion: options.socialConsentVersion,
     sourceNamespace: options.sourceNamespace,
     envelopePublicJwk: options.envelopePublicJwk,

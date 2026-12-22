@@ -50,11 +50,22 @@ export interface PriceRegistryManifest {
   priceBasis: string;
   historicalDefault: string;
   sources: readonly Readonly<Record<string, unknown>>[];
+  catalogManifest?: CatalogManifestStamp;
 }
 
 export interface OfficialPriceRegistryManifest extends PriceRegistryManifest {
   sha256: string;
   observedAt: string;
+}
+
+/** The signed catalog manifest a catalog price registry was projected from. */
+export interface CatalogManifestStamp {
+  version: number;
+  digest: string;
+}
+
+export interface CatalogPriceRegistryManifest extends OfficialPriceRegistryManifest {
+  catalogManifest: CatalogManifestStamp;
 }
 
 export interface UsageComponentResult {
@@ -210,8 +221,36 @@ export interface ClaudeUsageRecord {
   components?: Readonly<Record<string, string | number | null | undefined>>;
 }
 
+export type LocalPriceRegistrySchemaVersion = "local-price-registry-v1";
+
+export interface CompiledLocalPriceRegistry {
+  readonly schemaVersion: LocalPriceRegistrySchemaVersion;
+  readonly kind: "compiled";
+  readonly priceCards: readonly PriceCard[];
+  readonly manifest: OfficialPriceRegistryManifest;
+}
+
+export interface CatalogLocalPriceRegistry {
+  readonly schemaVersion: LocalPriceRegistrySchemaVersion;
+  readonly kind: "catalog_manifest";
+  readonly priceCards: readonly PriceCard[];
+  readonly manifest: Readonly<CatalogPriceRegistryManifest>;
+}
+
+/** Only values returned by this package are accepted; copies are refused. */
+export type LocalPriceRegistry = CompiledLocalPriceRegistry | CatalogLocalPriceRegistry;
+
+export const LOCAL_PRICE_REGISTRY_SCHEMA_VERSION: LocalPriceRegistrySchemaVersion;
+export const COMPILED_LOCAL_PRICE_REGISTRY: CompiledLocalPriceRegistry;
+export function createLocalPriceRegistry(input: {
+  priceCards: readonly PriceCard[];
+  manifest: CatalogPriceRegistryManifest;
+}): CatalogLocalPriceRegistry;
+
 export interface LocalPricingOptions {
   priceCards?: readonly PriceCard[] | null;
+  /** Mutually exclusive with priceCards. */
+  registry?: LocalPriceRegistry | null;
   priceEpochBasis?: "event_time" | "current_price_sensitivity";
   apiServiceTier?: string;
   region?: string | null;
@@ -222,13 +261,14 @@ export function priceCodexUsageEvent(
   event: CodexUsageEvent,
   options?: LocalPricingOptions,
 ): PriceUsageResult;
+/** Local Claude pricing stays compiled; it takes no catalog registry. */
 export function priceClaudeUsageRecord(
   record: ClaudeUsageRecord,
-  options?: LocalPricingOptions,
+  options?: Omit<LocalPricingOptions, "registry">,
 ): PriceUsageResult;
 export function priceCodexProviderToolUnits(
   serverBillableUnits: Readonly<Record<string, unknown>> | null | undefined,
-  options?: Pick<LocalPricingOptions, "priceCards" | "priceEpochBasis" | "eventTime">,
+  options?: Pick<LocalPricingOptions, "priceCards" | "registry" | "priceEpochBasis" | "eventTime">,
 ): PriceUsageResult;
 export function aggregateLocalApiPriceResults(
   results: readonly PriceUsageResult[],
@@ -236,6 +276,7 @@ export function aggregateLocalApiPriceResults(
 export function costWarningCodes(result: PriceUsageResult): string[];
 export function apiPriceResolutionSummary(options?: {
   priceCards?: readonly PriceCard[] | null;
+  registry?: LocalPriceRegistry | null;
   apiServiceTier?: string;
 }): Readonly<Record<string, unknown>>;
 

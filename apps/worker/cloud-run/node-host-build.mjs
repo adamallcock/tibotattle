@@ -1,3 +1,4 @@
+import { analyticsCatalogBindingPlugin, catalogBindingProductionDefines } from "./analytics-catalog-binding.mjs";
 import { analyticsFastPricerPlugin } from "./analytics-fast-pricer-binding.mjs";
 import { telemetryByteBoundsPlugin } from "./telemetry-byte-bounds-binding.mjs";
 import { relative, resolve } from "node:path";
@@ -9,7 +10,9 @@ import { relative, resolve } from "node:path";
 // graph that ships. It is outside the analytics kernel compute closure, so an
 // edit here does not change the compute class; what it resolves to
 // (node-host-primitives.mjs) is inside it. The telemetry byte-bound transform
-// policy is also explicitly hashed by analytics-kernel-closure.mjs.
+// policy is also explicitly hashed by analytics-kernel-closure.mjs, and so is
+// the catalog binding policy (analytics-catalog-binding.mjs) the analytics
+// builds add.
 
 /** The files nodeHostAliasPlugin resolves to node-host-primitives.mjs (a build asserts neither remains in a bundle). */
 export function nodeHostAliasedFiles(workerRoot) {
@@ -59,6 +62,65 @@ export function nodeHostAliasPlugin(workerRoot) {
 /** The plugins of cloud-run/build.mjs, for every in-repo esbuild of the Cloud Run entries. */
 export function cloudRunBuildPlugins(workerRoot, sourceOptions = {}) {
   return [analyticsFastPricerPlugin(), nodeHostAliasPlugin(workerRoot), telemetryByteBoundsPlugin(workerRoot, sourceOptions)];
+}
+
+/**
+ * The entries whose bundles evaluate the analytics kernels and so bind a
+ * catalog (S-BIND §9.1): the refresh Job, its compute Worker, the reprice Job,
+ * the catalog operator command (A-OPS-7: it imports the refresh entry's
+ * helpers, and through them the refresh's binding request and kernels, so its
+ * bundle reaches the binder) and the catalog shadow (S-OPS E1: it binds the
+ * candidate as the refresh would, so a manifest the refresh could not bind
+ * fails the shadow the same way). Every other entry is a service bundle,
+ * which never holds the binder or a substitute.
+ */
+export const ANALYTICS_KERNEL_ENTRY_NAMES = Object.freeze(["analytics-refresh", "analytics-refresh-worker",
+  "analytics-reprice", "catalog-manifest-ops", "analytics-catalog-shadow"]);
+
+/**
+ * The plugins of the analytics builds: cloud-run/build.mjs's plugins plus the
+ * catalog binding plugin, which rewires the reviewed import edges into the
+ * vendored price registry and model catalog to the binder's substitutes.
+ * Every in-repo esbuild that computes the kernel identity, prices with the
+ * kernels or evaluates an analytics entry the way it ships uses these
+ * (analytics-kernel-closure.mjs refuses an identity computed without them).
+ */
+export function analyticsKernelBuildPlugins(workerRoot, sourceOptions = {}) {
+  return [...cloudRunBuildPlugins(workerRoot, sourceOptions), analyticsCatalogBindingPlugin(workerRoot, sourceOptions)];
+}
+
+/**
+ * Split cloud-run/build.mjs's one options object (one literal entryPoints
+ * block, which the v0x admission scan parses) into the analytics build and
+ * the service build:
+ * - analytics: the entries named in ANALYTICS_KERNEL_ENTRY_NAMES, with
+ *   analyticsKernelBuildPlugins and the production catalog defines (the test
+ *   delta admission is the literal `null`);
+ * - service: every other entry, with cloudRunBuildPlugins.
+ * Both keep every other option (outdir, entryNames, outExtension, externals),
+ * so the two builds write beside each other with no shared chunk. The
+ * partition decides the plugins, so options that already carry a plugin list
+ * are refused rather than silently replaced, and so is an entryPoints value
+ * that is not a name-to-file record or that lacks a named analytics entry
+ * (CLOUD_RUN_BUILD_ENTRY_PARTITION_INVALID). `sourceOptions` ({ read }) reach
+ * both plugin lists, so a check can substitute source bytes.
+ */
+export function partitionCloudRunBuildOptions(options, workerRoot, sourceOptions = {}) {
+  const entryPoints = options?.entryPoints;
+  if (entryPoints === null || typeof entryPoints !== "object" || Array.isArray(entryPoints)) {
+    refuse("CLOUD_RUN_BUILD_ENTRY_PARTITION_INVALID", { detail: "entryPoints" });
+  }
+  if (options.plugins !== undefined) refuse("CLOUD_RUN_BUILD_ENTRY_PARTITION_INVALID", { detail: "plugins" });
+  const names = Object.keys(entryPoints);
+  const missing = ANALYTICS_KERNEL_ENTRY_NAMES.filter((name) => !names.includes(name));
+  if (missing.length > 0) refuse("CLOUD_RUN_BUILD_ENTRY_PARTITION_INVALID", { detail: "analytics", missing });
+  const pick = (analytics) => Object.fromEntries(Object.entries(entryPoints)
+    .filter(([name]) => ANALYTICS_KERNEL_ENTRY_NAMES.includes(name) === analytics));
+  return Object.freeze({
+    analytics: { ...options, entryPoints: pick(true), plugins: analyticsKernelBuildPlugins(workerRoot, sourceOptions),
+      define: { ...(options.define ?? {}), ...catalogBindingProductionDefines() } },
+    service: { ...options, entryPoints: pick(false), plugins: cloudRunBuildPlugins(workerRoot, sourceOptions) },
+  });
 }
 
 function refuse(code, detail) {

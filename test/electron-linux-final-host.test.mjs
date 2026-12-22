@@ -104,6 +104,7 @@ for (const [route, version, buildNumber, predecessorVersion] of [
   ['v5', '0.1.31', '2026112701', '0.1.30'],
   ['v6', '0.1.32', '2026121101', '0.1.31'],
   ['v7', '0.1.33', '2026122001', '0.1.32'],
+  ['v8', '0.1.34', '2026122101', '0.1.33'],
 ]) test(`${version} lifecycle ${route} requires its exact route and rejects reused 027 proof`, () => {
   const selected = structuredClone(pair);
   Object.assign(selected.intake, { schemaVersion: `tibotattle-linux-final-lifecycle-intake-${route}`, version, buildNumber });

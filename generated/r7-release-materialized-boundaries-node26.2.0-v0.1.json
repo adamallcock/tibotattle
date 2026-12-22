@@ -481,8 +481,8 @@
     "resourcePolicySourceSha256": "d9748895468534062e9c8c436db75cbf5acf4ccf54f84319db37e88197627870",
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
-    "workloadCodeFileCount": 452,
-    "workloadCodeSha256": "6a8a4eac5792c5a136897f2d9f4f8b831e2e7383231f6dc9b1348fb9098405ce"
+    "workloadCodeFileCount": 457,
+    "workloadCodeSha256": "d6e1e5f348fc7d2b50c34e948f663afbd7f388471b13d5121e2fbc6f848048bb"
   },
   "determinism": {
     "comparisons": {
@@ -500,8 +500,8 @@
     "projectionVersion": "g1-r7-release-deterministic-projection-v0.1",
     "runCount": 2,
     "runProjectionSha256es": [
-      "c778fae8daabf74575d95b42707c8546100cebec48937e7dbdd3c9e6adadf173",
-      "c778fae8daabf74575d95b42707c8546100cebec48937e7dbdd3c9e6adadf173"
+      "d5c7b696b1ca7e7f2bccd2e8388b136a506371a8fb0c7d73387d55813ca978e3",
+      "d5c7b696b1ca7e7f2bccd2e8388b136a506371a8fb0c7d73387d55813ca978e3"
     ],
     "status": "partial"
   },
@@ -822,16 +822,16 @@
       "decodedBytes": 0,
       "durablePeakRssBytes": 0,
       "encodedBytes": 0,
-      "externalPeakRssBytes": 364412928,
-      "externalRssSampleCount": 95,
+      "externalPeakRssBytes": 348340224,
+      "externalRssSampleCount": 62,
       "externalRssSampleFailureCount": 0,
       "filesystem": {
         "afterBytes": 0,
         "beforeBytes": 0,
-        "sampledHighWaterBytes": 30820013
+        "sampledHighWaterBytes": 30820010
       },
       "outputRecords": 0,
-      "parentElapsedMs": 4825,
+      "parentElapsedMs": 3135,
       "runCount": 2,
       "sourceBytes": 0,
       "sourceFiles": 0,
@@ -894,7 +894,7 @@
     }
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "b678460ee399d733b3d097c3f4a3cb202cfba69eab2adf95e61f5ccc26de68ae",
+  "receiptSha256": "dccec42e9909d13aa5c48dfb060b5266a37789891f133fcb4600719568da5323",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",

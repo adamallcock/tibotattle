@@ -110,6 +110,52 @@ test("historical Mac repair inputs trigger read-only qualification tests on PRs 
     /run: node --test --test-concurrency=1 test\/macos-historical-sol-qualification\.test\.mjs test\/smoke-electron-macos-credentials\.test\.mjs test\/tool-inventory\.test\.js/u);
 });
 
+function assertCatalogWorkflow(workflow) {
+  const events = workflow.split("  workflow_dispatch:", 1)[0];
+  for (const path of [
+    "config/catalog/**",
+    "config/deployment-endpoints.js",
+    "scripts/generate-catalog.mjs",
+    "scripts/catalog-publication.mjs",
+    "scripts/lib/catalog-*",
+    "src/platform/**",
+    "packages/accounting/**",
+    "packages/telemetry-contract/**",
+    "test/helpers/catalog-*.js",
+    "test/catalog-source.test.js",
+    "test/catalog-publication.test.js"
+  ]) {
+    const [pullRequest, push] = events.split("\n  push:");
+    assert.ok(push, "both pull request and push triggers are required");
+    for (const event of [pullRequest, push]) {
+      assert.equal(event.split(`- "${path}"`).length - 1, 1,
+        `${path} must trigger each catalog validation event`);
+    }
+  }
+  const steps = workflow.split(/\n\s+- name:/u);
+  const install = steps.findIndex(step => step.includes("pnpm install --frozen-lockfile --ignore-scripts"));
+  const catalog = steps.filter(step => step.startsWith(" Verify catalog data and publication contracts"));
+  assert.equal(catalog.length, 1, "one catalog verification step is required");
+  assert.ok(install >= 0 && steps.indexOf(catalog[0]) > install, "install precedes catalog verification");
+  assert.equal(catalog[0].trim(), `Verify catalog data and publication contracts
+        run: |
+          npm run catalog:check
+          node --test --test-concurrency=1 test/catalog-source.test.js test/catalog-publication.test.js`,
+  "catalog verification must run unconditionally with both read-only checks");
+}
+
+test("catalog data and publication changes run the locked read-only checks", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/release-trust-policy.yml", import.meta.url), "utf8");
+  assertCatalogWorkflow(workflow);
+  for (const mutate of [
+    value => value.replace('- "config/catalog/**"', '- "config/other/**"'),
+    value => value.replace("npm run catalog:check", "npm run catalog:check || true"),
+    value => value.replace("test/catalog-publication.test.js\n", "test/other.test.js\n"),
+    value => value.replace("      - name: Verify catalog data and publication contracts\n",
+      "      - name: Verify catalog data and publication contracts\n        if: false\n"),
+  ]) assert.throws(() => assertCatalogWorkflow(mutate(workflow)));
+});
+
 test("workflow policy accepts local actions and full immutable action SHAs", () => {
   assert.deepEqual(inspectWorkflowSource(`
 steps:

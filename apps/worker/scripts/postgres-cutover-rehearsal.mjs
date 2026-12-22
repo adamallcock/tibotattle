@@ -4,7 +4,7 @@ import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { applyPostgresMigrations } from "./postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "./postgres-migrations.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const D1_MIGRATIONS = join(WORKER_ROOT, "migrations");
@@ -1987,7 +1987,7 @@ async function proveV12RevokedCapabilityRefusal(pool, sourceDb, authority, now, 
   try {
     await pool.query(`CREATE SCHEMA ${quoteIdentifier(schema)}`);
     schemaCreated = true;
-    await applyPostgresMigrations({ role: "primary", schema, pool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
     const additionalV1Uploads = sourceDb.prepare(`SELECT id AS "contributionId",
       device_upload_authorization_id AS "authorizationId", envelope_digest AS "envelopeDigest"
       FROM telemetry_v1_chunks WHERE id<>? ORDER BY id`).all(authority.v1Id);
@@ -2042,7 +2042,7 @@ async function proveHigherFloorRefusal(pool, sourceDb, authority, now, expires) 
   try {
     await pool.query(`CREATE SCHEMA ${quoteIdentifier(schema)}`);
     schemaCreated = true;
-    await applyPostgresMigrations({ role: "primary", schema, pool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
     await seedTargetAuthority(pool, schema, { ...authority, now, expires, minimumRank: higherRank });
     try {
       await importD1TelemetrySubset({ sourceDb, pool, schema });
@@ -2087,7 +2087,7 @@ export async function runLocalSyntheticPostgresCutoverRehearsal({ extraV1Chunks 
     targetPool = new pg.Pool({ host: socket, port, user, password, database: databaseName, ssl: false, max: 2, connectionTimeoutMillis: 5000 });
     AUTHORIZED_TARGET_POOLS.set(targetPool, Object.freeze({ socket, database: databaseName }));
     await targetPool.query(`CREATE SCHEMA ${quoteIdentifier(schema)}`);
-    await applyPostgresMigrations({ role: "primary", schema, pool: targetPool });
+    await applyCurrentPostgresMigrations({ role: "primary", schema, pool: targetPool });
     sourceDb = await createSyntheticCanonicalD1({ extraV1Chunks, v1RecordPaddingBytes });
     const sourceInventory = inventoryCutoverSource(sourceDb);
     const now = sourceDb.prepare("SELECT consented_at FROM telemetry_v1_device_consents LIMIT 1").get().consented_at;

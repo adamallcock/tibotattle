@@ -19,9 +19,11 @@
  *      (postgres-runtime-grants.mjs) for a distinct DML-only runtime role,
  *      read the history back against the manifest, and check the runtime
  *      role's posture;
- *   6. print one content-free receipt, 'tibotattle-gcp-migration-v1'.
+ *   6. print one content-free receipt, 'tibotattle-gcp-migration-v2'.
  *
- * Primary role only. Decisions D2, D4 and D6 (2026-09-26) remove the separate
+ * Primary role only. The catalog series has an independent checksum history
+ * in the same schema. Both histories are checked before any writes, and the
+ * catalog series runs after the primary series. Decisions D2, D4 and D6 (2026-09-26) remove the separate
  * deletion ledger: there is no ledger instance or schema in production, so
  * this job never reads, creates or migrates one and refuses any LEDGER_*
  * setting. The canonical runner and the image are primary-only (LEAD-SIMP).
@@ -73,6 +75,8 @@ import {
   grantAndVerifyRuntimePrivileges,
   isRuntimeGrantError,
   MIGRATION_HISTORY_TABLE,
+  CATALOG_MIGRATION_HISTORY_TABLE,
+  CATALOG_RUNTIME_LOCK_TABLES,
   OPERATOR_ONLY_PRIMARY_FUNCTIONS,
   readBackReceipts,
   RUNTIME_PRIMARY_FUNCTIONS,
@@ -80,7 +84,7 @@ import {
 } from "./postgres-runtime-grants.mjs";
 import { CLOUD_RUN_IAM_TEST_TARGET } from "./cloud-run-iam-test-target.mjs";
 
-export const PRODUCTION_MIGRATION_RECEIPT_SCHEMA = "tibotattle-gcp-migration-v1";
+export const PRODUCTION_MIGRATION_RECEIPT_SCHEMA = "tibotattle-gcp-migration-v2";
 export const PRODUCTION_PRIMARY_MANIFEST_SCHEMA = "tibotattle-postgres-primary-manifest-v1";
 export const PRODUCTION_MIGRATIONS_ROOT = "/app/apps/worker/postgres/migrations";
 export const PRODUCTION_MIGRATION_ENVIRONMENTS = Object.freeze(["production", "staging"]);
@@ -149,6 +153,51 @@ export const CONTRACT_OPERATION_KINDS = Object.freeze([
  * revision's receipt fence admits the longer history is CR-7's requirement
  * (module header).
  */
+// Independent catalog series. Its contract operations are reviewed separately
+// from the primary history so both serving lineages can retain their receipts.
+export const CATALOG_CONTRACT_MIGRATIONS = Object.freeze({
+  "0006_classification_correction_v2.sql": Object.freeze({
+    sha256: "e3e1f83ae9d49357c67332a35c397d2e896dd27d530a23d7a42418fcd137b681",
+    operations: Object.freeze(["drop", "add-constraint"]),
+    reason: "Widens the classification correction method check to v1 and v2 while retaining existing links",
+  }),
+  "0002_analytics_v2_catalog_delta.sql": Object.freeze({
+    sha256: "eb74b728cb65f410c808edd2b14b8c7d60198ddb47d44ae491bb0876ffaaa1cc",
+    operations: Object.freeze(["drop", "add-constraint"]),
+    reason: "Widens catalog identity, stale causes and input projections while retaining previous values",
+  }),
+  "0003_catalog_manifest_anchor.sql": Object.freeze({
+    sha256: "9bebc1b17679abc99066d2863cdc827cf92de80118188dc097cc02822f2cc251",
+    operations: Object.freeze(["drop", "add-constraint"]),
+    reason: "Replaces the predecessor foreign key with a generated reference that admits only the pinned version-three bootstrap",
+  }),
+});
+
+// Function bodies and triggers can change a serving writer's constraints
+// without appearing in the structural contract classifier. Review catalog
+// function migrations by complete SQL digest as well as structural review.
+export const CATALOG_FUNCTION_REVIEWS = Object.freeze({
+  "0001_analytics_v2_manifest_prices.sql": "32ee07a079844ed5e8852fcb481a712d3f61a89bf5002639166d21e819751548",
+  "0002_analytics_v2_catalog_delta.sql": "eb74b728cb65f410c808edd2b14b8c7d60198ddb47d44ae491bb0876ffaaa1cc",
+  "0003_catalog_manifest_anchor.sql": "9bebc1b17679abc99066d2863cdc827cf92de80118188dc097cc02822f2cc251",
+  "0004_catalog_recompute_queue.sql": "9166a28d4dd76ac4e4feac638b26e10886e25aeb4e9b6f2fb337d055786d19f0",
+  "0005_catalog_daily_guard.sql": "d23a79824c167015eebf1f2aca3abb5aec76e7688f8780176f91db0c809b84b1",
+});
+
+export function assertCatalogFunctionReviews(migrations) {
+  const seen = new Set();
+  for (const migration of migrations) {
+    const defines = /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/iu.test(sqlKeywords(migration.sql));
+    const expected = CATALOG_FUNCTION_REVIEWS[migration.name];
+    if (defines && expected !== migration.sha256) fail("PRODUCTION_CATALOG_FUNCTION_UNREVIEWED");
+    if (!defines && expected !== undefined) fail("PRODUCTION_CATALOG_FUNCTION_REVIEW_STALE");
+    if (defines) seen.add(migration.name);
+  }
+  if (Object.keys(CATALOG_FUNCTION_REVIEWS).some((name) => !seen.has(name))) {
+    fail("PRODUCTION_CATALOG_FUNCTION_REVIEW_STALE");
+  }
+}
+
 export const CONTRACT_MIGRATIONS = Object.freeze({
   "0008_pending_object_reconciliation.sql": Object.freeze({
     sha256: "c43fc6b4ef4b1592a60798a50eddf683973a10df6844aa42a7c88b351ea3ce7e",
@@ -843,7 +892,7 @@ function rowsFrom(result, code) {
 }
 
 /** The schema's history in a read-only transaction; [] when schema or table is absent. */
-export async function readPrimaryHistory(pool, schema) {
+async function readSeriesHistory(pool, schema, historyTable) {
   if (typeof schema !== "string" || !SCHEMA_PATTERN.test(schema)) {
     fail("POSTGRES_PRODUCTION_MIGRATIONS_PRIMARY_SCHEMA_INVALID");
   }
@@ -858,13 +907,13 @@ export async function readPrimaryHistory(pool, schema) {
     await client.query("SET LOCAL lock_timeout='5000ms'");
     const presence = rowsFrom(await client.query(
       "SELECT to_regnamespace($1) IS NOT NULL AS schema_present, to_regclass($2) IS NOT NULL AS history_present",
-      [schema, `${schema}.${MIGRATION_HISTORY_TABLE}`],
+      [schema, `${schema}.${historyTable}`],
     ), "POSTGRES_PRODUCTION_MIGRATIONS_HISTORY_READ_FAILED")[0];
     let history = [];
     if (presence?.schema_present === true && presence?.history_present === true) {
       history = rowsFrom(await client.query(
         `SELECT version, name, checksum_sha256
-           FROM "${schema}"."${MIGRATION_HISTORY_TABLE}"
+           FROM "${schema}"."${historyTable}"
           ORDER BY version`,
       ), "POSTGRES_PRODUCTION_MIGRATIONS_HISTORY_READ_FAILED");
     } else if (presence?.schema_present !== true && presence?.schema_present !== false) {
@@ -896,12 +945,21 @@ export async function readPrimaryHistory(pool, schema) {
   }
 }
 
+export async function readPrimaryHistory(pool, schema) {
+  return readSeriesHistory(pool, schema, MIGRATION_HISTORY_TABLE);
+}
+
+export async function readCatalogHistory(pool, schema) {
+  return readSeriesHistory(pool, schema, CATALOG_MIGRATION_HISTORY_TABLE);
+}
+
 /**
  * Production-only posture of the runtime role beyond the shared grant
  * read-back: it exists, holds no cluster attribute (superuser, CREATEROLE,
  * CREATEDB, REPLICATION, BYPASSRLS), is not a member of the migrator, cannot
  * create in the database, does not own the schema, and holds no TRUNCATE,
- * REFERENCES, TRIGGER or MAINTAIN privilege on any relation of it.
+ * REFERENCES or TRIGGER privilege on any relation of it, or MAINTAIN outside
+ * the two catalog tables used for runtime SHARE locks.
  */
 export async function verifyRuntimeRolePosture(pool, { schema, runtimeRole, migratorRole }) {
   let client;
@@ -925,10 +983,11 @@ export async function verifyRuntimeRolePosture(pool, { schema, runtimeRole, migr
              AND (has_table_privilege($1, rel.oid, 'TRUNCATE')
                OR has_table_privilege($1, rel.oid, 'REFERENCES')
                OR has_table_privilege($1, rel.oid, 'TRIGGER')
-               OR has_table_privilege($1, rel.oid, 'MAINTAIN'))) AS extra_table_privileges
+               OR (NOT rel.relname = ANY($4::text[])
+                   AND has_table_privilege($1, rel.oid, 'MAINTAIN')))) AS extra_table_privileges
          FROM pg_roles r
         WHERE r.rolname = $1`,
-      [runtimeRole, migratorRole, schema],
+      [runtimeRole, migratorRole, schema, CATALOG_RUNTIME_LOCK_TABLES],
     ), "POSTGRES_PRODUCTION_MIGRATIONS_RUNTIME_POSTURE_READ_FAILED");
     const row = rows[0];
     if (rows.length !== 1
@@ -968,7 +1027,7 @@ export async function verifyRuntimeRolePosture(pool, { schema, runtimeRole, migr
 
 const RECEIPT_KEYS = Object.freeze([
   "schema", "status", "environment", "job", "sourceCommit", "target", "migrations", "roles",
-  "runtimeGrants", "ledger", "digest",
+  "runtimeGrants", "ledger", "catalogMigrations", "digest",
 ]);
 const TARGET_KEYS = Object.freeze(["kind", "instanceConnectionName", "database", "schema"]);
 const MIGRATIONS_KEYS = Object.freeze([
@@ -993,7 +1052,7 @@ function historySha256(history) {
   return sha256(canonicalJson(history.map(({ version, name, sha256: digest }) => ({ version, name, sha256: digest }))));
 }
 
-function buildReceipt({ config, migrations, contractReviewed, residue }) {
+function buildReceipt({ config, migrations, catalogMigrations, catalogContractReviewed, contractReviewed, residue }) {
   const latest = migrations.at(-1);
   const body = {
     schema: PRODUCTION_MIGRATION_RECEIPT_SCHEMA,
@@ -1016,6 +1075,13 @@ function buildReceipt({ config, migrations, contractReviewed, residue }) {
       contractReviewed,
       simpResidue: residue?.name ?? null,
     },
+    catalogMigrations: {
+      count: catalogMigrations.length,
+      latest: { version: catalogMigrations.at(-1).version, name: catalogMigrations.at(-1).name,
+        sha256: catalogMigrations.at(-1).sha256 },
+      historySha256: historySha256(catalogMigrations),
+      contractReviewed: catalogContractReviewed,
+    },
     roles: { migrator: config.migratorIamUser, runtime: config.runtimeIamUser },
     runtimeGrants: {
       policySha256: runtimeGrantPolicyDigest(),
@@ -1028,7 +1094,7 @@ function buildReceipt({ config, migrations, contractReviewed, residue }) {
 }
 
 /**
- * Validate a 'tibotattle-gcp-migration-v1' receipt (for example one read
+ * Validate a 'tibotattle-gcp-migration-v2' receipt (for example one read
  * back from the job's log) against the closed schema and its digest.
  * Returns the frozen receipt or throws POSTGRES_PRODUCTION_MIGRATIONS_RECEIPT_INVALID.
  */
@@ -1065,6 +1131,15 @@ export function verifyProductionMigrationReceipt(receipt) {
       || (typeof receipt.migrations.simpResidue === "string"
         && receipt.migrations.simpResidue.endsWith(SIMP_RESIDUE_MIGRATION_SUFFIX)))
     && (receipt.target.kind === "scratch" || receipt.migrations.simpResidue !== null)
+    && hasExactKeys(receipt.catalogMigrations, ["count", "latest", "historySha256", "contractReviewed"])
+    && Number.isSafeInteger(receipt.catalogMigrations.count) && receipt.catalogMigrations.count > 0
+    && hasExactKeys(receipt.catalogMigrations.latest, LATEST_KEYS)
+    && receipt.catalogMigrations.latest.version === receipt.catalogMigrations.count
+    && MIGRATION_NAME_PATTERN.test(receipt.catalogMigrations.latest.name ?? "")
+    && SHA256_PATTERN.test(receipt.catalogMigrations.latest.sha256 ?? "")
+    && SHA256_PATTERN.test(receipt.catalogMigrations.historySha256 ?? "")
+    && Number.isSafeInteger(receipt.catalogMigrations.contractReviewed)
+    && receipt.catalogMigrations.contractReviewed >= 0
     && hasExactKeys(receipt.roles, ROLES_KEYS)
     && typeof receipt.roles.migrator === "string" && IAM_USER_PATTERN.test(receipt.roles.migrator)
     && typeof receipt.roles.runtime === "string" && IAM_USER_PATTERN.test(receipt.roles.runtime)
@@ -1137,6 +1212,17 @@ export async function runProductionMigrations({ env = process.env, dependencies 
   const residue = simpResidueMigration(migrations);
   if (config.target.kind !== "scratch" && residue === null) fail("PRODUCTION_SIMP_RESIDUE_MISSING");
   const contractReviewed = assertExpandCompatible(migrations, dependencies.contractMigrations ?? CONTRACT_MIGRATIONS);
+  let catalogMigrations;
+  try {
+    catalogMigrations = validatePrimaryMigrations(await (dependencies.readCatalogMigrations ?? readPostgresMigrations)({
+      role: "primary", series: "catalog", rootDirectory,
+    }));
+  } catch (error) {
+    if (OWN_ERRORS.has(error)) throw error;
+    fail("POSTGRES_PRODUCTION_MIGRATIONS_MANIFEST_INVALID");
+  }
+  const catalogContractReviewed = assertExpandCompatible(catalogMigrations, dependencies.catalogContractMigrations ?? CATALOG_CONTRACT_MIGRATIONS);
+  assertCatalogFunctionReviews(catalogMigrations);
 
   const createConnector = dependencies.createConnector ?? defaultCreateConnector;
   const createPool = dependencies.createPool ?? defaultCreatePool;
@@ -1165,7 +1251,13 @@ export async function runProductionMigrations({ env = process.env, dependencies 
       fail("CLOUD_SQL_PRODUCTION_MIGRATIONS_PRIMARY_CONNECT_FAILED");
     }
     const { schema } = config.target;
-    compareHistoryToManifest(await readPrimaryHistory(pool, schema), migrations);
+    const primaryHistory = await readPrimaryHistory(pool, schema);
+    const catalogHistory = await (dependencies.readCatalogHistory ?? readCatalogHistory)(pool, schema);
+    compareHistoryToManifest(primaryHistory, migrations);
+    compareHistoryToManifest(catalogHistory, catalogMigrations);
+    if (catalogHistory.length > 0 && primaryHistory.length === 0) {
+      fail("MIGRATION_HISTORY_DIVERGED");
+    }
     const grantOptions = { role: "primary", schema, codePrefix: PRODUCTION_MIGRATIONS_CODE_PREFIX };
     await ensureSchema(pool, { ...grantOptions, ownerRole: config.migratorIamUser });
     let applied;
@@ -1175,6 +1267,13 @@ export async function runProductionMigrations({ env = process.env, dependencies 
       fail(safeProductionMigrationErrorCode(error, "POSTGRES_PRODUCTION_MIGRATIONS_PRIMARY_APPLY_FAILED"));
     }
     validateApplyResult(applied, schema, migrations);
+    let catalogApplied;
+    try {
+      catalogApplied = await (dependencies.applyCatalogMigrations ?? applyMigrations)({ role: "primary", series: "catalog", schema, pool, rootDirectory });
+    } catch (error) {
+      fail(safeProductionMigrationErrorCode(error, "POSTGRES_PRODUCTION_MIGRATIONS_CATALOG_APPLY_FAILED"));
+    }
+    validateApplyResult(catalogApplied, schema, catalogMigrations);
     await grantAndVerifyRuntimePrivileges(pool, { ...grantOptions, runtimeRole: config.runtimeIamUser });
     await readBackReceipts(pool, {
       ...grantOptions,
@@ -1185,7 +1284,7 @@ export async function runProductionMigrations({ env = process.env, dependencies 
       runtimeRole: config.runtimeIamUser,
       migratorRole: config.migratorIamUser,
     });
-    receipt = buildReceipt({ config, migrations, contractReviewed, residue });
+    receipt = buildReceipt({ config, migrations, catalogMigrations, catalogContractReviewed, contractReviewed, residue });
   } catch (error) {
     operationError = OWN_ERRORS.has(error) || isRuntimeGrantError(error)
       ? error

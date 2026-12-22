@@ -19,6 +19,8 @@ const HISTORY_TABLE = '"_tibotattle_migration_history"';
 const MIGRATION_TIMEOUT_MILLISECONDS = 30_000;
 const MIGRATION_LOCK_TIMEOUT_MILLISECONDS = 5_000;
 const HISTORY_TABLE_NAME = "_tibotattle_migration_history";
+const CATALOG_HISTORY_TABLE_NAME = "_tibotattle_catalog_migration_history";
+const CATALOG_HISTORY_TABLE = '"_tibotattle_catalog_migration_history"';
 const HISTORY_COLUMNS = Object.freeze([
   Object.freeze({ column_name: "version", data_type: "integer", udt_name: "int4", is_nullable: "NO" }),
   Object.freeze({ column_name: "name", data_type: "text", udt_name: "text", is_nullable: "NO" }),
@@ -60,10 +62,11 @@ function canonicalManifest(value) {
  */
 export async function readPostgresMigrations({
   role,
+  series = "primary",
   rootDirectory = DEFAULT_ROOT,
 } = {}) {
-  if (!ROLES.includes(role)) fail("POSTGRES_MIGRATION_ROLE_INVALID");
-  const directory = join(resolve(rootDirectory), role);
+  if (!ROLES.includes(role) || !["primary", "catalog"].includes(series)) fail("POSTGRES_MIGRATION_ROLE_INVALID");
+  const directory = join(series === "catalog" ? join(resolve(rootDirectory), "..", "catalog-migrations") : resolve(rootDirectory), role);
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
@@ -227,7 +230,10 @@ async function readMigrationHistory(
   schema,
   statementTimeoutMilliseconds,
   lockTimeoutMilliseconds,
+  series = "primary",
 ) {
+  const historyTableName = series === "catalog" ? CATALOG_HISTORY_TABLE_NAME : HISTORY_TABLE_NAME;
+  const historyTable = series === "catalog" ? CATALOG_HISTORY_TABLE : HISTORY_TABLE;
   let transactionStarted = false;
   let commitAttempted = false;
   try {
@@ -254,7 +260,7 @@ async function readMigrationHistory(
     const namespace = resultRows(await migrationQuery(
       client,
       "SELECT to_regnamespace($1) AS namespace, to_regclass($2) AS history_table",
-      [schema, `${schema}.${HISTORY_TABLE_NAME}`],
+      [schema, `${schema}.${historyTableName}`],
       "POSTGRES_MIGRATION_HISTORY_READ_FAILED",
     ), "POSTGRES_MIGRATION_HISTORY_READ_FAILED")[0];
     if (namespace?.namespace === null || namespace?.namespace === undefined) {
@@ -269,7 +275,7 @@ async function readMigrationHistory(
            FROM information_schema.columns
           WHERE table_schema = $1 AND table_name = $2
           ORDER BY ordinal_position`,
-        [schema, HISTORY_TABLE_NAME],
+        [schema, historyTableName],
         "POSTGRES_MIGRATION_HISTORY_READ_FAILED",
       ), "POSTGRES_MIGRATION_HISTORY_READ_FAILED");
       const constraints = resultRows(await migrationQuery(
@@ -279,7 +285,7 @@ async function readMigrationHistory(
            JOIN pg_class rel ON rel.oid = c.conrelid
            JOIN pg_namespace ns ON ns.oid = rel.relnamespace
           WHERE ns.nspname = $1 AND rel.relname = $2 AND c.contype = 'p'`,
-        [schema, HISTORY_TABLE_NAME],
+        [schema, historyTableName],
         "POSTGRES_MIGRATION_HISTORY_READ_FAILED",
       ), "POSTGRES_MIGRATION_HISTORY_READ_FAILED");
       validateHistoryTable(columns, constraints);
@@ -291,23 +297,23 @@ async function readMigrationHistory(
         WHERE table_schema = $1 AND table_type = 'BASE TABLE'
           AND table_name <> $2
         ORDER BY table_name`,
-      [schema, HISTORY_TABLE_NAME],
+      [schema, historyTableName],
       "POSTGRES_MIGRATION_HISTORY_READ_FAILED",
     ), "POSTGRES_MIGRATION_HISTORY_READ_FAILED");
     if (!historyTablePresent) {
-      if (userTables.length > 0) migrationFailure("POSTGRES_MIGRATION_UNRECORDED_SCHEMA");
+      if (series === "primary" && userTables.length > 0) migrationFailure("POSTGRES_MIGRATION_UNRECORDED_SCHEMA");
       commitAttempted = true;
       await migrationQuery(client, "COMMIT", undefined, "POSTGRES_MIGRATION_HISTORY_RESULT_UNCERTAIN");
       return [];
     }
     const history = resultRows(await migrationQuery(
       client,
-      `SELECT version, name, checksum_sha256 FROM ${quoteIdentifier(schema)}.${HISTORY_TABLE}
+      `SELECT version, name, checksum_sha256 FROM ${quoteIdentifier(schema)}.${historyTable}
         ORDER BY version`,
       undefined,
       "POSTGRES_MIGRATION_HISTORY_READ_FAILED",
     ), "POSTGRES_MIGRATION_HISTORY_READ_FAILED");
-    if (history.length === 0 && userTables.length > 0) {
+    if (series === "primary" && history.length === 0 && userTables.length > 0) {
       migrationFailure("POSTGRES_MIGRATION_UNRECORDED_SCHEMA");
     }
     commitAttempted = true;
@@ -339,13 +345,14 @@ async function readMigrationHistory(
  */
 export async function applyPostgresMigrations({
   role,
+  series = "primary",
   schema,
   pool,
   rootDirectory = DEFAULT_ROOT,
   statementTimeoutMilliseconds = MIGRATION_TIMEOUT_MILLISECONDS,
   lockTimeoutMilliseconds = MIGRATION_LOCK_TIMEOUT_MILLISECONDS,
 } = {}) {
-  if (!ROLES.includes(role)) migrationFailure("POSTGRES_MIGRATION_ROLE_INVALID");
+  if (!ROLES.includes(role) || !["primary", "catalog"].includes(series)) migrationFailure("POSTGRES_MIGRATION_ROLE_INVALID");
   schemaName(schema);
   if (pool === null || typeof pool !== "object" || typeof pool.connect !== "function") {
     migrationFailure("POSTGRES_MIGRATION_POOL_INVALID");
@@ -356,7 +363,9 @@ export async function applyPostgresMigrations({
       || lockTimeoutMilliseconds < 1 || lockTimeoutMilliseconds > 600_000) {
     migrationFailure("POSTGRES_MIGRATION_TIMEOUT_INVALID");
   }
-  const migrations = await readPostgresMigrations({ role, rootDirectory });
+  const migrations = await readPostgresMigrations({ role, series, rootDirectory });
+  const primaryMigrations = series === "catalog" ? await readPostgresMigrations({ role, rootDirectory }) : null;
+  const historyTable = series === "catalog" ? CATALOG_HISTORY_TABLE : HISTORY_TABLE;
   let client;
   try {
     client = await pool.connect();
@@ -376,13 +385,23 @@ export async function applyPostgresMigrations({
     ), "POSTGRES_MIGRATION_LOCK_FAILED")[0];
     if (lock?.acquired !== true) migrationFailure("POSTGRES_MIGRATION_CONFLICT");
     advisoryLockHeld = true;
+    if (series === "catalog") {
+      const primaryHistory = await readMigrationHistory(client, schema, statementTimeoutMilliseconds, lockTimeoutMilliseconds);
+      if (historyRows(primaryHistory, primaryMigrations) !== primaryMigrations.length) {
+        migrationFailure("POSTGRES_MIGRATION_PRIMARY_NOT_CURRENT");
+      }
+    }
     history = await readMigrationHistory(
-      client,
-      schema,
-      statementTimeoutMilliseconds,
-      lockTimeoutMilliseconds,
+      client, schema, statementTimeoutMilliseconds, lockTimeoutMilliseconds, series,
     );
     let applied = historyRows(history, migrations);
+    if (series === "catalog") {
+      // The primary receipt was verified under the same schema advisory lock.
+      await migrationQuery(client, `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(schema)}.${historyTable} (
+        version integer PRIMARY KEY CHECK (version > 0), name text NOT NULL,
+        checksum_sha256 text NOT NULL CHECK (checksum_sha256 ~ '^[0-9a-f]{64}$'),
+        applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`, undefined, "POSTGRES_MIGRATION_APPLY_FAILED");
+    }
     for (let index = applied; index < migrations.length; index += 1) {
       const migration = migrations[index];
       let transactionStarted = false;
@@ -411,7 +430,7 @@ export async function applyPostgresMigrations({
         await migrationQuery(client, migration.sql, undefined, "POSTGRES_MIGRATION_APPLY_FAILED");
         await migrationQuery(
           client,
-          `INSERT INTO ${quoteIdentifier(schema)}.${HISTORY_TABLE}
+          `INSERT INTO ${quoteIdentifier(schema)}.${historyTable}
              (version, name, checksum_sha256) VALUES ($1, $2, $3)`,
           [migration.version, migration.name, migration.sha256],
           "POSTGRES_MIGRATION_APPLY_FAILED",
@@ -440,6 +459,7 @@ export async function applyPostgresMigrations({
       schema,
       statementTimeoutMilliseconds,
       lockTimeoutMilliseconds,
+      series,
     );
     applied = historyRows(history, migrations);
     const unlocked = resultRows(await migrationQuery(
@@ -469,3 +489,10 @@ export function migrationHistoryTable() {
 
 export const POSTGRES_MIGRATION_ROLES = ROLES;
 export const POSTGRES_MIGRATION_ROOT = DEFAULT_ROOT;
+
+/** Apply both independently recorded histories for a current serving schema. */
+export async function applyCurrentPostgresMigrations(options) {
+  const primary = await applyPostgresMigrations({ ...options, series: "primary" });
+  const catalog = await applyPostgresMigrations({ ...options, series: "catalog" });
+  return Object.freeze({ ...primary, catalog });
+}

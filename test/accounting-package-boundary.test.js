@@ -43,9 +43,12 @@ const SUBSCRIPTION_SPEED_EXPORTS = Object.freeze([
   "summarizeQuotaWeightedAccounting",
 ]);
 const LOCAL_EXPORTS = Object.freeze([
+  "COMPILED_LOCAL_PRICE_REGISTRY",
+  "LOCAL_PRICE_REGISTRY_SCHEMA_VERSION",
   "aggregateLocalApiPriceResults",
   "apiPriceResolutionSummary",
   "costWarningCodes",
+  "createLocalPriceRegistry",
   "priceClaudeUsageRecord",
   "priceCodexProviderToolUnits",
   "priceCodexUsageEvent",

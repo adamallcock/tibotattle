@@ -20,7 +20,13 @@ const MAIN_SCRIPT = "test";
 const ANALYTICS_SCRIPT = "analytics-v2:check";
 const VENDOR_SCRIPT = "vendor:kernels:check";
 const MAIN_COMMAND = "vitest run";
-const ANALYTICS_COMMAND = "npm run analytics-v2:pricer:check && npm run analytics-v2:model-blocks:check && vitest run --config vitest.analytics-v2.config.mjs";
+const ANALYTICS_COMMAND = [
+  "npm run analytics-v2:pricer:check",
+  "npm run analytics-v2:model-blocks:check",
+  "vitest run --config vitest.analytics-v2.config.mjs",
+  "node --test ./scripts/analytics-catalog-build.check.mjs ./scripts/analytics-v2-catalog-binding.check.mjs ./scripts/analytics-v2-catalog-binding-ab.check.mjs",
+  "node --test --test-concurrency=1 ./scripts/catalog-e2e-fixtures.check.mjs ./scripts/catalog-e2e.check.mjs",
+].join(" && ");
 
 function fail(code, detail) {
   throw new Error(`${code}: ${detail}`);

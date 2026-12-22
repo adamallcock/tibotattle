@@ -15,6 +15,6 @@ export const STAGING_DESIRED_STATE_PATH = join(WORKER_ROOT, "cloud-run/infra/sta
 export function unpinnedStagingText(text = readFileSync(STAGING_DESIRED_STATE_PATH, "utf8")) {
   return text
     .replace(/("version": )"[1-9][0-9]{0,9}"( \})/gu, "$1null$2")
-    .replace(/"proof": \{ "bucketGeneration": "[1-9][0-9]{0,18}", "bucketMetageneration": "[1-9][0-9]{0,18}" \}/u,
+    .replace(/"proof": \{\s*"bucketGeneration": "[1-9][0-9]{0,18}",\s*"bucketMetageneration": "[1-9][0-9]{0,18}"\s*\}/u,
       "\"proof\": null");
 }

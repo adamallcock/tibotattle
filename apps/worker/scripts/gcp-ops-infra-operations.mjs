@@ -1207,6 +1207,7 @@ function cloudSqlOperations(desired, observed) {
   const users = [
     ["runtime", desired.serviceAccounts.runtime.email, desired.cloudSql.runtimeIamUser],
     ["migrator", desired.serviceAccounts.migrator.email, desired.cloudSql.migratorIamUser],
+    ["catalog-operator", desired.serviceAccounts.catalogOperator.email, desired.cloudSql.catalogOperatorIamUser],
   ];
   if (managed === null) {
     operations.push(operation("cloud-sql:create", "create", cloudSqlCreateArgs(desired)));

@@ -44,7 +44,20 @@ import {
 import {
   readLocalUnifiedCompanionProjection,
 } from "../src/local-unified-companion-source.js";
-import { usageProjection } from "../src/local-companion-usage-model.js";
+import {
+  addUsageToPeriod,
+  finalizeUsagePeriod,
+  newUsagePeriod,
+  usageProjection,
+} from "../src/local-companion-usage-model.js";
+import { COMPILED_LOCAL_CATALOG_CONTEXT } from "../src/local-catalog-context.js";
+import { readLocalCollectorProjection } from "../src/local-collector-projection.js";
+import {
+  FIXTURE_NOW as CATALOG_FIXTURE_NOW,
+  catalogContextFor,
+  writeCatalogTokenIndex,
+} from "./helpers/catalog-local-index-fixture.js";
+import * as catalogFixtures from "./helpers/catalog-manifest-fixtures.js";
 import { readLocalUnifiedWindowBreakdown } from "../src/local-unified-window-breakdown.js";
 import {
   isAuthoritativeDashboardSnapshot,
@@ -144,6 +157,23 @@ function rolloutToken(timestamp, total, last, usedPercent) {
     },
   });
 }
+
+test("usage projection retains the full manifest card ID and mixed card provenance", () => {
+  const ids = ["a".repeat(160), "b".repeat(160)];
+  const projection = usageProjection({
+    observedAt: "2026-10-05T00:00:00.000Z",
+    model: "gpt-5.6-sol",
+    components: { input_uncached_tokens: 1000, output_text_tokens: 10 },
+  }, "standard", () => ({
+    totalUsd: "3", coverageStatus: "fully_priced", selectedPriceCardIds: ids,
+    priceCardBreakdown: ids.map((priceCardId, index) => ({ priceCardId, events: 1, costUsd: String(index + 1) })),
+  }));
+  const period = newUsagePeriod("all", "All");
+  addUsageToPeriod(period, projection);
+  const result = finalizeUsagePeriod(period);
+  assert.deepEqual(result.priceCardIds, ids);
+  assert.deepEqual(result.priceCardBreakdown.map((item) => item.priceCardId), ids);
+});
 
 test("usage projection preserves explicit context and absent-field pricing at 272k", () => {
   const pricer = createAccountingPricer();
@@ -4058,4 +4088,66 @@ test("Trends retains plan-scoped history through refresh only with its matching 
     delete incoming.overview.timeline.planScoped;
     assert.equal(Object.hasOwn((await reload(incoming)).timeline, "planScoped"), false);
   });
+});
+
+// KC-4b: one read catalog per snapshot. Synthetic and content-free (invented
+// tokens and cards; catalog extensions injected on).
+test("a snapshot reads, projects and stamps under its one catalog context; compiled adds no reader option", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "catalog-snapshot-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const fixture = await writeCatalogTokenIndex(join(directory, "local-unified-index-v1.sqlite"));
+  const stateFile = join(directory, "local-collector-state-v1.sqlite");
+  const extension = await catalogFixtures.extensionSuccessor(catalogFixtures.manifestTwo());
+  const context = await catalogContextFor(extension);
+  const build = async (catalogContext) => {
+    const unifiedOptions = [];
+    const collectorOptions = [];
+    const snapshot = await buildLocalCompanionSnapshot({
+      root: directory,
+      collectorStateFile: stateFile,
+      unifiedIndexFile: fixture.indexFile,
+      accountingSourceMode: "unified",
+      now: () => CATALOG_FIXTURE_NOW,
+      unifiedProjectionReader: async (options, controls) => {
+        unifiedOptions.push(options);
+        return readLocalUnifiedCompanionProjection({ ...options, signal: controls.signal });
+      },
+      collectorProjectionReader: async (options) => {
+        collectorOptions.push(options);
+        return readLocalCollectorProjection(options.stateFile, options.nowMs, options);
+      },
+      ...(catalogContext === undefined ? {} : { catalogContext }),
+    });
+    return { snapshot, unifiedOptions, collectorOptions };
+  };
+  for (const catalogContext of [undefined, context]) {
+    await refreshReplaySafeAccountingCache({
+      stateFile,
+      sourceMode: "unified",
+      expectedGeneration: fixture.expectedGeneration,
+      unifiedIndexFile: fixture.indexFile,
+      now: () => CATALOG_FIXTURE_NOW,
+      ...(catalogContext === undefined ? {} : { catalogContext }),
+    });
+    const { snapshot, unifiedOptions, collectorOptions } = await build(catalogContext);
+    const manifest = catalogContext !== undefined;
+    for (const options of [...unifiedOptions, ...collectorOptions]) {
+      assert.equal(Object.hasOwn(options, "catalog"), manifest);
+      if (manifest) assert.deepEqual(options.catalog, context.transport);
+    }
+    for (const options of unifiedOptions) {
+      assert.equal(options.catalogIdentityKey, manifest ? context.identityKey : undefined);
+    }
+    assert.equal(snapshot.overview.pricing.registryVersion,
+      manifest ? extension.compat.registryVersion : COMPILED_LOCAL_CATALOG_CONTEXT.cacheIdentity.priceRegistryVersion);
+    assert.equal(snapshot.overview.pricing.registryObservedAt,
+      manifest ? extension.compat.registryObservedAt : COMPILED_LOCAL_CATALOG_CONTEXT.cacheIdentity.priceRegistryObservedAt);
+    // The cache built under the same catalog is current: no withheld prices.
+    assert.equal(JSON.stringify(snapshot).includes("Official API prices changed"), false);
+    assert.equal(snapshot.overview.accounting.projection.status, "available");
+  }
+  // A cache built under another catalog than the snapshot's is withheld.
+  const mismatched = await build(undefined);
+  assert.ok(mismatched.snapshot.overview.warnings.some((warning) => warning.includes("Official API prices changed")));
+  await assert.rejects(buildLocalCompanionSnapshot({ root: directory, catalogContext: {} }), TypeError);
 });

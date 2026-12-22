@@ -1,3 +1,4 @@
+import { POSTGRES_RUNTIME_MIGRATIONS } from "./postgres-runtime-schema.ts";
 /**
  * The one reader of the PostgreSQL primary migration receipt (owner decision
  * OWN-19, round 8; consolidated by D-CRB, CR phase B).
@@ -25,7 +26,7 @@
  * table never raises an error that would abort the caller's transaction; a
  * driver error (a lost connection, a timeout) propagates to the caller.
  *
- * This module is self-contained (no imports) and uses only erasable
+ * This module imports the generated receipt and uses only erasable
  * TypeScript, so plain Node with type stripping can load it through the
  * dispatch as well as the Worker toolchain and the bundler.
  */
@@ -63,6 +64,7 @@ export interface PostgresSchemaReceiptOptions {
 }
 
 const MIGRATION_HISTORY_TABLE = "_tibotattle_migration_history";
+const CATALOG_HISTORY_TABLE = "_tibotattle_catalog_migration_history";
 const SCHEMA_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/u;
 const MIGRATION_NAME = /^[0-9]{4}_[a-z0-9_]+\.sql$/u;
 const SHA256 = /^[0-9a-f]{64}$/u;
@@ -128,5 +130,20 @@ export async function readSchemaReceipt(
         && field(actual, "name") === migration.name
         && field(actual, "checksum_sha256") === migration.sha256;
     });
-  return matches ? "current" : "receipt_mismatch";
+  if (!matches) return "receipt_mismatch";
+  const catalogQualified = `"${schema}"."${CATALOG_HISTORY_TABLE}"`;
+  const catalogProbe = await client.query("SELECT to_regclass($1)::text AS history", [catalogQualified]);
+  if (typeof field(catalogProbe.rows[0], "history") !== "string") return "receipt_mismatch";
+  const catalogHistory = await client.query(
+    `SELECT version, name, checksum_sha256 FROM ${catalogQualified} ORDER BY version`,
+  );
+  const catalog = POSTGRES_RUNTIME_MIGRATIONS.catalog;
+  if (!validManifest(catalog) || catalogHistory.rows.length !== catalog.length
+      || !catalog.every((migration, index) => {
+        const actual = catalogHistory.rows[index];
+        return field(actual, "version") === migration.version
+          && field(actual, "name") === migration.name
+          && field(actual, "checksum_sha256") === migration.sha256;
+      })) return "receipt_mismatch";
+  return "current";
 }

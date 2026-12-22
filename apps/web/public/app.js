@@ -12,6 +12,7 @@ import { modelUsagePresentation, modelThemeIcon } from "./model-visuals.js";
 import { buildAllowanceTrends } from "./allowance-trends.js";
 import { mountWorkUsageView } from "./work-usage-view.js";
 import { mountModelPerformance } from "./model-performance.js";
+import { isLocalModel, localCatalogFeedMessage, localCatalogIdentity } from "./local-model-catalog.js";
 import { createDashboardReportPreloader } from "./dashboard-report-preload.js";
 import {
   isPrimaryCodexQuotaWindow,
@@ -60,6 +61,8 @@ import {
 } from "./telemetry-shared.generated.js";
 import {
   compact,
+  componentPriceForDisplay,
+  eventPriceForDisplay,
   formatCodexThreadParts,
   formatApiMoney,
   formatSharePercent,
@@ -770,17 +773,9 @@ function informationLabel(label, explanation, accessibleLabel = label) {
   return fragment;
 }
 
-const COMPONENT_LABELS = Object.freeze({
-  input_uncached_tokens: "Uncached input",
-  input_cache_read_tokens: "Cached input",
-  input_cache_write_tokens: "Cache writes",
-  output_text_tokens: "Output text",
-  output_reasoning_tokens: "Reasoning output",
-  output_combined_tokens: "Output (split unavailable)"
-});
-
 function componentLabel(value) {
-  return COMPONENT_LABELS[value] ?? humanize(value);
+  const row = MODEL_COMPONENT_ROWS.find(([key]) => key === value);
+  return row ? t(row[1]) : humanize(value);
 }
 
 function setGlobalState(state, { companionReachable = false } = {}) {
@@ -1555,7 +1550,47 @@ async function refreshElectronCadenceHealth() {
   element.hidden = false;
 }
 
+let lastLocalCatalogIdentity;
+function renderLocalCatalogStatus(catalog, demo = false) {
+  const details = $("#local-catalog-details");
+  if (!details) return;
+  details.hidden = demo;
+  const source = $("#local-catalog-source"), registry = $("#local-catalog-registry");
+  const feed = $("#local-catalog-feed"), pending = $("#local-catalog-pending");
+  const candidate = $("#local-catalog-candidate");
+  registry.hidden = feed.hidden = !catalog;
+  candidate.hidden = !catalog?.candidate;
+  pending.hidden = !catalog?.pending;
+  if (!catalog) {
+    setLocalizedText(source, "catalog.unavailable");
+    return;
+  }
+  const { active, feed: diagnostics } = catalog;
+  setLocalizedText(source, `catalog.source.${active.source}`, { version: active.manifestVersion });
+  setLocalizedText(registry, "catalog.registry", {
+    version: active.registryVersion, date: formatLocal(active.registryObservedAt, { includeYear: true })
+  });
+  const feedKey = localCatalogFeedMessage(diagnostics);
+  const checkedAt = feedKey === "failedAt" ? diagnostics.lastAttemptAt : diagnostics.lastSuccessAt;
+  setLocalizedText(feed, `catalog.feed.${feedKey}`, {
+    date: checkedAt ? formatLocal(checkedAt, { includeYear: true }) : ""
+  });
+  if (catalog.candidate) setLocalizedText(candidate, "catalog.candidate", {
+    version: catalog.candidate.manifestVersion
+  });
+  if (catalog.pending) setLocalizedText(pending, "catalog.pending", {
+    version: catalog.pending.manifestVersion, date: formatLocal(catalog.pending.activateAt, { includeYear: true })
+  });
+}
+
 function renderDashboard(data) {
+  const catalogIdentity = localCatalogIdentity(data.localModelCatalog);
+  if (lastLocalCatalogIdentity !== undefined && lastLocalCatalogIdentity !== catalogIdentity) {
+    workUsageView.invalidateCatalog(isLocalModel);
+    modelPerformance.invalidateCatalog();
+  }
+  lastLocalCatalogIdentity = catalogIdentity;
+  renderLocalCatalogStatus(data.localModelCatalog, data.mode === "demo");
   renderReportingPeriod(data);
   dashboardUnavailableState = null;
   dashboard = data;
@@ -1823,6 +1858,7 @@ function renderPricing(data) {
     periodLabel: t(`reporting.${data.reportingWindow.period}`),
     totalCostUsd: selected.apiPriceEquivalentUsd,
     quotaWeightedTotalCostUsd: selected.quotaWeightedApiPriceEquivalentUsd,
+    pricingCoverage: selected.pricingCoverage,
     fastMode: selected.fastMode,
     components: Object.entries(selected.componentCosts).map(([name, row]) => ({ name, ...row })),
   } : data.pricing;
@@ -1830,16 +1866,10 @@ function renderPricing(data) {
   const retainedPeriod = projection.status === "retained"
     ? data.reportingWindow ? selected : staleAccountingServePeriod(data) ?? data.accounting
     : null;
-  const retainedEvidence = retainedPeriod !== null
-    && finite(retainedPeriod.apiPriceEquivalentUsd, 0) > 0;
+  const retained = retainedPriceSummary(retainedPeriod);
+  const retainedEvidence = retained !== null;
   if (projection.status !== "available") {
-    setLocalizedText(
-      $("#cost-period"),
-      retainedEvidence
-        ? "accounting.projection.lastVerifiedPeriod"
-        : "accounting.projection.periodUnavailable",
-      retainedEvidence ? { period: retainedPeriod.periodLabel } : {},
-    );
+    setRawText($("#cost-period"), retained?.label ?? t("accounting.projection.periodUnavailable"));
     setLocalizedText(
       $("#cost-metric-kicker"),
       retainedEvidence
@@ -1847,8 +1877,8 @@ function renderPricing(data) {
         : "accounting.projection.metricUnavailable",
     );
     $("#cost-metric-kicker").title = t(projectionUnavailableCopyKey(data));
-    $("#cost-total").textContent = retainedEvidence
-      ? formatApiMoney(retainedPeriod.apiPriceEquivalentUsd)
+    $("#cost-total").textContent = retainedEvidence && retained.amount !== null
+      ? formatApiMoney(retained.amount)
       : "—";
     renderHistoryProgress(data);
     const list = $("#cost-components");
@@ -1863,7 +1893,7 @@ function renderPricing(data) {
     return;
   }
   const fastMode = pricing.fastMode;
-  setRawText($("#cost-period"), pricing.periodLabel);
+  const coverage = pricing.pricingCoverage;
   // The headline is the speed-priced figure whenever a weighting exists;
   // when nothing can be weighted legitimately the label falls back to the
   // Standard-rate name rather than presenting an unweighted number under a
@@ -1876,10 +1906,18 @@ function renderPricing(data) {
   $("#cost-metric-kicker").title = useWeighted
     ? fastMode.metricExplainer
     : t("dashboard.pricing.noWeightedTitle");
-  $("#cost-total").textContent = formatMoney(
-    useWeighted ? weighted : pricing.totalCostUsd,
-    2
+  const amount = eventPriceForDisplay(useWeighted ? weighted : pricing.totalCostUsd, coverage);
+  const label = coverage?.unpricedEvents > 0
+      && coverage.fullyPricedEvents === 0 && coverage.partiallyPricedEvents === 0
+    ? t("accounting.pricing.noMatch")
+    : amount !== null && (coverage?.unpricedEvents > 0 || coverage?.partiallyPricedEvents > 0)
+      ? t("accounting.pricing.pricedOnly")
+      : null;
+  setRawText(
+    $("#cost-period"),
+    label === null ? pricing.periodLabel : `${pricing.periodLabel} · ${label}`,
   );
+  $("#cost-total").textContent = amount === null ? "—" : formatApiMoney(amount);
   // Drawn above the early return for a period with no priced components: a
   // figure of nothing is exactly when a reader most needs to know how little
   // of their history is indexed. Calling it from here rather than from
@@ -1906,21 +1944,41 @@ function renderPricing(data) {
     list.append(node("p", "empty-inline", t("dashboard.pricing.noComponents")));
     return;
   }
-  const max = Math.max(...components.map((row) => row.costUsd ?? 0), .01);
+  const max = Math.max(...components.map((row) => componentPriceForDisplay(row).amount ?? 0), .01);
   for (const component of components) {
+    const { amount: cost, partial } = componentPriceForDisplay(component);
     const row = node("div", "component-row");
     row.append(node("span", "", componentLabel(component.name)));
     const track = node("div", "component-track");
     const fill = node("i");
-    fill.style.width = `${Math.max(component.costUsd > 0 ? 1 : 0, ((component.costUsd ?? 0) / max) * 100)}%`;
+    fill.style.width = `${Math.max(cost > 0 ? 1 : 0, ((cost ?? 0) / max) * 100)}%`;
     track.append(fill);
-    row.append(
-      track,
-      node("strong", "", formatApiMoney(component.costUsd))
-    );
+    const display = node("strong", "", "—");
+    if (cost !== null) setCoveredPrice(display, cost, partial);
+    row.append(track, display);
     row.title = t("dashboard.pricing.tokens", { count: compact(component.tokens) });
     list.append(row);
   }
+}
+
+// A retained projection may only attest a Standard-rate subtotal. Never
+// restore weighting or turn a retained zero placeholder into a live price.
+function retainedPriceSummary(period) {
+  if (!period) return null;
+  const coverage = period.pricingCoverage;
+  const noMatch = coverage?.unpricedEvents > 0 && coverage.unpricedEvents === period.events;
+  const amount = eventPriceForDisplay(period.apiPriceEquivalentUsd, coverage);
+  if (!noMatch && !(amount > 0)) return null;
+  const label = t("accounting.projection.lastVerifiedPeriod", {
+    period: localAccountingPeriodLabel(period.periodLabel),
+  });
+  let qualifier = null;
+  if (coverage == null) qualifier = t("accounting.pricing.coverageUnknown");
+  else if (noMatch) qualifier = t("accounting.pricing.noMatch");
+  else if (coverage.unpricedEvents > 0 || coverage.partiallyPricedEvents > 0) {
+    qualifier = t("accounting.pricing.pricedOnly");
+  }
+  return { amount, label: qualifier === null ? label : `${label} · ${qualifier}` };
 }
 
 // Decimal steps, so the unit named here is the unit the companion counted in.
@@ -2172,6 +2230,7 @@ function renderComparison(data) {
   renderStaleServeNote(
     $("#comparison-stale-note"),
     data?.timeline?.allowanceCapacity?.stale?.stale === true,
+    data?.timeline?.allowanceCapacity?.stale?.reason,
   );
   const matchedPairs = matchedRollingPairs(data);
   const pair = matchedPairs.at(-1) ?? null;
@@ -2646,6 +2705,13 @@ function shareCardPeriodLabel(candidate) {
   return t(SHARE_CARD_PERIOD_KEYS.get(candidate) ?? "share.period.recorded");
 }
 
+function localAccountingPeriodLabel(label) {
+  if (label === "Indexed history") return t("accounting.period.indexedHistory");
+  if (label === "Indexed history so far") return t("accounting.period.indexedHistorySoFar");
+  const key = SHARE_CARD_PERIOD_KEYS.get(label);
+  return key ? t(key) : label;
+}
+
 function shareCardWindowLabel(window) {
   const kind = shareCardWindowKind(window);
   if (kind !== "other") {
@@ -2817,13 +2883,12 @@ function buildShareCard(data, {
       ? activity.quotaWeightedTotalCostUsd
       : finite(pricing.quotaWeightedTotalCostUsd);
   const useWeighted = weighted !== null && fastMode.weightingStatus !== "unknown";
-  const spend = !accountingEvidenceAvailable
-    ? null
-    : useWeighted
-    ? weighted
-    : activity !== null
-      ? activity.totalCostUsd
-      : finite(pricing.totalCostUsd);
+  const spend = accountingEvidenceAvailable
+    ? eventPriceForDisplay(
+      useWeighted ? weighted : (activity ?? pricing).totalCostUsd,
+      (activity ?? pricing).pricingCoverage,
+    )
+    : null;
   const excluded = finite(fastMode.unweightedUnknownApiPriceEquivalentUsd, 0);
   const period = activity !== null
     ? t(activity.labelKey)
@@ -2876,7 +2941,8 @@ function buildShareCard(data, {
       // allowance without being a billing error or an allowance overrun.
       label: t(data.allowancePlanSelection
         ? "share.stat.recordedActivityAllPlans" : "share.stat.recordedActivity"),
-      value: spend === null ? t("share.value.notAvailable") : formatMoney(spend, 0),
+      value: spend === null ? t("share.value.notAvailable")
+        : spend > 0 && spend < 1 ? formatApiMoney(spend) : formatMoney(spend, 0),
       // The "event-time API equivalent" caption is gone (owner-directed,
       // 2026-08-10): the detail line states the selected range and nothing
       // else.
@@ -2925,7 +2991,9 @@ function buildShareCard(data, {
     : activity !== null
     ? activity.coveragePercent
     : finite(pricing.coveragePercent);
-  if (coverage !== null && coverage < 100) {
+  if (spend !== null && (activity ?? pricing).pricingCoverage?.partiallyPricedEvents > 0) {
+    caveats.push(t("share.caveat.partialPrice"));
+  } else if (coverage !== null && coverage < 100) {
     caveats.push(t("share.caveat.coverage", {
       percent: formatPercent(coverage, 1),
     }));
@@ -3753,15 +3821,15 @@ function shareCardActivitySelection(data, rangeDays) {
   if (projection.status === "retained"
       && finite(totalCostUsd, 0) <= 0
       && finite(quotaWeightedTotalCostUsd, 0) <= 0) return null;
-  const priced = finite(period.pricingCoverage?.fullyPricedEvents, 0)
-    + finite(period.pricingCoverage?.partiallyPricedEvents, 0);
+  const coverage = period.pricingCoverage;
   return {
     labelKey: selected.labelKey,
     totalCostUsd,
     quotaWeightedTotalCostUsd,
+    pricingCoverage: coverage,
     fastMode: period.fastMode ?? {},
-    coveragePercent: events > 0
-      ? Number(((priced / events) * 100).toFixed(6))
+    coveragePercent: events > 0 && coverage && coverage.partiallyPricedEvents === 0
+      ? Number(((coverage.fullyPricedEvents / events) * 100).toFixed(6))
       : null,
   };
 }
@@ -3790,6 +3858,9 @@ function renderShareCard(data, { history: sharedHistory = null } = {}) {
     finite(data?.pricing?.quotaWeightedTotalCostUsd),
     finite(data?.pricing?.totalCostUsd),
     finite(data?.pricing?.coveragePercent),
+    finite(data?.pricing?.pricingCoverage?.fullyPricedEvents),
+    finite(data?.pricing?.pricingCoverage?.partiallyPricedEvents),
+    finite(data?.pricing?.pricingCoverage?.unpricedEvents),
     data?.pricing?.fastMode?.weightingStatus ?? "",
     finite(data?.pricing?.fastMode?.unweightedUnknownApiPriceEquivalentUsd, 0),
     // A changed range selection is a different card: the activity figure,
@@ -4885,7 +4956,13 @@ function groupedUsageTimeline(data) {
     };
     group.periodStartMs = Math.min(group.periodStartMs, rowStartMs);
     group.periodEndMs = Math.max(group.periodEndMs, rowEndMs);
-    group.standardApiCostUsd += row.apiPriceEquivalentUsd;
+    // The chart promises an interval total. One missing rate leaves a gap
+    // even if a later bucket in the same hour has a complete price.
+    if (row.pricingCoverage?.fullyPricedEvents !== row.usageEvents) {
+      group.standardApiCostUsd = null;
+    } else if (group.standardApiCostUsd !== null) {
+      group.standardApiCostUsd += row.apiPriceEquivalentUsd;
+    }
     const weighted = timelineAllowanceWeightedCost(row, capacitySelection);
     if (weighted === null) group.weightingGaps += 1;
     else group.quotaWeightedCostUsd += weighted;
@@ -4905,7 +4982,8 @@ function groupedUsageTimeline(data) {
         timestampMs: periodEndMs,
         periodStartAt: new Date(periodStartMs).toISOString(),
         periodEndAt: new Date(periodEndMs).toISOString(),
-        standardApiCostUsd: Number(row.standardApiCostUsd.toFixed(6)),
+        standardApiCostUsd: row.standardApiCostUsd === null
+          ? null : Number(row.standardApiCostUsd.toFixed(6)),
         quotaWeightedCostUsd,
         allowanceBasisId: quotaWeightedCostUsd === null
           ? null
@@ -6270,7 +6348,7 @@ function divergencePeriodItem(period, rangeContext, state) {
 
   const contributors = period.contributors;
   const mix = localizedNode("p", "divergence-period-mix", "divergence.mix", {
-    cost: formatApiMoney(contributors.costUsd),
+    cost: divergencePriceLabel({ ...contributors, events: contributors.usageEvents }),
     tokens: compact(contributors.totalTokens),
     events: compact(contributors.usageEvents),
   });
@@ -6395,6 +6473,20 @@ function divergenceModelLabel(model) {
   return formatModelName(model) || model;
 }
 
+// A window's dollar total is a priced subtotal when some events had no match.
+// A zero with no priced events is absent evidence, while a priced zero is real.
+function divergencePriceLabel({ costUsd, events, unpricedEvents, partiallyPricedEvents }) {
+  if (!Number.isSafeInteger(events) || events < 1
+      || !Number.isSafeInteger(unpricedEvents) || unpricedEvents < 0 || unpricedEvents > events) {
+    return t("accounting.model.shareWithheld");
+  }
+  if (unpricedEvents === events) return t("accounting.pricing.noMatch");
+  if (!Number.isFinite(costUsd) || costUsd < 0) return t("accounting.model.shareWithheld");
+  const amount = formatApiMoney(costUsd);
+  return unpricedEvents > 0 || partiallyPricedEvents > 0
+    ? t("accounting.pricing.partialAmount", { amount }) : amount;
+}
+
 function renderDivergenceBreakdown(panel, breakdown, rangeContext) {
   clear(panel);
   panel.append(localizedNode("p", "divergence-breakdown-purpose", "trends.mixPurpose"));
@@ -6428,16 +6520,27 @@ function renderDivergenceBreakdown(panel, breakdown, rangeContext) {
     "divergence.breakdown.modelHeading",
   ));
   const modelList = node("ul", "divergence-breakdown-list");
+  const hasPricedEvents = (row) => Number.isSafeInteger(row.events)
+    && Number.isSafeInteger(row.unpricedEvents) && row.unpricedEvents >= 0
+    && row.unpricedEvents < row.events;
+  const incomplete = (row) => row.unpricedEvents > 0 || row.partiallyPricedEvents > 0;
   for (const row of breakdown.byModel) {
-    const share = breakdown.costUsd > 0 ? row.costUsd / breakdown.costUsd : 0;
+    const hasShare = hasPricedEvents(row) && hasPricedEvents(breakdown)
+      && Number.isFinite(row.costUsd) && row.costUsd >= 0
+      && Number.isFinite(breakdown.costUsd) && breakdown.costUsd > 0 && row.costUsd <= breakdown.costUsd;
+    const share = hasShare
+      ? formatPercent(row.costUsd / breakdown.costUsd * 100, 1)
+      : t("accounting.model.shareWithheld");
+    const qualifiedShare = hasShare && (incomplete(breakdown) || incomplete(row))
+      ? t("accounting.pricing.partialAmount", { amount: share }) : share;
     modelList.append(localizedNode(
       "li",
       "divergence-breakdown-row",
       "divergence.breakdown.modelRow",
       {
         model: divergenceModelLabel(row.model),
-        cost: formatApiMoney(row.costUsd),
-        share: formatPercent(share * 100, 1),
+        cost: divergencePriceLabel(row),
+        share: qualifiedShare,
       },
     ));
   }
@@ -6446,7 +6549,7 @@ function renderDivergenceBreakdown(panel, breakdown, rangeContext) {
   const speedEntries = Object.entries(breakdown.bySpeed)
     .map(([speed, row]) => ({ ...row, speed }))
     .filter((row) => row.events > 0)
-    .sort((left, right) => right.costUsd - left.costUsd);
+    .sort((left, right) => (right.costUsd ?? -1) - (left.costUsd ?? -1));
   if (speedEntries.length) {
     panel.append(localizedNode(
       "p",
@@ -6461,7 +6564,7 @@ function renderDivergenceBreakdown(panel, breakdown, rangeContext) {
         "divergence.breakdown.speedRow",
         {
           speed: divergenceSpeedLabel(row.speed),
-          cost: formatApiMoney(row.costUsd),
+          cost: divergencePriceLabel(row),
           events: compact(row.events),
         },
       ));
@@ -6469,17 +6572,17 @@ function renderDivergenceBreakdown(panel, breakdown, rangeContext) {
     panel.append(speedList);
   }
 
-  if (breakdown.fastCostUsd > 0) {
+  if (breakdown.fastCostUsd > 0 && breakdown.bySpeed.fast) {
     panel.append(localizedNode(
       "p",
       "divergence-breakdown-fast",
       "divergence.breakdown.fastCost",
-      { cost: formatApiMoney(breakdown.fastCostUsd) },
+      { cost: divergencePriceLabel({ ...breakdown.bySpeed.fast, costUsd: breakdown.fastCostUsd }) },
     ));
   }
-  if (breakdown.ultrafastCostUsd > 0) {
+  if (breakdown.ultrafastCostUsd > 0 && breakdown.bySpeed.ultrafast) {
     panel.append(localizedNode("p", "divergence-breakdown-fast", "divergence.breakdown.ultrafastCost",
-      { cost: formatApiMoney(breakdown.ultrafastCostUsd) }));
+      { cost: divergencePriceLabel({ ...breakdown.bySpeed.ultrafast, costUsd: breakdown.ultrafastCostUsd }) }));
   }
   if (breakdown.unpricedShare > 0) {
     panel.append(localizedNode(
@@ -8619,6 +8722,7 @@ function renderWeekly(data) {
   renderStaleServeNote(
     $("#weekly-stale-note"),
     data?.weekly?.stale?.stale === true,
+    data?.weekly?.stale?.reason,
   );
   const summary = data.weekly.summary ?? {};
   const estimate = finite(summary.median_weekly_value_usd ?? summary.medianWeeklyValueUsd);
@@ -10369,11 +10473,13 @@ function renderStaleServeNote(element, active, reason = null) {
     element,
     reason === "local_unified_index_schema_newer"
       ? "accounting.staleServe.newerBuild"
-      : reason === "current_projection_unavailable"
-        ? "accounting.staleServe.lastVerified"
-        : accountingRebuildRetrying()
+      : reason === "cache_accounting_semantics_outdated"
+        ? accountingRebuildRetrying()
           ? "accounting.staleServe.retrying"
-          : "accounting.staleServe.recalculating",
+          : "accounting.staleServe.recalculating"
+        : reason === "local_unified_index_deferred"
+          ? "accounting.staleServe.deferred"
+          : "accounting.staleServe.lastVerified",
   );
 }
 
@@ -10401,20 +10507,28 @@ function renderAccountingRebuildDeferral(data, { staleServeShown = false } = {})
 }
 
 function accountingPriceHeadline(accounting) {
-  const weighted = accounting.quotaWeightedApiPriceEquivalentUsd;
+  const coverage = accounting.pricingCoverage;
+  const weighted = eventPriceForDisplay(accounting.quotaWeightedApiPriceEquivalentUsd, coverage);
+  const standard = eventPriceForDisplay(accounting.apiPriceEquivalentUsd, coverage);
   const explanation = [t("accounting.apiEquivalent.explanation")];
-  if (weighted !== null) {
+  if (weighted !== null && standard !== null) {
     explanation.push(t("accounting.apiEquivalent.standardRateDetail", {
-      amount: formatApiMoney(accounting.apiPriceEquivalentUsd),
+      amount: formatApiMoney(standard),
     }));
+  }
+  let note = accounting.periodLabel;
+  if (coverage?.unpricedEvents > 0 && coverage.unpricedEvents === accounting.events) {
+    note = t("accounting.pricing.noMatch");
+  } else if (weighted === null) {
+    note = t("accounting.apiEquivalent.noWeightedUsage");
+  } else if (coverage?.unpricedEvents > 0 || coverage?.partiallyPricedEvents > 0) {
+    note = `${note} · ${t("accounting.pricing.pricedOnly")}`;
   }
   return [
     accounting.fastMode.metricShortLabel,
     explanation.join(" "),
     weighted === null ? "—" : formatApiMoney(weighted),
-    weighted === null
-      ? t("accounting.apiEquivalent.noWeightedUsage")
-      : accounting.periodLabel,
+    note,
   ];
 }
 
@@ -10442,7 +10556,7 @@ function renderAccounting(data) {
   renderStaleServeNote(
     $("#accounting-stale-serve"),
     retainedEvidence,
-    projection.reason,
+    data?.accounting?.staleServe?.reason ?? projection.reason,
   );
   renderAccountingRebuildDeferral(data, {
     staleServeShown: retainedEvidence,
@@ -10497,16 +10611,19 @@ function renderAccounting(data) {
   // Stale substitution serves the version-stable Standard-price scalar and
   // labels itself as previous-version output; quota weighting belongs to the
   // current pipeline and is not reconstructed from an old artifact.
+  const retainedPrice = projection.status === "retained"
+    ? retainedPriceSummary(staleRow ?? accounting) : null;
   const headlineRows = projection.status === "retained"
     ? [
       [
-        t("accounting.staleServe.metricLabel"),
+        t(data?.accounting?.staleServe?.reason === "cache_accounting_semantics_outdated"
+          ? "accounting.staleServe.metricLabel" : "accounting.projection.lastVerifiedMetric"),
         "A public API-price measuring stick for the usage observed locally. It is not a bill or a subscription limit.",
-        finite((staleRow ?? accounting).apiPriceEquivalentUsd, 0) > 0
-          ? formatApiMoney((staleRow ?? accounting).apiPriceEquivalentUsd)
+        retainedPrice?.amount > 0
+          ? formatApiMoney(retainedPrice.amount)
           : "—",
-        t("accounting.projection.lastVerifiedPeriod", {
-          period: (staleRow ?? accounting).periodLabel,
+        retainedPrice?.label ?? t("accounting.projection.lastVerifiedPeriod", {
+          period: localAccountingPeriodLabel((staleRow ?? accounting).periodLabel),
         }),
       ],
       [
@@ -10516,7 +10633,7 @@ function renderAccounting(data) {
           ? compact((staleRow ?? accounting).totalTokens)
           : "—",
         t("accounting.projection.lastVerifiedPeriod", {
-          period: (staleRow ?? accounting).periodLabel,
+          period: localAccountingPeriodLabel((staleRow ?? accounting).periodLabel),
         }),
       ],
     ]
@@ -10636,18 +10753,16 @@ function renderAccounting(data) {
     .map(([key, value]) => ({
       key,
       tokens: finite(value?.tokens, 0),
-      costUsd: finite(value?.costUsd, 0)
+      ...componentPriceForDisplay(value),
     }))
-    .filter((row) => row.tokens > 0 || row.costUsd > 0)
-    .sort((left, right) => right.costUsd - left.costUsd || right.tokens - left.tokens);
+    .filter((row) => row.tokens > 0 || row.amount > 0)
+    .sort((left, right) => (right.amount ?? -1) - (left.amount ?? -1) || right.tokens - left.tokens);
   renderAccountingComponentBars("#accounting-component-costs", componentCostRows, {
     emptyMessage: projection.status === "retained" && staleRow !== null
       ? t("accounting.projection.retainedComponents")
       : "No component costs were priced in this period.",
-    valueFor: (row) => row.costUsd,
-    displayValue: (row) => row.costUsd > 0
-      ? formatApiMoney(row.costUsd)
-      : "—",
+    valueFor: (row) => row.amount ?? 0,
+    displayValue: (row) => row.amount === null ? "—" : coveredPriceText(row.amount, row.partial),
     titleFor: (row) => `${compact(row.tokens)} tokens`,
   });
 
@@ -10678,7 +10793,7 @@ function modelUsageRows(accounting) {
     // cannot be ranked against the primary pool. They sort last.
     Number(modelRowIsSeparateAllowance(left))
       - Number(modelRowIsSeparateAllowance(right))
-    || finite(right.apiPriceEquivalentUsd, 0) - finite(left.apiPriceEquivalentUsd, 0)
+    || (modelComparableCost(right) ?? -1) - (modelComparableCost(left) ?? -1)
     || finite(right.totalTokens, 0) - finite(left.totalTokens, 0)
     || String(left.model ?? "").localeCompare(String(right.model ?? ""))
   ));
@@ -10691,36 +10806,23 @@ function modelRowIsSeparateAllowance(row) {
 }
 
 /**
- * The API-equivalent cell, which used to print one em dash for four different
- * situations. They are not the same fact and a reader has to be able to tell
- * them apart:
- *
- *   separate allowance - Spark withholds the API comparison. Date-qualified
- *                        auto-review shows a marked zero against the main
- *                        allowance while preserving its API-price evidence.
- *   no published price - a recognised model OpenAI publishes no price card
- *                        for. Deliberately not priced; not an error.
- *   not priced         - an identifier this build has never reviewed. No
- *                        price is invented for it, and it is not a zero.
- *   not reported       - the row carried no usable number. Malformed input,
- *                        never silently shown as zero.
- *   a real amount      - including an honest, priced $0.00.
+ * Scope the amount, share and sort to the same priced usage. A model can
+ * have a published price today and no matching rate for an earlier event.
  */
-/**
- * Whether this row states an API-price equivalent that can be compared with
- * the pool's total at all.
- *
- * The share column has to ask the same question the amount column already
- * asks. A row whose amount reads "No published price" holds no money figure,
- * so its share of the period's money is not zero — it is unknown, and printing
- * "0.0%" beside "No published price" would contradict the cell next to it.
- */
-function modelHasComparableCost(row) {
-  if (modelRowIsSeparateAllowance(row)) return false;
-  if (row?.pricingStatus === "known_unpriced") return false;
-  if (row?.pricingStatus === "unrecognized") return false;
-  const amount = finite(row?.apiPriceEquivalentUsd);
-  return amount !== null && amount >= 0;
+function modelComparableCost(row) {
+  if (modelRowIsSeparateAllowance(row) || row?.pricingStatus !== "priced") return null;
+  return eventPriceForDisplay(row.apiPriceEquivalentUsd, row.pricingCoverage);
+}
+
+function coveredPriceText(amount, partial) {
+  const formatted = formatApiMoney(amount);
+  return partial ? t("accounting.pricing.partialAmount", { amount: formatted }) : formatted;
+}
+
+function setCoveredPrice(cell, amount, partial) {
+  setRawText(cell, coveredPriceText(amount, partial));
+  if (partial) cell.title = t("accounting.pricing.partialDetail");
+  else if (amount === 0) cell.title = t("accounting.model.zeroTitle");
 }
 
 function modelApiEquivalentCell(row) {
@@ -10753,15 +10855,20 @@ function modelApiEquivalentCell(row) {
       : "accounting.model.notPricedUnknownTitle");
     return cell;
   }
-  const amount = finite(row?.apiPriceEquivalentUsd);
-  if (amount === null || amount < 0) {
+  const coverage = row?.pricingCoverage;
+  if (coverage?.unpricedEvents > 0 && coverage.unpricedEvents === row.events) {
+    setLocalizedText(cell, "accounting.pricing.noMatch");
+    cell.title = t("accounting.pricing.noMatchDetail");
+    return cell;
+  }
+  const amount = modelComparableCost(row);
+  if (amount === null) {
     setLocalizedText(cell, "accounting.model.notReported");
     cell.title = t("accounting.model.notReportedTitle");
     return cell;
   }
   cell.className = "model-api-equivalent";
-  setRawText(cell, formatApiMoney(amount));
-  if (amount === 0) cell.title = t("accounting.model.zeroTitle");
+  setCoveredPrice(cell, amount, coverage?.unpricedEvents > 0 || coverage?.partiallyPricedEvents > 0);
   return cell;
 }
 
@@ -10773,6 +10880,12 @@ function modelApiEquivalentCell(row) {
 function pricingCoverageNote(accounting) {
   const events = finite(accounting?.events, 0);
   if (events <= 0) return null;
+  if (accounting?.pricingCoverage?.unpricedEvents === events) {
+    return t("accounting.pricing.noMatchDetail");
+  }
+  if (accounting?.pricingCoverage?.partiallyPricedEvents > 0) {
+    return t("accounting.pricing.partialDetail");
+  }
   if (finite(accounting?.pricingCoverage?.unpricedEvents, 0) <= 0) {
     return null;
   }
@@ -10801,12 +10914,22 @@ const MODEL_COMPONENT_ROWS = Object.freeze([
  * A share cell. `null` prints the same withheld glyph the rest of this table
  * uses, so "no denominator to divide by" never renders as an exact 0.0%.
  */
-function modelShareCell(part, whole) {
+function modelShareCell(part, whole, partial = false) {
   const share = formatSharePercent(part, whole);
   if (share === null) {
     return localizedNode("td", "numeric-cell model-share", "accounting.model.shareWithheld");
   }
+  if (partial) {
+    const cell = localizedNode("td", "numeric-cell model-share",
+      "accounting.pricing.partialAmount", { amount: share });
+    cell.title = t("accounting.pricing.partialDetail");
+    return cell;
+  }
   return rawNode("td", "numeric-cell model-share", share);
+}
+
+function incompleteModelPrice(row) {
+  return row?.pricingCoverage?.partiallyPricedEvents > 0 || row?.pricingCoverage?.unpricedEvents > 0;
 }
 
 /**
@@ -10841,7 +10964,8 @@ function modelComponentRow(model, key, labelKey, totals) {
   // amount instead of dividing the row total into an invented one.
   let costCell;
   let costShareCell;
-  if (!modelHasComparableCost(model) || cost === null) {
+  const { amount, partial } = componentPriceForDisplay(cost);
+  if (modelComparableCost(model) === null || amount === null) {
     costCell = localizedNode(
       "td",
       "numeric-cell model-component-withheld",
@@ -10866,8 +10990,9 @@ function modelComponentRow(model, key, labelKey, totals) {
       "accounting.model.shareWithheld",
     );
   } else {
-    costCell = rawNode("td", "numeric-cell", formatApiMoney(finite(cost.costUsd, 0)));
-    costShareCell = modelShareCell(finite(cost.costUsd, 0), totals.cost);
+    costCell = node("td", "numeric-cell");
+    setCoveredPrice(costCell, amount, partial);
+    costShareCell = modelShareCell(amount, totals.cost, partial || totals.partial || incompleteModelPrice(model));
   }
 
   row.append(
@@ -10924,7 +11049,8 @@ function renderAccountingModels(accounting, { unavailable = false } = {}) {
   // the same rule its money cell already follows.
   const totals = {
     tokens: finite(accounting?.totalTokens, 0),
-    cost: finite(accounting?.apiPriceEquivalentUsd, 0),
+    cost: eventPriceForDisplay(accounting?.apiPriceEquivalentUsd, accounting?.pricingCoverage),
+    partial: incompleteModelPrice(accounting),
   };
   for (const model of page.rows) {
     const row = node("tr");
@@ -10969,6 +11095,7 @@ function renderAccountingModels(accounting, { unavailable = false } = {}) {
     // beside "74" in the same column, which no reader can compare by eye.
     const separate = modelRowIsSeparateAllowance(model);
     if (separate) row.setAttribute("aria-describedby", "accounting-model-allowance-footnote");
+    const modelCost = modelComparableCost(model);
     row.append(
       identity,
       rawNode(
@@ -10985,8 +11112,8 @@ function renderAccountingModels(accounting, { unavailable = false } = {}) {
         ? localizedNode("td", "numeric-cell model-share", "accounting.model.shareWithheld")
         : modelShareCell(model.totalTokens, totals.tokens),
       modelApiEquivalentCell(model),
-      modelHasComparableCost(model)
-        ? modelShareCell(model.apiPriceEquivalentUsd, totals.cost)
+      modelCost !== null
+        ? modelShareCell(modelCost, totals.cost, totals.partial || incompleteModelPrice(model))
         : localizedNode("td", "numeric-cell model-share", "accounting.model.shareWithheld"),
     );
 
@@ -11875,8 +12002,8 @@ function scheduleReturningUserRefresh() {
     }
     returnRefreshDeferrals = 0;
     showConnectionNotice({
-      title: "Cached results are ready",
-      copy: "TiboTattle is checking for new local evidence from the last verified checkpoint. You can keep reading or cancel the update; no upload occurs.",
+      titleKey: "refresh.cachedReady",
+      copyKey: "refresh.checkingLocal",
       kind: "info",
     });
     void requestRefresh();
@@ -12277,6 +12404,7 @@ const modelPerformance = mountModelPerformance({
 });
 window.addEventListener("tibotattle:locale-change", () => {
   modelPerformance.render();
+  if (dashboard) renderLocalCatalogStatus(dashboard.localModelCatalog, dashboard.mode === "demo");
   renderReportingPeriod();
 });
 mountReportingPeriodDismissal(document);
@@ -12302,5 +12430,34 @@ async function bootstrapDashboard() {
   startElectronStartupRefresh();
   scheduleReturningUserRefresh();
 }
+
+// The companion checks the signed feed independently. Re-read its local
+// projection while the dashboard is visible so an accepted catalog can take
+// effect without restarting the window. A changed catalog reloads the
+// dashboard before the new vocabulary is installed.
+let catalogPollPending = false;
+async function checkLocalCatalogChange() {
+  if (catalogPollPending || document.hidden || !dashboard || dashboard.mode === "demo"
+      || localActionBusy || localRefreshInProgress || activeLocalDashboardLoad?.pending) return;
+  catalogPollPending = true;
+  try {
+    const catalog = await localClient.catalog({
+      signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined
+    });
+    if (document.hidden || !dashboard || localActionBusy || localRefreshInProgress
+        || activeLocalDashboardLoad?.pending) return;
+    if (JSON.stringify(catalog) !== JSON.stringify(dashboard.localModelCatalog ?? null)) {
+      await loadQuickResultDashboard();
+    }
+  } catch {
+    // The next visible check or manual refresh can retry.
+  } finally {
+    catalogPollPending = false;
+  }
+}
+window.setInterval(checkLocalCatalogChange, 60_000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void checkLocalCatalogChange();
+});
 
 bootstrapDashboard();

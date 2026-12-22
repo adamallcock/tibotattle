@@ -187,7 +187,28 @@
  * `nonEffectiveUnread`), and the revision floor it
  * read (REV-SEED `revisionFloor`: present, dayCount and maxRevision; 0 and 0
  * when absent), and the first-run baseline it read (R19 `baseline`: firstRun
- * and frozenInterimRead, booleans).
+ * and frozenInterimRead, booleans), and the catalog it bound (S-BIND
+ * `catalog`: the D2 source, manifest version and digest, the pin and its
+ * event, and why a compiled run is compiled; analytics-refresh-catalog.mjs).
+ *
+ * Catalog (S-BIND, analytics-refresh-catalog.mjs): the run prices with one
+ * catalog, chosen and bound before any kernel module is evaluated, in this
+ * order: configuration; catalog-modules (the package-free catalog modules,
+ * the bundled kernel's registry entry, refused ANALYTICS_V2_KERNEL_UNREGISTERED
+ * before any connection, the binding request and, for a local run with no
+ * target only, its scoped test keys); connection; catalog (the D2 selection
+ * under the pin with the code-pinned keys of the target's channel, bound by
+ * the binding request: a version-2 selection binds only when this image's
+ * `refresh` capability is set, else ANALYTICS_V2_CATALOG_BINDING_UNAVAILABLE;
+ * a store fault is refused, never replaced by the compiled catalog); modules
+ * (the kernels evaluate the bound catalog); the stamp (analyticsV2RunStamp at
+ * the bound manifest version, whose write guard needs the binder's stamp
+ * facts to name the selection); the lock; and, first in the read snapshot,
+ * the read-start recheck (the pin still resolves to the bound catalog, else
+ * ANALYTICS_V2_CATALOG_PIN_MOVED). The compute Workers receive the binding as
+ * a transfer and bind it before any kernel module evaluates; the write guard
+ * re-proves the pin inside the write transaction. A run that injects
+ * `catalogModules` (the sources unbundled) binds the compiled catalog only.
  *
  * Profiling (MEAS-SYNTH, analytics-refresh-profile.mjs): ANALYTICS_V2_REFRESH_PROFILE=cpu
  * runs node:inspector's sampling profiler and writes a content-free summary
@@ -243,6 +264,15 @@ import {
   createAnalyticsRefreshProfiler,
   readAnalyticsRefreshProfileSettings,
 } from "./analytics-refresh-profile.mjs";
+import {
+  ANALYTICS_CATALOG_MODULES_UNAVAILABLE,
+  ANALYTICS_COMPILED_CATALOG_GUARD,
+  analyticsCatalogBinding,
+  analyticsCatalogReceipt,
+  bootstrapAnalyticsCatalog,
+  recheckAnalyticsCatalog,
+  resolveAnalyticsCatalogModules,
+} from "./analytics-refresh-catalog.mjs";
 
 // The read side (K-SPLIT) and the compute workers (K-PAR): re-exported so
 // callers keep one import surface.
@@ -1087,6 +1117,30 @@ async function defaultCreatePool(database, { connector }) {
 }
 
 
+/**
+ * The analytics catalog binding request (S-BIND §6), bundled by esbuild from
+ * this literal. It reaches the binder but no kernel data module, so it loads
+ * before the catalog is bound. The reprice Job (and the shadow) load it
+ * through this one import.
+ */
+export const loadAnalyticsCatalogBinder = () => import("../src/analytics-v2/catalog-binding-request.ts");
+
+/**
+ * The binding request an entry composes with: an injected one (a spec), none
+ * for an unbundled run that injects its catalog modules (it binds the
+ * compiled catalog only), else the bundled one.
+ * ANALYTICS_V2_CATALOG_MODULES_UNAVAILABLE when it cannot be loaded.
+ */
+export async function resolveAnalyticsCatalogRequest(dependencies) {
+  if (dependencies.catalogRequest !== undefined) return dependencies.catalogRequest;
+  if (dependencies.catalogModules !== undefined) return null;
+  try {
+    return await loadAnalyticsCatalogBinder();
+  } catch {
+    return fail(ANALYTICS_CATALOG_MODULES_UNAVAILABLE);
+  }
+}
+
 /** Load the store and the default pipeline (bundled by esbuild from these literals). */
 export async function loadAnalyticsV2Modules() {
   const [store, owners, occurrences, devices, queuedDays, compute, ownerSets] = await Promise.all([
@@ -1246,12 +1300,14 @@ export function createAnalyticsRefreshTimeGuard({ startedAtMs, taskTimeoutMs, wa
 
 /**
  * The run's kernel stamp (K-STAMP): the registry entry naming `identity` (or
- * the bundle's own build-time identity), on the compiled baseline manifest.
- * ANALYTICS_V2_KERNEL_UNREGISTERED when no entry names it, including an
- * unbundled run that injected none.
+ * the bundle's own build-time identity), priced with the catalog the run
+ * bound (S-PRICE analyticsV2RunStamp at `catalogGuard.manifestVersion`; the
+ * compiled baseline, version 1, by default, byte-identical to the baseline
+ * stamp). ANALYTICS_V2_KERNEL_UNREGISTERED when no entry names it, including
+ * an unbundled run that injected none.
  */
-export function analyticsRefreshRunStamp(store, identity) {
-  if (typeof store?.resolveAnalyticsV2Kernel !== "function" || typeof store?.analyticsV2BaselineRunStamp !== "function"
+export function analyticsRefreshRunStamp(store, identity, catalogGuard = ANALYTICS_COMPILED_CATALOG_GUARD) {
+  if (typeof store?.resolveAnalyticsV2Kernel !== "function" || typeof store?.analyticsV2RunStamp !== "function"
       || typeof store?.analyticsV2BundledKernelIdentity !== "function") {
     fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
   }
@@ -1263,7 +1319,8 @@ export function analyticsRefreshRunStamp(store, identity) {
     fail(error?.code === "ANALYTICS_V2_KERNEL_REGISTRY_INVALID" ? error.code : "ANALYTICS_V2_KERNEL_UNREGISTERED");
   }
   // K-PERCARD: the bundle's compute class rides on the stamp (null when it stated none).
-  return store.analyticsV2BaselineRunStamp(kernel, typeof stated?.computeSha256 === "string" ? stated.computeSha256 : null);
+  return store.analyticsV2RunStamp(kernel, { manifestVersion: catalogGuard?.manifestVersion },
+    typeof stated?.computeSha256 === "string" ? stated.computeSha256 : null);
 }
 
 /**
@@ -1470,7 +1527,10 @@ function refusalFigures(error) {
 /**
  * Run one refresh. dependencies (tests and the composition root only):
  * createPool(database, {connector}), createConnector(), closeResources(),
- * modules ({store, pipeline}), wallClock(), randomUUID(), heapLimitBytes, execArgv, peakRssBytes(),
+ * modules ({store, pipeline}), catalogModules (analytics-refresh-catalog.mjs
+ * analyticsCatalogModulesFrom; injecting it means an unbundled run, which binds
+ * the compiled catalog only), catalogRequest (the binding request module),
+ * kernelIdentity, wallClock(), randomUUID(), heapLimitBytes, execArgv, peakRssBytes(),
  * createProfiler(options), writeProfileLine(line), profileSignals (false: no SIGTERM handler).
  * Returns the receipt; throws an error carrying a closed code and phase (and,
  * for a deadline or output-budget refusal, its content-free figures).
@@ -1558,6 +1618,28 @@ export async function runAnalyticsRefresh({
     // before any module, pool or lock.
     guard.checkpoint(Object.freeze({ kind: "start" }));
     const database = await resolveAnalyticsRefreshDatabase(env, { schema: parsed.schema });
+    const target = production?.target ?? null;
+    // S-BIND: the catalog modules, the kernel and the binding request load
+    // before any connection, and none of them evaluates a kernel data module.
+    // K-STAMP: the kernel this bundle is, from its build-time identity (a
+    // spec running the sources unbundled injects one); refused before any
+    // connection when no kernel-registry.json entry names it.
+    phase = "catalog-modules";
+    const catalogModules = await resolveAnalyticsCatalogModules(dependencies.catalogModules);
+    catalogModules.resolveBundledCatalogKernel(dependencies.kernelIdentity);
+    const catalogBinding = analyticsCatalogBinding(await resolveAnalyticsCatalogRequest(dependencies), "refresh");
+    // A local harness's synthetic keys (no target, local database only; refused otherwise).
+    const trustedKeys = await catalogBinding.readAnalyticsV2CatalogTestTrustedKeys({ env, databaseKind: database.kind,
+      target, pinnedKeys: catalogModules.catalogTrustedKeys(catalogModules.catalogKeyChannelForTarget(target)) });
+    phase = "connection";
+    if (database.kind === "cloud-sql") connector = dependencies.createConnector?.() ?? new Connector();
+    pool = await (dependencies.createPool ?? defaultCreatePool)(database, { connector });
+    client = await pool.connect();
+    // The D2 selection under the pin, bound before any kernel module evaluates.
+    phase = "catalog";
+    const catalog = await bootstrapAnalyticsCatalog({ pool, schema: parsed.schema, nowMs, target, catalogModules,
+      bindCatalog: catalogBinding.binder.bindCatalog, trustedKeys });
+    base.catalog = analyticsCatalogReceipt(catalog);
     phase = "modules";
     mainCapture?.checkpoint(PROFILE_WORK_PHASES.modules);
     const modules = dependencies.modules ?? await loadAnalyticsV2Modules();
@@ -1568,15 +1650,12 @@ export async function runAnalyticsRefresh({
         || typeof pipeline?.read !== "function" || typeof pipeline?.compute !== "function") {
       fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
     }
-    // K-STAMP: the kernel this bundle is, from its build-time identity (a
-    // spec running the sources unbundled injects one); refused before any
-    // connection when no kernel-registry.json entry names it.
-    const stamp = analyticsRefreshRunStamp(store, dependencies.kernelIdentity);
+    // S-PRICE: the write guard is the bound catalog; for a manifest, the
+    // binder's stamp facts (its substitutes registered while the modules
+    // loaded) must name the selection. The stamp prices at its version.
+    const catalogGuard = catalogBinding.guardFor(catalog.selection);
+    const stamp = analyticsRefreshRunStamp(store, dependencies.kernelIdentity, catalogGuard);
     base.kernel = Object.freeze({ kernelId: stamp.kernel.kernelId, manifestVersion: stamp.manifestVersion });
-    phase = "connection";
-    if (database.kind === "cloud-sql") connector = dependencies.createConnector?.() ?? new Connector();
-    pool = await (dependencies.createPool ?? defaultCreatePool)(database, { connector });
-    client = await pool.connect();
 
     phase = "lock";
     mainCapture?.checkpoint(PROFILE_WORK_PHASES.lock);
@@ -1600,7 +1679,40 @@ export async function runAnalyticsRefresh({
       // connection closes. The dense-owner parity receipt records the duration.
       await client.query("SET LOCAL idle_in_transaction_session_timeout=0");
       const snapshot = (await client.query("SELECT pg_export_snapshot() AS snapshot"))?.rows?.[0]?.snapshot;
+      // S-BIND: the pin, in this snapshot, is still the catalog the run bound
+      // (the write guard's rule); a moved pin ends the run before any read.
+      await recheckAnalyticsCatalog({ client, schema: parsed.schema, nowMs, guard: catalogGuard, catalogModules });
       const state = await store.readAnalyticsV2RefreshState(client, { schema: parsed.schema });
+      // Recompute reviewed source days in bounded, fairly ordered batches.
+      // The store records attempts and successful completions in the write
+      // transaction, so blocked days remain eligible for a later run.
+      const eventNo = catalog.facts.pinEventNo === null ? null : String(catalog.facts.pinEventNo);
+      let catalogRecomputeDays = null;
+      if (eventNo !== null) {
+        if (typeof store.readAnalyticsV2CatalogRecomputeDays !== "function") {
+          fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
+        }
+        const days = await store.readAnalyticsV2CatalogRecomputeDays(client, {
+          schema: parsed.schema, eventNo, limit: 64,
+        });
+        if (!Array.isArray(days) || days.length > 64 || new Set(days).size !== days.length
+            || days.some((day) => typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(day))) {
+          fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
+        }
+        catalogRecomputeDays = Object.freeze({ eventNo, days: Object.freeze([...days].sort()) });
+      }
+      // Capture exact retained evidence in the same snapshot as computation.
+      // The write transaction locks the sources and rechecks this identity.
+      let catalogReplaySourceSha256;
+      if (catalogRecomputeDays?.days.length) {
+        if (typeof store.readAnalyticsV2CatalogReplaySource !== "function") fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
+        catalogReplaySourceSha256 = await store.readAnalyticsV2CatalogReplaySource(client, {
+          schema: parsed.schema, nowMs, days: catalogRecomputeDays.days,
+        });
+        if (typeof catalogReplaySourceSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(catalogReplaySourceSha256)) {
+          fail("ANALYTICS_V2_REFRESH_OUTPUTS_INCONSISTENT");
+        }
+      }
       // REV-SEED: a production run publishes only above Cloudflare's last
       // revisions, so it refuses before any read or compute without the
       // floor the cutover import loads. R19 (d): a production first run also
@@ -1630,6 +1742,8 @@ export async function runAnalyticsRefresh({
           workers: parsed.workers, memoryBudgetBytes: resources.compute.memoryBudgetBytes,
           modelBlockSize: parsed.modelBlockSize, modelFanOut: parsed.modelFanOut,
           poolBytes: resources.workerPool.poolBytes, loadConcurrency: resources.workerPool.loadConcurrency,
+          // S-BIND: each Worker binds the main thread's catalog before any kernel module evaluates.
+          catalog: catalogBinding.binder.transfer(),
           ...(dependencies.workerUrl === undefined ? {} : { workerUrl: dependencies.workerUrl }) });
       }
       let inputs;
@@ -1642,6 +1756,7 @@ export async function runAnalyticsRefresh({
           schema: parsed.schema,
           nowMs,
           state,
+          catalogDays: catalogRecomputeDays?.days ?? [],
           revisionSeed: parsed.revisionSeed,
           resources,
           checkpoint,
@@ -1706,6 +1821,10 @@ export async function runAnalyticsRefresh({
         timings: { read: readMs + (Number.isFinite(outputs.timings?.read) ? outputs.timings.read : 0) },
         wallClock,
         stamp,
+        // S-PRICE: the catalog this run bound, re-proved by the write guard at commit.
+        catalogGuard,
+        ...(catalogRecomputeDays === null ? {} : { catalogRecomputeDays }),
+        ...(catalogReplaySourceSha256 === undefined ? {} : { catalogReplaySourceSha256 }),
         // N-EXCL: the exclusions this run applied (the store refuses a run without them).
         exclusionsSha256: outputs.exclusionsSha256,
         priceTransitions,
@@ -1727,6 +1846,8 @@ export async function runAnalyticsRefresh({
         refusalsByReason: countBy(outputs.refusals ?? [], (refusal) => refusal.reason),
         published: written.publication.published,
         unchanged: written.publication.unchanged.length,
+        // S-DELTA D-Δ9: how many of the unchanged days kept a head that differed only in its spend stamps.
+        stampOnlyKept: written.publication.stampOnlyKept,
         blocked: written.publication.blocked,
         // E-OWNERSET: counts and days only (never an owner).
         ownerSets: written.publication.ownerSets,

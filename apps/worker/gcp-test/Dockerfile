@@ -13,6 +13,7 @@ COPY apps/worker/cloud-run/postgres-migrations.mjs ./apps/worker/cloud-run/postg
 COPY apps/worker/cloud-run/postgres-runtime-grants.mjs ./apps/worker/cloud-run/postgres-runtime-grants.mjs
 COPY apps/worker/scripts/gcp-test-database.mjs ./apps/worker/scripts/gcp-test-database.mjs
 COPY apps/worker/postgres/migrations ./apps/worker/postgres/migrations
+COPY apps/worker/postgres/catalog-migrations ./apps/worker/postgres/catalog-migrations
 COPY apps/worker/gcp-test/source-content-digest.txt ./SOURCE_CONTENT_DIGEST
 
 ENV NODE_ENV=production

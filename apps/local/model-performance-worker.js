@@ -1,4 +1,5 @@
-import { validModelPerformanceTimeZone } from '../../src/application/index.js';
+import { validModelPerformanceTimeZone, modelPerformanceLabels } from '../../src/application/index.js';
+import { restoreTransportedLocalCatalogContext } from '../../src/local-catalog-context.js';
 import { parentPort, workerData, isMainThread } from 'node:worker_threads';
 import { createHash } from 'node:crypto';
 import { opendir, lstat, mkdir, realpath } from 'node:fs/promises';
@@ -30,13 +31,23 @@ export function modelPerformanceSupplementDirectory({ directory, timingRoot, pla
 const PERFORMANCE_DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const PERFORMANCE_PROVIDER = 'openai_codex';
 
+export function modelPerformanceCatalogDirectory({ directory, timingRoot, platform = process.platform }) {
+  if (platform !== 'win32' || typeof timingRoot !== 'string' || timingRoot.length === 0
+      || typeof directory !== 'string' || directory.length === 0) {
+    return join(directory, 'catalog-local-v1');
+  }
+  return join(dirname(timingRoot), 'inference-timing-catalog-local-v1', basename(directory));
+}
+
 // Separate from accounting: no accounting DB. The worker serves bounded
 // dashboard reads and the independently approved daily performance scheduler;
 // neither path starts before its own caller opts in. Fixed, bounded errors only.
 async function run() {
-  const context = createModelPerformanceContext({ openStore: openTimingStore });
+  const catalogContext = await restoreTransportedLocalCatalogContext(workerData.catalogTransport ?? null);
+  const context = createModelPerformanceContext({ openStore: openTimingStore, catalogContext });
+  const legacyLabels = modelPerformanceLabels();
   const abort = new AbortController();
-  let timer, store, supplement, files = null, cursor = 0, discoveryAt = 0, stopped = false, degraded = false, passFailed = false;
+  let timer, store, supplement, catalogStore, files = null, cursor = 0, discoveryAt = 0, stopped = false, degraded = false, passFailed = false;
   let publishedRevision = null;
   const windows = new Map();
   let windowsChanged = false;
@@ -135,18 +146,40 @@ async function run() {
   }
   let lastPublished = 0, lastCollecting = null;
   function publish(collecting) {
-    let rows, revision, parserIncomplete;
+    let rows, revision, parserIncomplete, primarySources;
     try {
-      const result = readTimingRows(store, { supplement, withRevision: true });
+      const result = readTimingRows(store, { supplement, withRevision: true, includeKey: Boolean(catalogStore) });
       rows = result.rows; revision = result.revision;
+      primarySources = result.sources.filter(source => source.role === 'primary');
       parserIncomplete = result.sources.some(source => source.parserVersion !== context.parserVersion
         || source.replayParserVersion !== 0);
     } catch {
       degraded = true; passFailed = true;
-      const result = readTimingRows(store, { withRevision: true });
+      const result = readTimingRows(store, { withRevision: true, includeKey: Boolean(catalogStore) });
       rows = result.rows; revision = result.revision;
+      primarySources = result.sources;
       parserIncomplete = result.sources.some(source => source.parserVersion !== context.parserVersion
         || source.replayParserVersion !== 0);
+    }
+    if (catalogStore) {
+      try {
+        const local = readTimingRows(catalogStore, { withRevision: true, includeKey: true });
+        // Legacy rows remain the original store's authority. The local-only
+        // store contributes only newly recognised identities.
+        const joined = new Map();
+        for (const { key, ...row } of rows) {
+          if (legacyLabels.has(row.model)) joined.set(key, row);
+        }
+        for (const { key, ...row } of local.rows) {
+          if (row.model !== null && !legacyLabels.has(row.model) && !joined.has(key)) joined.set(key, row);
+        }
+        rows = [...joined.values()];
+        revision = `${revision}|${local.revision}`;
+        const coveredSources = new Set(local.sources.map(source => source.digest));
+        parserIncomplete ||= primarySources.some(source => !coveredSources.has(source.digest))
+          || local.sources.some(source => source.parserVersion !== context.catalogParserVersion
+            || source.replayParserVersion !== 0);
+      } catch { degraded = true; passFailed = true; }
     }
     if (publishedRevision !== null && revision !== publishedRevision) {
       // A completed source grew after its last scan. The store replay has
@@ -161,7 +194,8 @@ async function run() {
       ...['1', '7', '30', 'all'].flatMap(period => ['standard', 'fast', 'ultrafast'].map(speedMode => ({ period, speedMode, timeZone: 'UTC', end: now }))), ...windows.values(),
     ].map(({period, speedMode, timeZone, end, requestKey}) => ({
       ...(requestKey && end !== null ? { requestKey } : {}),
-      ...context.project(rows, { period, speedMode, timeZone, now: end ?? now, rolling: Boolean(requestKey) && end !== null, historyProgress: files === null ? null : {
+      ...context.project(rows, { period, speedMode, timeZone, catalogModels: context.catalogModels,
+        now: end ?? now, rolling: Boolean(requestKey) && end !== null, historyProgress: files === null ? null : {
         checked: Math.min(cursor, files.length), total: files.length,
       } }), updatedAt: new Date(now).toISOString(), collecting, stale: degraded || parserIncomplete,
     })) });
@@ -190,23 +224,33 @@ async function run() {
       }), store.key);
     }
     catch { degraded = true; }
+    if (context.openCatalogLocal) {
+      try {
+        catalogStore = await context.openCatalogLocal(modelPerformanceCatalogDirectory({
+          directory: workerData.directory, timingRoot: workerData.timingRoot,
+        }), store.key);
+      } catch { degraded = true; }
+    }
     await drainPerformanceRequests();
     publish(true);
     while (!stopped) {
       try {
         if (files === null || (cursor >= files.length && Date.now() - discoveryAt >= 60_000)) {
-          files = await discover(); cursor = 0; discoveryAt = Date.now(); passFailed = !supplement;
+          files = await discover(); cursor = 0; discoveryAt = Date.now();
+          passFailed = !supplement || Boolean(context.openCatalogLocal && !catalogStore);
         }
         const started = performance.now(); let bytes = 0;
         while (!stopped && cursor < files.length && bytes < 32 * 1024 ** 2 && performance.now() - started < 750) {
           try {
             let done = true;
-            // Two 2-MiB chunks preserve the original total 4-MiB slice budget.
-            for (const target of [store, supplement].filter(Boolean)) {
+            // Keep total per-source work bounded when a local catalog store
+            // is scanned alongside the two immutable sharing stores.
+            const maxBytes = catalogStore ? Math.floor(4 * 1024 ** 2 / 3) : 2 * 1024 ** 2;
+            for (const target of [store, supplement, catalogStore].filter(Boolean)) {
               try {
-                const result = await ingestTimingFile(target, files[cursor].path, { maxBytes: 2 * 1024 ** 2, signal: abort.signal });
+                const result = await ingestTimingFile(target, files[cursor].path, { maxBytes, signal: abort.signal });
                 bytes += result.bytes;
-                if (result.remaining && !result.unchanged && !(result.partial && result.bytes < 2 * 1024 ** 2)) done = false;
+                if (result.remaining && !result.unchanged && !(result.partial && result.bytes < maxBytes)) done = false;
               } catch (e) {
                 if (stopped) break;
                 bytes += e.attemptedBytes ?? 0; degraded = true; passFailed = true;
@@ -234,6 +278,11 @@ async function run() {
       });
     }
   } catch { parentPort.postMessage({ type: 'unavailable' }); }
-  finally { try { supplement?.close(); } finally { store?.close(); parentPort.close(); } }
+  finally { try { catalogStore?.close(); } finally {
+    try { supplement?.close(); } finally { store?.close(); parentPort.close(); }
+  } }
 }
-if (!isMainThread && workerData?.modelPerformance === true) void run();
+if (!isMainThread && workerData?.modelPerformance === true) void run().catch(() => {
+  parentPort.postMessage({ type: 'unavailable' });
+  parentPort.close();
+});

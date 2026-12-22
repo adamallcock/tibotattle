@@ -13,9 +13,10 @@
  *     job), with its configured runtime role.
  *
  * The policy: the runtime role gets USAGE on the schema (never CREATE), table
- * DML (SELECT, INSERT, UPDATE, DELETE) on every relation, USAGE, SELECT and
- * UPDATE on every sequence, the same through the migrator's default
- * privileges, SELECT only on the migration history, and EXECUTE on exactly
+ * DML (SELECT, INSERT, UPDATE, DELETE) on application relations, USAGE, SELECT
+ * and UPDATE on application sequences, the same through the migrator's default
+ * privileges, SELECT only on migration histories and catalog control tables,
+ * MAINTAIN on the two catalog tables locked by runtime transactions, and EXECUTE on exactly
  * RUNTIME_PRIMARY_FUNCTIONS among the schema's non-PUBLIC routines. Every
  * direct grant to the runtime role on the schema's
  * tables, sequences and routines is reset first, so a re-run converges.
@@ -36,6 +37,18 @@
 import { createHash } from "node:crypto";
 
 export const MIGRATION_HISTORY_TABLE = "_tibotattle_migration_history";
+export const CATALOG_MIGRATION_HISTORY_TABLE = "_tibotattle_catalog_migration_history";
+// These append-only controls are written only by the catalog operator. Runtime
+// needs SELECT and, for two tables, MAINTAIN to take its SHARE locks.
+export const CATALOG_RUNTIME_READONLY_TABLES = Object.freeze([
+  "catalog_manifests", "catalog_cards", "catalog_card_retractions", "catalog_pin_events",
+  "catalog_recompute_days", "catalog_public_disclosures",
+]);
+export const CATALOG_RUNTIME_LOCK_TABLES = Object.freeze(["catalog_manifests", "catalog_pin_events"]);
+const CATALOG_CONTROL_IDENTITIES = Object.freeze({
+  catalog_cards: "card_no",
+  catalog_pin_events: "event_no",
+});
 /**
  * Primary only: the deletion ledger is retired (decisions D2, D4 and D6 of
  * 2026-09-26), so a 'ledger' role is <prefix>ROLE_INVALID before any
@@ -110,13 +123,17 @@ export function restrictedFunctionsMatchPolicy(role, rows) {
  */
 export function runtimeGrantPolicyDigest() {
   return createHash("sha256").update(JSON.stringify({
-    schema: "tibotattle-runtime-grant-policy-v1",
+    schema: "tibotattle-runtime-grant-policy-v3",
     runtimePrimaryFunctions: RUNTIME_PRIMARY_FUNCTIONS.map(functionSignature),
     operatorOnlyPrimaryFunctions: OPERATOR_ONLY_PRIMARY_FUNCTIONS.map(functionSignature),
     schemaPrivileges: ["USAGE"],
     tablePrivileges: ["SELECT", "INSERT", "UPDATE", "DELETE"],
     sequencePrivileges: ["USAGE", "SELECT", "UPDATE"],
+    historyTables: [MIGRATION_HISTORY_TABLE, CATALOG_MIGRATION_HISTORY_TABLE],
     historyPrivileges: ["SELECT"],
+    catalogReadOnlyTables: CATALOG_RUNTIME_READONLY_TABLES,
+    catalogLockTables: CATALOG_RUNTIME_LOCK_TABLES,
+    catalogControlIdentities: CATALOG_CONTROL_IDENTITIES,
   })).digest("hex");
 }
 
@@ -280,10 +297,61 @@ export async function grantAndVerifyRuntimePrivileges(pool, { role, schema: sche
     await client.query(
       `GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA ${schema} TO ${runtimeRole}`,
     );
+    // The catalog operator owns these append-only controls. Discover the
+    // identity sequences by ownership, so a renamed sequence remains closed.
+    const controls = rowsFrom(await client.query(
+      `SELECT rel.relname AS name, rel.relkind AS kind,
+              seq.relname AS sequence_name, seq_ns.nspname AS sequence_schema
+         FROM pg_class rel
+         JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+         LEFT JOIN pg_class seq ON seq.relkind = 'S' AND seq.oid = CASE rel.relname
+           WHEN 'catalog_cards' THEN to_regclass(pg_get_serial_sequence(format('%I.%I', $1::text, rel.relname), 'card_no'))
+           WHEN 'catalog_pin_events' THEN to_regclass(pg_get_serial_sequence(format('%I.%I', $1::text, rel.relname), 'event_no'))
+           ELSE NULL END
+         LEFT JOIN pg_namespace seq_ns ON seq_ns.oid = seq.relnamespace
+        WHERE ns.nspname = $1::text AND rel.relname = ANY($2::text[])
+        ORDER BY rel.relname`, [schemaName, CATALOG_RUNTIME_READONLY_TABLES],
+    ), `${roleCode}_RUNTIME_PRIVILEGES_READ_FAILED`);
+    const controlNames = new Set();
+    const controlSequences = new Set();
+    for (const control of controls) {
+      if (!CATALOG_RUNTIME_READONLY_TABLES.includes(control.name) || control.kind !== "r" || controlNames.has(control.name)) {
+        fail(`${roleCode}_RUNTIME_PRIVILEGES_INVALID`);
+      }
+      controlNames.add(control.name);
+      const identity = Object.hasOwn(CATALOG_CONTROL_IDENTITIES, control.name);
+      if (identity && (control.sequence_schema !== schemaName || typeof control.sequence_name !== "string"
+          || !SCHEMA_PATTERN.test(control.sequence_name) || controlSequences.has(control.sequence_name))) {
+        fail(`${roleCode}_RUNTIME_PRIVILEGES_INVALID`);
+      }
+      if (!identity && (control.sequence_name !== null || control.sequence_schema !== null)) {
+        fail(`${roleCode}_RUNTIME_PRIVILEGES_INVALID`);
+      }
+      const table = `${schema}."${control.name}"`;
+      await client.query(`REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN ON TABLE ${table} FROM ${runtimeRole}`);
+      if (CATALOG_RUNTIME_LOCK_TABLES.includes(control.name)) {
+        await client.query(`GRANT MAINTAIN ON TABLE ${table} TO ${runtimeRole}`);
+      }
+      if (identity) {
+        controlSequences.add(control.sequence_name);
+        await client.query(`REVOKE ALL PRIVILEGES ON SEQUENCE ${schema}."${control.sequence_name}" FROM ${runtimeRole}`);
+      }
+    }
     await client.query(
       `REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
          ON ${schema}.${historyTable} FROM ${runtimeRole}`,
     );
+    const catalogHistory = await client.query("SELECT to_regclass($1)::text AS history", [
+      `${schemaName}.${CATALOG_MIGRATION_HISTORY_TABLE}`,
+    ]);
+    const hasCatalogHistory = catalogHistory.rows[0]?.history != null;
+    if (hasCatalogHistory ? controlNames.size !== CATALOG_RUNTIME_READONLY_TABLES.length : controlNames.size !== 0) {
+      fail(`${roleCode}_RUNTIME_PRIVILEGES_INVALID`);
+    }
+    if (hasCatalogHistory) {
+      await client.query(`REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+         ON ${schema}."${CATALOG_MIGRATION_HISTORY_TABLE}" FROM ${runtimeRole}`);
+    }
     await client.query(
       `ALTER DEFAULT PRIVILEGES IN SCHEMA ${schema}
          REVOKE ALL ON TABLES FROM ${runtimeRole}`,
@@ -323,7 +391,8 @@ export async function grantAndVerifyRuntimePrivileges(pool, { role, schema: sche
             FROM pg_class rel
             JOIN pg_namespace ns ON ns.oid = rel.relnamespace
            WHERE ns.nspname = $2 AND rel.relkind IN ('r', 'p', 'v', 'm', 'f')
-             AND rel.relname <> $4) AS application_tables_dml,
+             AND rel.relname <> $4 AND rel.relname <> $5
+             AND NOT rel.relname = ANY($6::text[])) AS application_tables_dml,
          (SELECT COALESCE(bool_and(
              has_sequence_privilege($1, rel.oid, 'USAGE')
              AND has_sequence_privilege($1, rel.oid, 'SELECT')
@@ -331,11 +400,30 @@ export async function grantAndVerifyRuntimePrivileges(pool, { role, schema: sche
            ), true)
             FROM pg_class rel
             JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-           WHERE ns.nspname = $2 AND rel.relkind = 'S') AS sequences_access,
+           WHERE ns.nspname = $2 AND rel.relkind = 'S'
+             AND NOT rel.relname = ANY($7::text[])) AS sequences_access,
+         (SELECT count(*) = $8::int AND COALESCE(bool_and(
+             rel.relkind = 'r'
+             AND has_table_privilege($1, rel.oid, 'SELECT')
+             AND NOT has_table_privilege($1, rel.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+             AND NOT has_any_column_privilege($1, rel.oid, 'INSERT,UPDATE,REFERENCES')
+             AND has_table_privilege($1, rel.oid, 'MAINTAIN') = (rel.relname = ANY($9::text[]))
+           ), true)
+            FROM pg_class rel JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+           WHERE ns.nspname = $2 AND rel.relname = ANY($6::text[])) AS catalog_controls_readonly,
+         (SELECT count(*) = cardinality($7::text[]) AND COALESCE(bool_and(
+             rel.relkind = 'S' AND NOT has_sequence_privilege($1, rel.oid, 'USAGE,SELECT,UPDATE')
+           ), true)
+            FROM pg_class rel JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+           WHERE ns.nspname = $2 AND rel.relname = ANY($7::text[])) AS catalog_sequences_closed,
          has_table_privilege($1, $3, 'SELECT') AS history_select,
          has_table_privilege($1, $3, 'INSERT') AS history_insert,
          has_table_privilege($1, $3, 'UPDATE') AS history_update,
          has_table_privilege($1, $3, 'DELETE') AS history_delete,
+         (SELECT CASE WHEN to_regclass(format('%I.%I', $2, $5)) IS NULL THEN true ELSE
+            has_table_privilege($1, to_regclass(format('%I.%I', $2, $5)), 'SELECT')
+            AND NOT has_table_privilege($1, to_regclass(format('%I.%I', $2, $5)), 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          END) AS catalog_history_readonly,
          (SELECT count(*) = 4
                  AND array_agg(acl.privilege_type ORDER BY acl.privilege_type)
                    = ARRAY['DELETE', 'INSERT', 'SELECT', 'UPDATE']::text[]
@@ -382,6 +470,11 @@ export async function grantAndVerifyRuntimePrivileges(pool, { role, schema: sche
         schemaName,
         tableRelation,
         MIGRATION_HISTORY_TABLE,
+        CATALOG_MIGRATION_HISTORY_TABLE,
+        CATALOG_RUNTIME_READONLY_TABLES,
+        [...controlSequences],
+        controls.length,
+        CATALOG_RUNTIME_LOCK_TABLES,
       ],
     ), `${roleCode}_RUNTIME_PRIVILEGES_READ_FAILED`);
     const actual = rows[0];
@@ -394,6 +487,9 @@ export async function grantAndVerifyRuntimePrivileges(pool, { role, schema: sche
         || actual?.history_insert !== false
         || actual?.history_update !== false
         || actual?.history_delete !== false
+        || actual?.catalog_history_readonly !== true
+        || actual?.catalog_controls_readonly !== true
+        || actual?.catalog_sequences_closed !== true
         || actual?.default_tables_dml !== true
         || actual?.default_sequences_access !== true
         || actual?.no_global_table_defaults !== true

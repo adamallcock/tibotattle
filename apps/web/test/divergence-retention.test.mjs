@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { LOCAL_COMPANION_SCHEMA_VERSION, normalizeWindowBreakdown } from "../public/data-client.js";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 const html = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
@@ -30,8 +31,84 @@ const snapshot = (generation = "1", planType = "pro", mode = "local") => ({
   } } },
 });
 const result = (model = "gpt-6-astra") => ({
-  status: "available", costUsd: 2, byModel: [{ model, costUsd: 2 }],
+  status: "available", costUsd: 2, events: 1, unpricedEvents: 0,
+  byModel: [{ model, costUsd: 2, events: 1, unpricedEvents: 0 }],
   bySpeed: {}, fastCostUsd: 0, unpricedShare: 0,
+});
+
+test("window prices distinguish unmatched, partial, real zero and absent coverage", async () => {
+  const raw = { status: "available", events: 4, unpricedEvents: 2, costUsd: 2,
+    byModel: [
+      { model: "unmatched", events: 1, unpricedEvents: 1, costUsd: 0 },
+      { model: "mixed", events: 2, unpricedEvents: 1, costUsd: 2 },
+      { model: "zero", events: 1, unpricedEvents: 0, costUsd: 0 },
+      { model: "missing", events: 1, costUsd: 0 },
+      { model: "invalid", events: 1, unpricedEvents: 2, costUsd: 0 },
+    ], bySpeed: { fast: { events: 1, unpricedEvents: 1, costUsd: 0 },
+      standard: { events: 3, unpricedEvents: 1, costUsd: 2 } } };
+  const normalized = normalizeWindowBreakdown({ schemaVersion: "local-companion-v1", breakdown: raw });
+  const breakdown = normalizeWindowBreakdown({ schemaVersion: LOCAL_COMPANION_SCHEMA_VERSION, breakdown: raw });
+  assert.equal(normalized.status, "unavailable");
+  assert.equal(breakdown.status, "available");
+  assert.deepEqual(breakdown.byModel.map(row => row.costUsd), [null, 2, 0, null, null]);
+  assert.equal(breakdown.bySpeed.fast.costUsd, null);
+  const h = harness(); h.render(snapshot(), [period()]); h.toggle().click();
+  h.requests[0].resolve(breakdown); await settle();
+  const text = h.panel().textContent.replace(/\s+/gu, " ");
+  assert.match(text, /unmatched accounting\.pricing\.noMatch accounting\.model\.shareWithheld/);
+  assert.match(text, /mixed accounting\.pricing\.partialAmount 2 accounting\.pricing\.partialAmount 100/);
+  assert.match(text, /zero 0 accounting\.pricing\.partialAmount 0/);
+  assert.match(text, /missing accounting\.model\.shareWithheld accounting\.model\.shareWithheld/);
+  assert.match(text, /invalid accounting\.model\.shareWithheld accounting\.model\.shareWithheld/);
+  assert.match(text, /divergence\.breakdown\.speedRow divergence\.speed\.fast\s+accounting\.pricing\.noMatch/);
+  const zero = normalizeWindowBreakdown({ schemaVersion: LOCAL_COMPANION_SCHEMA_VERSION, breakdown: {
+    status: "available", events: 1, unpricedEvents: 0, costUsd: 0,
+    byModel: [{ model: "zero", events: 1, unpricedEvents: 0, costUsd: 0 }], bySpeed: {},
+  } });
+  const second = harness();
+  second.render(snapshot(), [{ ...period(), contributors: { costUsd: 0, usageEvents: 1,
+    totalTokens: 10, unpricedEvents: 1, unpricedEventShare: 1 } }]);
+  second.toggle().click(); second.requests[0].resolve(zero); await settle();
+  assert.match(second.panel().textContent, /zero 0\s+accounting\.model\.shareWithheld/);
+  assert.match(second.panel().textContent, /divergence\.mix accounting\.pricing\.noMatch/);
+});
+
+test("an event with only some components priced qualifies the amount, share and speeds", async () => {
+  const partial = { events: 1, unpricedEvents: 0, partiallyPricedEvents: 1, costUsd: 2 };
+  const normalize = row => normalizeWindowBreakdown({ schemaVersion: LOCAL_COMPANION_SCHEMA_VERSION,
+    breakdown: { status: "available", ...row,
+      byModel: [{ model: "partial", ...row }], bySpeed: { fast: row, ultrafast: row },
+      fastCostUsd: 2, ultrafastCostUsd: 2,
+    },
+  });
+  const result = normalize(partial);
+  for (const row of [result, result.byModel[0], result.bySpeed.fast, result.bySpeed.ultrafast]) {
+    assert.equal(row.unpricedEvents, 0);
+    assert.equal(row.partiallyPricedEvents, 1);
+    assert.equal(row.unpricedShare, 0);
+  }
+  const h = harness();
+  h.render(snapshot(), [{ ...period(), contributors: { ...partial, totalTokens: 10,
+    usageEvents: 1, unpricedEventShare: 0 } }]);
+  h.toggle().click();
+  h.requests[0].resolve(result); await settle();
+  const text = h.panel().textContent.replace(/\s+/gu, " ");
+  assert.match(text, /divergence\.mix accounting\.pricing\.partialAmount 2/);
+  assert.match(text, /partial accounting\.pricing\.partialAmount 2 accounting\.pricing\.partialAmount 100/);
+  for (const speed of ["fast", "ultrafast"]) {
+    assert.ok(text.includes("divergence.speed." + speed + " accounting.pricing.partialAmount 2"));
+    assert.ok(text.includes("divergence.breakdown." + speed + "Cost accounting.pricing.partialAmount 2"));
+  }
+  for (const count of [1.5, -1, 2, "1", null]) {
+    const invalid = normalize({ ...partial, partiallyPricedEvents: count });
+    for (const row of [invalid, invalid.byModel[0], invalid.bySpeed.fast]) {
+      assert.equal(row.costUsd, null);
+      assert.equal(row.unpricedEvents, null);
+      assert.equal(row.partiallyPricedEvents, null);
+    }
+  }
+  assert.equal(normalize({ ...partial, unpricedEvents: 1 }).costUsd, null);
+  assert.equal(normalize({ ...partial, partiallyPricedEvents: undefined }).partiallyPricedEvents, null);
 });
 
 function harness() {

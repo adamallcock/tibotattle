@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { APP_PRICE_REGISTRY_MANIFEST } from "@app-usagemonitor/accounting";
 import { lstat } from "node:fs/promises";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import {
@@ -25,6 +24,11 @@ import {
 } from "./reporting/index.js";
 import { usageProjection } from "./local-companion-usage-model.js";
 import { createAccountingPricer } from "./replay-safe-accounting-cache.js";
+import {
+  COMPILED_LOCAL_CATALOG_CONTEXT,
+  catalogStoredModelKey,
+  restoreTransportedLocalCatalogContext,
+} from "./local-catalog-context.js";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -91,7 +95,14 @@ export async function prepareWorkUsageCollector({
   intervals = null,
   maximumCells = MAX_WORK_CELLS,
   workUsageMetadataCache = null,
+  // The read catalog: stored-model keys and the pricing fingerprint follow
+  // it. A raw evidence token never becomes a cell key or a listed model.
+  catalog = COMPILED_LOCAL_CATALOG_CONTEXT,
 }) {
+  if (catalog === null || typeof catalog !== "object"
+      || catalog.recognition === null || typeof catalog.recognition !== "object"
+      || catalog.priceRegistry === null || typeof catalog.priceRegistry !== "object")
+    throw new TypeError("catalog must be a local catalog context");
   if (!generation || !["complete", "partial"].includes(generation.status))
     throw workUsageError("work_usage_unavailable");
   if (
@@ -317,6 +328,9 @@ export async function prepareWorkUsageCollector({
       quotaOnlyBySource.get(sourceKey)?.has(row.source_offset);
     const thread = `t-${state.id.slice(-16)}-${Buffer.from(row.session_local).toString("hex")}`;
     const project = atContext(contexts.get(sourceKey), row.source_offset);
+    // The stored id, or the read catalog's id for an unrecognised in-grammar
+    // token it names; never the raw token itself.
+    const modelKey = catalogStoredModelKey(row, catalog.recognition);
     if (!statusOnly) {
       if (!state.threads[thread] && ++threadCount > 25_000)
         throw workUsageError("work_usage_capacity_exceeded");
@@ -348,7 +362,7 @@ export async function prepareWorkUsageCollector({
         thread,
         project?.project,
         project?.worktree,
-        row.model_id,
+        modelKey,
       ]);
       if (!cellKeys.has(key)) {
         if (cellKeys.size >= maximumCells)
@@ -359,7 +373,7 @@ export async function prepareWorkUsageCollector({
         thread,
         project: project?.project,
         worktree: project?.worktree,
-        model: row.model_id,
+        model: modelKey,
         at: row.observed_at_ms,
         components: rowComponents,
         cacheWriteAssumedZero: row.parser_version.includes("cache-write-zero"),
@@ -371,7 +385,7 @@ export async function prepareWorkUsageCollector({
           status: priced?.pricingCoverageStatus ?? "unpriced",
         },
       });
-      bucket.models.add(row.model_id);
+      bucket.models.add(modelKey);
       if (bucket.models.size > 1000)
         throw workUsageError("work_usage_capacity_exceeded");
     }
@@ -441,7 +455,7 @@ export async function prepareWorkUsageCollector({
       pricing: {
         basis: "event_time",
         fingerprint: createHash("sha256")
-          .update(JSON.stringify(APP_PRICE_REGISTRY_MANIFEST))
+          .update(JSON.stringify(catalog.priceRegistry.manifest))
           .digest("hex"),
       },
       metadata: {
@@ -518,7 +532,7 @@ export async function prepareWorkUsageCollector({
           pricing: {
             basis: "event_time",
             fingerprint: createHash("sha256")
-              .update(JSON.stringify(APP_PRICE_REGISTRY_MANIFEST))
+              .update(JSON.stringify(catalog.priceRegistry.manifest))
               .digest("hex"),
           },
           metadata: {
@@ -548,6 +562,8 @@ export async function readLocalWorkUsageSnapshot({
   secretFile = null,
   signal = null,
   workUsageMetadataCache = null,
+  // The read catalog's transport, or null for a compiled-identity catalog.
+  catalog = null,
 } = {}) {
   if (
     !Number.isSafeInteger(fromMs) ||
@@ -564,6 +580,7 @@ export async function readLocalWorkUsageSnapshot({
       return { status: error.code === "ENOENT" ? "missing" : "unavailable" };
     }
   };
+  const catalogContext = await restoreTransportedLocalCatalogContext(catalog);
   return withReadOnlyUnifiedIndex(indexFile, async ({ database, generation }) => {
     if (!generation || !["complete", "partial"].includes(generation.status))
       return { status: "unavailable" };
@@ -577,8 +594,9 @@ export async function readLocalWorkUsageSnapshot({
       nowMs: toMs,
       intervals: [{ id: "custom", fromMs, toMs }],
       workUsageMetadataCache,
+      catalog: catalogContext,
     });
-    const pricer = createAccountingPricer();
+    const pricer = createAccountingPricer({ catalog: catalogContext });
     let count = 0;
     for (const scopeRow of database
       .prepare("SELECT id FROM account_scope ORDER BY id")
@@ -592,7 +610,7 @@ export async function readLocalWorkUsageSnapshot({
         const priced = usageProjection(
           {
             observedAt: new Date(row.observed_at_ms).toISOString(),
-            model: row.model_id,
+            model: row.model_evidence,
             components: components(row),
             totalInputContextTokens: row.total_input_context,
             tierSemantics: {

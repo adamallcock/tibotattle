@@ -67,11 +67,14 @@ function splitUstarPath(path) {
   fail("CLOUD_RUN_ARCHIVE_PATH_TOO_LONG");
 }
 
-function makeTarHeader(path, stat, size) {
+function makeTarHeader(path, size) {
   const { name, prefix } = splitUstarPath(path);
   const header = Buffer.alloc(512);
   writeString(header, name, 0, 100);
-  writeOctal(header, stat.mode & 0o7777, 100, 8);
+  // These allowlisted build inputs are regular, non-executable source files.
+  // Docker copies them as root. The runtime user must be able to read both
+  // SQL histories and the static assets even after a private checkout.
+  writeOctal(header, 0o644, 100, 8);
   writeOctal(header, 0, 108, 8);
   writeOctal(header, 0, 116, 8);
   writeOctal(header, size, 124, 12);
@@ -143,7 +146,7 @@ async function createTar(contextRoot) {
       sourceHash.update(Buffer.from([0]));
       sourceHash.update(bytes);
     }
-    blocks.push(makeTarHeader(member, file.stat, bytes.length));
+    blocks.push(makeTarHeader(member, bytes.length));
     blocks.push(bytes);
     const padding = (512 - (bytes.length % 512)) % 512;
     if (padding > 0) blocks.push(Buffer.alloc(padding));

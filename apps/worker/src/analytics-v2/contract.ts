@@ -75,8 +75,23 @@ export const ANALYTICS_V2_TABLES = Object.freeze({
   kernelCards: "analytics_v2_kernel_cards",
   priceBases: "analytics_v2_price_bases",
   ownerDayPrice: "analytics_v2_owner_day_price",
+  // Frozen: written only by kernels up to 15 (K-PERCARD v1); S-PRICE's
+  // identity family below replaces them for every later writer.
   kernelTransitions: "analytics_v2_kernel_transitions",
   transitionStale: "analytics_v2_transition_stale",
+  // S-PRICE (primary migration 0079_analytics_v2_manifest_prices): price
+  // identities keyed by (kernel_id, manifest_version). A kernel bound to a
+  // catalog manifest (version >= 2) and its cards, and the identity
+  // transitions with the refresh runs they proved and their stale owner-days.
+  manifestPrices: "analytics_v2_manifest_prices",
+  manifestCards: "analytics_v2_manifest_cards",
+  priceTransitions: "analytics_v2_price_transitions",
+  priceTransitionRuns: "analytics_v2_price_transition_runs",
+  priceTransitionStale: "analytics_v2_price_transition_stale",
+  // S-DELTA (primary migration 0081_analytics_v2_catalog_delta): the model
+  // catalog each identity a K_B or later image writes bound (its catalog
+  // version, catalog core, catalog delta and derivation version).
+  priceIdentityCatalogs: "analytics_v2_price_identity_catalogs",
   // E-OWNERSET (staged migration analytics_v2_owner_sets): each published
   // day's saved owner set S(d), its members' versioned contributions, and the
   // frozen-window bootstrap receipt (owner-set-contract below).
@@ -141,6 +156,23 @@ export const ANALYTICS_V2_COLUMNS = Object.freeze({
     "cards_removed", "cards_changed", "owner_days", "events", "stale_owner_days", "proof_run", "recorded_at",
   ] as const),
   transitionStale: Object.freeze(["transition_id", "owner_digest", "day", "cause"] as const),
+  manifestPrices: Object.freeze([
+    "kernel_id", "manifest_version", "manifest_digest", "registry_sha256", "registry_version", "cards_sha256",
+    "cards", "projection_version", "catalog_delta", "registered_at",
+  ] as const),
+  manifestCards: Object.freeze(["kernel_id", "manifest_version", "card_ref", "card_id"] as const),
+  priceTransitions: Object.freeze([
+    "transition_id", "from_kernel", "from_manifest", "to_kernel", "to_manifest", "compute_equal", "proof_holds",
+    "compatible", "cards_added", "cards_removed", "cards_changed", "owner_days", "events", "stale_owner_days",
+    "proof_method", "pricing_class_id", "sample_divisor", "repriced_owner_days", "repriced_events", "proof_run",
+    "recorded_at",
+  ] as const),
+  priceTransitionRuns: Object.freeze(["transition_id", "run_id", "to_kernel", "to_manifest", "owner_days"] as const),
+  priceTransitionStale: Object.freeze(["transition_id", "owner_digest", "day", "cause"] as const),
+  priceIdentityCatalogs: Object.freeze([
+    "kernel_id", "manifest_version", "catalog_delta", "catalog_version", "catalog_core_sha256", "derivation_version",
+    "registered_at",
+  ] as const),
   dailyOwnerSets: Object.freeze([
     "day", "owner_digest", "first_revision", "provenance", "run_id", "kernel_id", "manifest_version",
   ] as const),
@@ -177,6 +209,12 @@ export const ANALYTICS_V2_PRIMARY_KEYS = Object.freeze({
   ownerDayPrice: Object.freeze(["owner_digest", "day"] as const),
   kernelTransitions: Object.freeze(["transition_id"] as const),
   transitionStale: Object.freeze(["transition_id", "owner_digest", "day"] as const),
+  manifestPrices: Object.freeze(["kernel_id", "manifest_version"] as const),
+  manifestCards: Object.freeze(["kernel_id", "manifest_version", "card_ref"] as const),
+  priceTransitions: Object.freeze(["transition_id"] as const),
+  priceTransitionRuns: Object.freeze(["transition_id", "run_id"] as const),
+  priceTransitionStale: Object.freeze(["transition_id", "owner_digest", "day"] as const),
+  priceIdentityCatalogs: Object.freeze(["kernel_id", "manifest_version"] as const),
   dailyOwnerSets: Object.freeze(["day", "owner_digest"] as const),
   dailyContributions: Object.freeze(["day", "owner_digest", "version"] as const),
   contributionPriceInputs: Object.freeze(["day", "owner_digest", "version"] as const),
@@ -196,15 +234,19 @@ export const ANALYTICS_V2_PRIMARY_KEYS = Object.freeze({
  * then republishes the affected days over the smaller set (owner decision
  * round 7). K-PERCARD's price tables hold owners too: an owner-day's price
  * row leaves with its owner-day (ON DELETE CASCADE) and is listed before it,
- * and the append-only stale set is removed by the exact statements the
- * price-cards migration records for the purge. The online-erasure absence
- * gate fails when a running service module names that setting or deletes
- * from a saved-set table. A spec compares this list with the migrated
+ * and the append-only stale sets are removed by the exact statements their
+ * migrations record for the purge: for S-PRICE's identity family, 0079's
+ * header records the three statements (as schema owner, in the purge's one
+ * transaction: disable the stale table's append-only row trigger, remove the
+ * owner's rows, enable it again). No other 0079 table holds an owner. The
+ * online-erasure absence gate fails when a running service module names that
+ * setting or deletes from a saved-set table. A spec compares this list with the migrated
  * catalog: an analytics_v2 table with an owner_digest column that is not
  * listed fails it.
  */
 export const ANALYTICS_V2_OWNER_SCOPED_TABLES = Object.freeze([
   "transitionStale",
+  "priceTransitionStale",
   "ownerDayPrice",
   "ownerDay",
   "cacheBands",
@@ -596,7 +638,14 @@ export interface AnalyticsV2PublishedDailyRow {
 /** Per-run publication outcome, recorded in analytics_v2_runs.publication. */
 export interface AnalyticsV2PublicationSummary {
   readonly published: readonly AnalyticsV2Day[];
+  /** Candidate days whose head this run left untouched (stamp-only kept days included). */
   readonly unchanged: readonly AnalyticsV2Day[];
+  /**
+   * How many of `unchanged` differ from their head only in the two spend
+   * identity stamps and kept it (S-DELTA D-Δ9, B-5 reading (i)): no revision,
+   * no owner-set or contribution write for the day.
+   */
+  readonly stampOnlyKept: number;
   /** Days with a conflict row or an unprepared eligible owner; each keeps its prior revision. */
   readonly blocked: readonly AnalyticsV2Day[];
   /** What the published days recorded in their owner sets (E-OWNERSET). */

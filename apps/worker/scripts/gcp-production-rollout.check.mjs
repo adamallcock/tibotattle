@@ -81,13 +81,14 @@ const TARGET = Object.freeze({
   region: "us-east1",
   service: "tibotattle-origin",
   migrationJob: "tibotattle-production-migrate",
-  jobNames: Object.freeze(["tibotattle-production-migrate", "tibotattle-analytics-refresh", "tibotattle-maintenance"]),
+  jobNames: Object.freeze(["tibotattle-production-migrate", "tibotattle-analytics-refresh", "tibotattle-maintenance", "tibotattle-catalog-operator"]),
   primaryInstance: "tibotattle-primary",
   imageRepository: `us-east1-docker.pkg.dev/${PROJECT}/tibotattle/origin`,
   builderServiceAccount: `tibotattle-builder@${PROJECT}.iam.gserviceaccount.com`,
   verifierServiceAccount: `tibotattle-verifier@${PROJECT}.iam.gserviceaccount.com`,
   originAudience: ORIGIN_AUDIENCE,
   maintenanceJob: "tibotattle-maintenance",
+  catalogOperatorJob: "tibotattle-catalog-operator",
 });
 // Backup creation admits only the configured shared-project staging primary.
 // Every provider and lock interaction in this fixture remains fake.
@@ -103,13 +104,14 @@ const STAGING_TARGET = Object.freeze({
   service: "tibotattle-staging-origin",
   migrationJob: "tibotattle-staging-migrate",
   jobNames: Object.freeze(["tibotattle-staging-migrate", "tibotattle-staging-analytics",
-    "tibotattle-staging-maintenance"]),
+    "tibotattle-staging-maintenance", "tibotattle-staging-catalog-operator"]),
   primaryInstance: "tibotattle-staging-primary",
   imageRepository: `us-east1-docker.pkg.dev/${STAGING_PROJECT}/tibotattle-staging/origin`,
   builderServiceAccount: `tibotattle-staging-builder@${STAGING_PROJECT}.iam.gserviceaccount.com`,
   verifierServiceAccount: `tibotattle-staging-verifier@${STAGING_PROJECT}.iam.gserviceaccount.com`,
   originAudience: ORIGIN_AUDIENCE,
   maintenanceJob: "tibotattle-staging-maintenance",
+  catalogOperatorJob: "tibotattle-staging-catalog-operator",
 });
 // A target whose environment could not have the maintenance Job
 // (JOB_ENVIRONMENT_UNAVAILABLE; none today): neither jobNames nor
@@ -135,10 +137,10 @@ const residueFree = Object.freeze(MIGRATIONS.slice(0, MIGRATIONS.indexOf(RESIDUE
 
 const isCode = (code) => (error) => error?.code === code;
 
-/** The 'tibotattle-gcp-migration-v1' receipt the Job would log for this rollout. */
+/** The 'tibotattle-gcp-migration-v2' receipt the Job would log for this rollout. */
 function jobReceipt(overrides = {}, target = TARGET) {
   const body = {
-    schema: "tibotattle-gcp-migration-v1",
+    schema: "tibotattle-gcp-migration-v2",
     status: "ok",
     environment: target.environment,
     job: target.migrationJob,
@@ -157,6 +159,10 @@ function jobReceipt(overrides = {}, target = TARGET) {
       historySha256: "e".repeat(64),
       contractReviewed: 23,
       simpResidue: RESIDUE.name,
+    },
+    catalogMigrations: {
+      count: 1, latest: { version: 1, name: "0001_synthetic_catalog.sql", sha256: "a".repeat(64) },
+      historySha256: "b".repeat(64), contractReviewed: 0,
     },
     roles: { migrator: `tibotattle-migrator@${target.project}.iam`, runtime: `tibotattle-runtime@${target.project}.iam` },
     runtimeGrants: {
@@ -533,6 +539,10 @@ test("the target is closed and never a test, rehearsal or other-plane resource",
     [{ originAudience: "" }, "ROLLOUT_TARGET_INVALID"],
     [{ originAudience: undefined }, "ROLLOUT_TARGET_INVALID"],
     // The maintenance Job is null or one of the rolled jobs, never the migration Job.
+    [{ catalogOperatorJob: undefined }, "ROLLOUT_TARGET_INVALID"],
+    [{ catalogOperatorJob: TARGET.migrationJob }, "ROLLOUT_TARGET_INVALID"],
+    [{ catalogOperatorJob: TARGET.maintenanceJob }, "ROLLOUT_TARGET_INVALID"],
+    [{ catalogOperatorJob: "tibotattle-missing" }, "ROLLOUT_TARGET_INVALID"],
     [{ maintenanceJob: undefined }, "ROLLOUT_TARGET_INVALID"],
     [{ maintenanceJob: "tibotattle-other-maintenance" }, "ROLLOUT_TARGET_INVALID"],
     [{ maintenanceJob: TARGET.migrationJob }, "ROLLOUT_TARGET_INVALID"],
@@ -818,6 +828,90 @@ test("an unreadable live service commit is refused, never replaced by --commit",
   }
 });
 
+test("migration receipt waits only for an empty log and never repeats a write", async (t) => {
+  const paths = await workspace(t);
+  const estate = fakeEstate();
+  const lock = fakeLock();
+  let reads = 0;
+  const delays = [];
+  const run = (argv) => {
+    const result = estate.run(argv);
+    if (argv.slice(0, 3).join(" ") === "gcloud logging read" && reads++ === 0) {
+      return { status: 0, stdout: "[]" };
+    }
+    return result;
+  };
+  await runRollout(executeMigrate(paths), dependencies(estate, lock, {
+    run, delay: async (ms) => { delays.push(ms); },
+  }));
+  assert.equal(reads, 2);
+  assert.deepEqual(delays, [10_000]);
+  assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud run jobs execute").length, 1);
+  assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud sql backups create").length, 1);
+  assert.deepEqual(lock.events.slice(-3), ["assert", "assert", "release"]);
+});
+
+test("migration receipt polling refuses invalid, foreign, duplicate and failed log responses", async (t) => {
+  const receipt = jobReceipt();
+  const entry = { jsonPayload: receipt, labels: { "run.googleapis.com/execution_name": `${TARGET.migrationJob}-x7k2p` } };
+  const foreign = { ...entry, labels: { "run.googleapis.com/execution_name": "other-x7k2p" } };
+  for (const response of [
+    { status: 0, stdout: JSON.stringify([entry, entry]) },
+    { status: 0, stdout: JSON.stringify([foreign]) },
+    { status: 0, stdout: JSON.stringify([entry, foreign]) },
+    { status: 0, stdout: "{}" },
+    { status: 0, stdout: "invalid" },
+    { status: 1, stdout: "[]" },
+    { status: 0, stdout: JSON.stringify([{ ...entry, jsonPayload: { ...receipt, digest: "0".repeat(64) } }]) },
+  ]) {
+    const paths = await workspace(t);
+    const estate = fakeEstate();
+    let reads = 0;
+    const run = (argv) => {
+      const result = estate.run(argv);
+      if (argv.slice(0, 3).join(" ") === "gcloud logging read") { reads += 1; return response; }
+      return result;
+    };
+    await assert.rejects(runRollout(executeMigrate(paths), dependencies(estate, fakeLock(), {
+      run, delay: async () => assert.fail("nonempty or invalid responses cannot be retried"),
+    })));
+    assert.equal(reads, 1);
+    await assert.rejects(stat(paths.migrateReceipt));
+  }
+});
+
+test("migration receipt polling expires and stops when the lock is lost", async (t) => {
+  for (const lost of [false, true]) {
+    const paths = await workspace(t);
+    const estate = fakeEstate();
+    const lock = fakeLock();
+    let reads = 0;
+    let delays = 0;
+    const run = (argv) => {
+      const result = estate.run(argv);
+      if (argv.slice(0, 3).join(" ") === "gcloud logging read") { reads += 1; return { status: 0, stdout: "[]" }; }
+      return result;
+    };
+    const factory = (options) => {
+      const instance = lock.factory(options);
+      const check = instance.assertOwned;
+      instance.assertOwned = (owner) => {
+        if (lost && delays > 0) throw new Error("lock lost");
+        check(owner);
+      };
+      return instance;
+    };
+    await assert.rejects(runRollout(executeMigrate(paths), dependencies(estate, lock, {
+      run, lockFactory: factory, delay: async () => { delays += 1; },
+    })), lost ? /lock lost/u : isCode("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE"));
+    assert.equal(reads, lost ? 1 : 10);
+    assert.equal(delays, lost ? 1 : 9);
+    assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud run jobs execute").length, 1);
+    assert.equal(lock.events.at(-1), "release");
+    await assert.rejects(stat(paths.migrateReceipt));
+  }
+});
+
 test("migrate releases the lock on every failure after acquiring it, and runs nothing past the failure", async (t) => {
   const paths = await workspace(t);
   const enabled = [trigger(TARGET.jobNames[1], "ENABLED")];
@@ -956,6 +1050,12 @@ test("roll moves the service and every manifest job to one digest and commit, re
     assert.deepEqual(receipt.pausedTriggers, [`${TARGET.jobNames[1]}-trigger`]);
     assert.equal(receipt.secondsSinceMigrate, 120);
     assert.equal(imageReference(TARGET, DIGEST), IMAGE);
+    const operator = TARGET.jobNames.find((name) => name.endsWith("-catalog-operator"));
+    assert.ok(operator);
+    assert.ok(estate.calls.some((argv) => argv.join(" ") === ROLLOUT_ARGV.executionsList(TARGET, operator).join(" ")));
+    assert.ok(estate.calls.some((argv) => argv.join(" ") === ROLLOUT_ARGV.jobDescribe(TARGET, operator).join(" ")));
+    assert.equal(estate.calls.some((argv) => argv[3] === "execute" && argv[4] === operator), false,
+      "a rollout never runs the manual catalog operator");
     assert.equal(estate.calls.some((argv) => argv.includes("delete")), false, "no deletes");
   });
 
@@ -1498,6 +1598,10 @@ test("an incomplete committed desired state fails every verb closed, a complete 
   const staging = await loadRolloutTargetFromInfraManifest("staging");
   assert.deepEqual(validateRolloutTarget(staging, "staging"), staging);
   assert.match(staging.verifierServiceAccount, /^tibotattle-staging-verifier@/u);
+  for (const target of [production, staging]) {
+    assert.ok(target.jobNames.includes(target.catalogOperatorJob));
+    assert.match(target.catalogOperatorJob, /-catalog-operator$/u);
+  }
   const dryRun = await runRollout(["preflight", "--environment=staging", `--commit=${COMMIT}`,
     "--backup-audit=/synthetic/audit.json"], { run: () => assert.fail("never"), fetch: () => assert.fail("never") });
   assert.equal(dryRun.status, "dry-run");
@@ -1530,6 +1634,17 @@ test("preflight executes read-only: clean tree, infrastructure readback, a fresh
       executions: (job) => [{ metadata: { name: `${job}-live1` }, status: {} }] }), fakeLock()));
     assert.equal(busy.scheduledJobs.quiescent, false);
     assert.deepEqual(busy.scheduledJobs.running.map(({ job }) => job), TARGET.jobNames);
+    const operator = TARGET.jobNames.find((name) => name.endsWith("-catalog-operator"));
+    const operatorBusy = await runRollout(argv, dependencies(fakeEstate({
+      executions: (job) => job === operator ? [{ metadata: { name: job + "-live1" }, status: {} }] : [],
+    }), fakeLock()));
+    for (const state of ["PAUSED", "ENABLED"]) {
+      await assert.rejects(runRollout(argv, dependencies(fakeEstate({
+        schedulers: [trigger(operator, state)],
+      }), fakeLock())), isCode("ROLLOUT_CATALOG_OPERATOR_SCHEDULED"));
+    }
+    assert.equal(operatorBusy.scheduledJobs.quiescent, false);
+    assert.deepEqual(operatorBusy.scheduledJobs.running, [{ job: operator, executions: 1 }]);
   });
 
 // ---------------------------------------------------------------------------

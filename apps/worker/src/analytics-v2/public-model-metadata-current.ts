@@ -32,10 +32,13 @@ const LAW_MODEL = ["gpt-6.2-astra-law", "astra"] as const;
 export function buildCurrentPublicModelMetadata(
   publishedDays: readonly PublicAllowanceBreakdownDay[] = [],
 ): readonly PublicModelMetadataEntry[] {
+  return compiledRosterFor(new Set(publishedDays.flatMap(({ models }) => models.map(([id]) => id))));
+}
+
+function compiledRosterFor(present: ReadonlySet<string>): readonly PublicModelMetadataEntry[] {
   if (String(ADMIN_MODEL_HISTORY_CATALOG_VERSION) !== CURRENT_PUBLIC_MODEL_METADATA_CATALOG_VERSION) {
     throw new CurrentPublicModelMetadataError();
   }
-  const present = new Set(publishedDays.flatMap(({ models }) => models.map(([id]) => id)));
   const models = [
     ...(present.has(ASTRA_63_MODEL[0]) ? [ASTRA_63_MODEL] : []),
     ...CURRENT_PUBLIC_MODELS,
@@ -53,11 +56,42 @@ export function buildCurrentPublicModelMetadata(
   return Object.freeze(entries);
 }
 
-/** Only a validated current (v1.5) or retained Pro 10x (v1.4) projection
- * receives current presentation. The retained v1.3 object, an absent
- * projection, and every value stay unchanged. */
-export function withCurrentPublicModelMetadata(graph: ReturnType<typeof projectPublicAllowanceGraphForGcp>) {
+/** The compiled current roster, or null when the compiled catalog drifted
+ * from the one it was reviewed against (CurrentPublicModelMetadataError). Any
+ * other failure still throws. */
+export function compiledCurrentPublicModelMetadataOrNull(): readonly PublicModelMetadataEntry[] | null {
+  try {
+    return compiledRosterFor(new Set([ASTRA_63_MODEL[0], LAW_MODEL[0]]));
+  } catch (error) {
+    if (error instanceof CurrentPublicModelMetadataError) return null;
+    throw error;
+  }
+}
+
+/** The compiled reader retains the published tuples, including historical
+ * fits that have no chart. A signed preview supplies its own display roster
+ * and eligible tuple IDs. Missing display authority withholds the graph.
+ * Retained v1.3 and absent projections stay untouched. */
+export function withCurrentPublicModelMetadata(graph: ReturnType<typeof projectPublicAllowanceGraphForGcp>,
+  roster?: readonly PublicModelMetadataEntry[] | null, tupleModelIds?: readonly string[]) {
   if (graph === null || (graph.breakdowns.schemaVersion !== PUBLIC_ALLOWANCE_BREAKDOWNS_V14_SCHEMA_VERSION
     && graph.breakdowns.schemaVersion !== PUBLIC_ALLOWANCE_BREAKDOWNS_V15_SCHEMA_VERSION)) return graph;
-  return { breakdowns: { ...graph.breakdowns, modelConfig: buildCurrentPublicModelMetadata(graph.breakdowns.days) } };
+  if (roster === null) return null;
+  if (roster === undefined) {
+    try {
+      const modelConfig = buildCurrentPublicModelMetadata(graph.breakdowns.days);
+      return { breakdowns: { ...graph.breakdowns, modelConfig } };
+    } catch (error) {
+      if (error instanceof CurrentPublicModelMetadataError) return null;
+      throw error;
+    }
+  }
+  if (!isPublicModelMetadataBlock(roster)) throw new CurrentPublicModelMetadataError();
+  // Display pins select charts. Older priced models such as GPT-5.5 are
+  // still valid on the wire, while an unpriced model cannot have a fit.
+  const eligible = new Set(tupleModelIds ?? roster.map(({ id }) => id));
+  const days = graph.breakdowns.days.map((day) => ({
+    ...day, models: day.models.filter(([id]) => eligible.has(id)),
+  }));
+  return { breakdowns: { ...graph.breakdowns, days, modelConfig: roster } };
 }

@@ -267,3 +267,75 @@ test("slow snapshot writes coalesce repeated refreshes and publish the latest fi
   assert.equal(writes, 2);
   assert.equal((await context.read(query)).cells[0].tokens, 20);
 });
+
+test("catalog changes expire old reports and isolate durable figures across restart", async t => {
+  const { store, options } = await fixture(t);
+  await store.write(query, result(20)); // Legacy compiled catalog record.
+  let identity = "compiled:synthetic";
+  let tokens = 20;
+  const service = createWorkUsageService({ clock: () => now, catalogIdentity: () => identity,
+    snapshotStore: store, build: async () => result(tokens) });
+  t.after(() => service.close());
+  const original = await completed(service, query);
+  identity = "manifest:3:synthetic";
+  tokens = 40;
+  await assert.rejects(service.query({ ...query, snapshotId: original.snapshotId }),
+    { code: "work_usage_snapshot_expired" });
+  const changed = await completed(service, query);
+  assert.equal(changed.totals.tokens, 40);
+  await service.close();
+  const restarted = createWorkUsageSnapshotStore(options);
+  assert.equal((await restarted.read(query)).cells[0].tokens, 20);
+  assert.equal((await restarted.read({ ...query, catalogIdentity: identity })).cells[0].tokens, 40);
+  assert.equal(await restarted.read({ ...query, catalogIdentity: "manifest:4:other" }), null);
+});
+
+test("a late build and a pending durable read cannot publish under a changed catalog", async t => {
+  let identity = "manifest:3:old";
+  const builds = [];
+  const writes = [];
+  const service = createWorkUsageService({ clock: () => now, catalogIdentity: () => identity,
+    snapshotStore: { read: async () => null, write: async (...args) => writes.push(args) },
+    build: (_, controls) => {
+      return new Promise(resolve => { builds.push({ signal: controls.signal, finish: resolve }); });
+    } });
+  t.after(() => service.close());
+  const pending = await service.query(query);
+  await new Promise(resolve => setImmediate(resolve));
+  identity = "manifest:4:new";
+  const replacement = await service.query(query);
+  assert.equal(builds[0].signal.aborted, true);
+  builds[0].finish(result(99));
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(service.query({ ...query, snapshotId: pending.snapshotId }),
+    { code: "work_usage_snapshot_expired" });
+  assert.equal(replacement.status, "preparing");
+  assert.deepEqual(writes, []);
+
+  let releaseRead;
+  const reading = createWorkUsageService({ clock: () => now, catalogIdentity: () => identity,
+    snapshotStore: { read: () => new Promise(resolve => { releaseRead = resolve; }) },
+    build: () => assert.fail("a stale read must not start a build") });
+  t.after(() => reading.close());
+  const request = reading.query(query);
+  identity = "manifest:5:newer";
+  releaseRead(result(20));
+  await assert.rejects(request, { code: "work_usage_snapshot_changed" });
+});
+
+test("catalog changes during enrichment cannot return old figures under the new catalog", async t => {
+  let identity = "manifest:3:old";
+  let release, started;
+  const enriching = new Promise(resolve => { started = resolve; });
+  const service = createWorkUsageService({ clock: () => now, catalogIdentity: () => identity,
+    build: async () => result(),
+    enrich: () => { started(); return new Promise(resolve => { release = resolve; }); } });
+  t.after(() => service.close());
+  const pending = await service.query(query);
+  await new Promise(resolve => setImmediate(resolve));
+  const reading = service.query({ ...query, snapshotId: pending.snapshotId });
+  await enriching;
+  identity = "manifest:4:new";
+  release({});
+  await assert.rejects(reading, { code: "work_usage_snapshot_changed" });
+});

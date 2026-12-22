@@ -25,11 +25,15 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import pg from "pg";
 import { createServer } from "vite";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { defaultAnalyticsV2FixtureStamps, postgresTestEndpoint } from "./staged-migrations-harness.mjs";
 import { createOriginRouteModuleRegistry, defineOriginRouteModule } from "../cloud-run/origin-route-modules.mjs";
 import { VENDORED_PACKAGE_ENTRIES, usesVendoredPackages } from "../vitest.analytics-v2.config.mjs";
 import { dayMs, quota, syntheticOwner } from "../analytics-v2-test/fixtures/synthetic-occurrences.mjs";
+import {
+  CATALOG_GOLDEN_KEY_ID, CATALOG_GOLDEN_KEY_SEED_TEXT, catalogGoldenKey,
+} from "../scripts/catalog-golden-vectors.mjs";
+import { catalogE2eSequence, catalogTestRouteKeys, CATALOG_E2E_MODEL } from "../scripts/catalog-e2e-fixtures.mjs";
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const A3_MIGRATION = "0059_analytics_v2.sql";
@@ -66,8 +70,8 @@ let quotedSchema;
 let ddl;
 let runId;
 
-async function loadModules() {
-  vite = await createServer({
+function createRouteServer(plugins = []) {
+  return createServer({
     root: WORKER_ROOT,
     configFile: false,
     server: { middlewareMode: true },
@@ -84,11 +88,15 @@ async function loadModules() {
         const entry = VENDORED_PACKAGE_ENTRIES[source];
         return entry && usesVendoredPackages(importer) ? entry : null;
       },
-    }],
+    }, ...plugins],
     // jsonc-parser publishes UMD as `main`; take its ESM build as esbuild does.
     resolve: { mainFields: ["module", "main"] },
     ssr: { noExternal: ["jsonc-parser", ...Object.keys(VENDORED_PACKAGE_ENTRIES)] },
   });
+}
+
+async function loadModules() {
+  vite = await createRouteServer();
   return {
     route: await vite.ssrLoadModule("/src/analytics-v2/community-daily-route.ts"),
     v13: await vite.ssrLoadModule("/src/analytics-v2/public-allowance-breakdowns-v13.ts"),
@@ -122,7 +130,7 @@ async function createSchema() {
   schema = `a4_cdr_${randomBytes(6).toString("hex")}`;
   quotedSchema = `"${schema}"`;
   await pool.query(`CREATE SCHEMA ${quotedSchema}`);
-  const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
+  const applied = await applyCurrentPostgresMigrations({ role: "primary", schema, pool });
   await defaultAnalyticsV2FixtureStamps(pool, schema);
   assert.equal(applied.migrations.at(-1)?.name, PRIMARY_TAIL, "the promoted chain ends at the promoted tail");
   assert.equal(applied.migrations.filter(({ name }) => name === A3_MIGRATION).length, 1,
@@ -211,7 +219,7 @@ function dailyPayload({ day, revision, releasedAt, usageEvents, spendBlock }) {
       inputCacheWriteTokens: 0, outputTextTokens: 50, outputReasoningTokens: 25, outputCombinedTokens: 75,
     },
     cellsTruncated: false,
-    cells: [{ provider: "openai", modelId: "gpt-6-sol", usageEvents,
+    cells: [{ provider: "openai_codex", modelId: "gpt-6-sol", usageEvents,
       inputUncachedTokens: 100, inputCacheReadTokens: 900, inputCacheWriteTokens: 0,
       outputTextTokens: 50, outputReasoningTokens: 25, outputCombinedTokens: 75 }],
     capacityByPlanType: { pro: { capacityUsd: 1_200, participantCount: 1 } },
@@ -310,6 +318,10 @@ function currentPreview() {
 
 const ZERO = { reuse: 0, match: 0, ties: 0, exIns: 0, exCtx: 0 };
 const SYNTHETIC_ADJACENCIES = [9, 8, 7, 6, 5, 4, 4, 2, 1];
+// Public cache rankings admit reviewed names only. Synthetic counters use
+// these reviewed IDs, ordered to exercise the tie at the eight-model cut.
+const SYNTHETIC_MODELS = ["gpt-4-turbo-2024-04-09", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano",
+  "gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-mini", "gpt-5", "gpt-5-mini"];
 
 /** owner, day, model, effort, band, counters. */
 function cacheRows() {
@@ -344,7 +356,7 @@ function cacheRows() {
   // Nine more models in the all-time window exercise the production limit of
   // 8; models 06 and 07 tie at the cut and the name decides.
   SYNTHETIC_ADJACENCIES.forEach((adj, index) => {
-    rows.push([OWNER_A, "2026-06-01", `synthetic-model-0${index + 1}`, "high", "two_to_six_hours",
+    rows.push([OWNER_A, "2026-06-01", SYNTHETIC_MODELS[index], "high", "two_to_six_hours",
       { adj, ...ZERO, sess: 1 }]);
   });
   return rows;
@@ -455,7 +467,7 @@ const H6_24 = { adj: 2, reuse: 1, match: 1, ties: 0, exIns: 0, exCtx: 0, sess: 2
 const OVER_24H = { adj: 2, reuse: 0, match: 0, ties: 0, exIns: 3, exCtx: 1, sess: 1, contributors: 1, top: 2 };
 const synthetic = (number) => {
   const adj = SYNTHETIC_ADJACENCIES[number - 1];
-  return { model: `synthetic-model-0${number}`,
+  return { model: SYNTHETIC_MODELS[number - 1],
     bands: curve({ two_to_six_hours: { adj, ...ZERO, sess: 1, contributors: 1, top: adj } }) };
 };
 
@@ -1210,4 +1222,203 @@ test("completed repricing equivalence restores only spend stamps; source/exclusi
   assert.equal("apiEquivalentSpend" in (await served()).payload, false, "current exclusion digest differs");
   await assert.rejects(pool.query(`DELETE FROM ${q("community_aggregate_exclusions")} WHERE exclusion_id=$1`,
     ["synthetic-route-reprice-exclusion"]), (error) => error?.code === "P1005");
+});
+
+test("a signed new primary model is fitted only after its catalog is selected", { skip }, async (t) => {
+  const isolated = `a4_signed_fit_${randomBytes(6).toString("hex")}`;
+  const table = (name) => {
+    assert.match(name, /^[a-z_][a-z0-9_]*$/u);
+    return `"${isolated}"."${name}"`;
+  };
+  const nowMs = Date.parse("2026-12-21T12:00:00.000Z");
+  const generatedAt = new Date(nowMs).toISOString();
+  const day = "2026-12-20";
+  const manifest = (version) => JSON.parse(readFileSync(resolve(WORKER_ROOT,
+    `../../config/catalog/published/manifest-${String(version).padStart(4, "0")}.payload.json`), "utf8"));
+  const second = manifest(2), third = manifest(3);
+  const contract = await vite.ssrLoadModule("/src/catalog-manifest.ts");
+  const store = await vite.ssrLoadModule("/src/postgres-catalog-store.ts");
+  const origin = await vite.ssrLoadModule("/src/analytics-v2/origin-catalog-binding.ts");
+  const key = await catalogGoldenKey(CATALOG_GOLDEN_KEY_SEED_TEXT);
+  const sequence = await catalogE2eSequence();
+  const trustedKeys = [{ keyId: CATALOG_GOLDEN_KEY_ID, publicKey: key.publicKey }, ...sequence.trustedKeys];
+  const binding = origin.createOriginCatalogBinding({
+    read: origin.originCatalogPoolRead({ pool, schema: isolated, trustedKeys }),
+    clock: () => nowMs, setTimer: () => null, clearTimer: () => {},
+  });
+  await pool.query(`CREATE SCHEMA "${isolated}"`);
+  try {
+    await applyCurrentPostgresMigrations({ role: "primary", schema: isolated, pool });
+    await defaultAnalyticsV2FixtureStamps(pool, isolated);
+    // A synthetic run row provides the same stamp and parent receipt as the
+    // existing qualified route fixture. No source identities enter the response.
+    await pool.query(`INSERT INTO ${table("analytics_v2_runs")}
+      SELECT * FROM ${q("analytics_v2_runs")} WHERE run_id=$1`, [runId]);
+    await pool.query(`UPDATE ${table("collection_controls")} SET revision=revision+1, control_state='operational',
+      enrollment_enabled=true, upload_registration_enabled=true, processing_enabled=true,
+      publication_enabled=true, reason_code='maintenance', updated_at=clock_timestamp() WHERE singleton=1`);
+    for (const m of [store.compiledBaselineCatalogManifest(), second, third]) {
+      const signed = await contract.signCatalogPayload({
+        payloadText: contract.canonicalCatalogPayloadText(m), keyId: CATALOG_GOLDEN_KEY_ID, privateKeyPkcs8: key.pkcs8,
+      });
+      await store.loadCatalogManifest({ pool, schema: isolated, envelopeText: signed.envelopeText, trustedKeys });
+    }
+    // The fixture clock must also govern the append-only pin timestamps.
+    // A pin made after the retained preview is deliberately insufficient.
+    await pool.query(`ALTER TABLE ${table("catalog_pin_events")} ALTER COLUMN set_at
+      SET DEFAULT TIMESTAMPTZ '2026-12-21T10:00:00.000Z'`);
+    const pin = async (version, reason) => {
+      const client = await pool.connect();
+      try { await store.setCatalogPin({ client, schema: isolated, mode: "pinned", version, reason }); }
+      finally { client.release(); }
+    };
+    const makePreview = (m, fittedModel) => {
+      const modelConfig = m.models.filter(({ provider }) => provider === "openai_codex")
+        .map(({ id, label, allowanceTrack, pricingStatus }) => ({ modelId: id, label, allowanceTrack, pricingStatus }));
+      // The shared history constructor knows the compiled roster. The bound
+      // validator checks the substituted tuple against the signed catalog.
+      const baseDay = modelDay(day, [["gpt-6-astra", 123.5, 1]], modules.currentContract);
+      const modelDays = [{ ...baseDay, catalogVersion: m.compat.catalogVersion, values: [[fittedModel, 123.5, 1]] }];
+      return modules.projection.buildAdminCommunityAllowancePreview([{
+        participantId: "synthetic-private-fit", planType: "pro", capacityNanousd: 1_200_000_000_000,
+        lastObservedAt: `${day}T12:00:00.000Z`,
+      }], nowMs, undefined, { modelConfig, basis: modules.projection.ADMIN_COMMUNITY_ALLOWANCE_MODELS_BASIS,
+        gate: modules.projection.ADMIN_COMMUNITY_ALLOWANCE_MODELS_GATE, days: modelDays });
+    };
+    const putPreview = async (value, version) => {
+      await pool.query(`INSERT INTO ${table("analytics_v2_preview")}
+        (id,preview,computed_at,run_id,kernel_id,manifest_version) VALUES (1,$1,$2,$3,1,$4)
+        ON CONFLICT (id) DO UPDATE SET preview=EXCLUDED.preview,computed_at=EXCLUDED.computed_at,
+          run_id=EXCLUDED.run_id,kernel_id=EXCLUDED.kernel_id,manifest_version=EXCLUDED.manifest_version`,
+      [JSON.stringify(value), generatedAt, runId, version]);
+    };
+    const row = { day, revision: 1, releasedAt: "2026-12-21T00:05:00.000Z", usageEvents: 12, spendBlock: spend(12) };
+    const payload = dailyPayload(row);
+    await pool.query(`INSERT INTO ${table("analytics_v2_published_daily")}
+      (day,revision,released_at,payload,payload_sha256,run_id,kernel_id,manifest_version)
+      VALUES ($1,1,$2,$3,$4,$5,1,2)`,
+    [day, row.releasedAt, JSON.stringify(payload), contentSha256(payload), runId]);
+    await pin(2, "advance");
+    assert.equal((await binding.refresh()).effectiveVersion, 2);
+    const oldPreview = makePreview(second, "gpt-6-astra");
+    const newPreview = makePreview(third, "gpt-6.3-astra");
+    await putPreview(oldPreview, 2);
+    const route = createRoute({ schema: isolated, clock: () => nowMs, catalogBinding: binding });
+    const served = async (reader = route) => {
+      const result = await get(`?from=${day}&to=${day}`, { route: reader });
+      assert.equal(result.response.status, 200, result.text);
+      assert.doesNotMatch(result.text, /synthetic-private-fit|capacityByPlanType|fittedParticipantCount/u);
+      return JSON.parse(result.text);
+    };
+    const old = await served();
+    assert.equal(old.allowanceState, "ready");
+    assert.equal(old.allowanceReadState, "confirmed");
+    assert.deepEqual(old.allowanceBreakdowns.days.map(({ day }) => day), [day]);
+    assert.deepEqual(old.allowanceBreakdowns.days[0].models, [["gpt-6-astra", 123.5, 1]]);
+    assert.equal(old.allowanceBreakdowns.modelConfig.some(({ id }) => id === "gpt-6.3-astra"), false);
+
+    await pin(3, "advance");
+    const pending = await served();
+    assert.deepEqual(pending.allowanceBreakdowns, old.allowanceBreakdowns, "the old snapshot retains its fitted graph");
+    await putPreview(newPreview, 3);
+    const unseen = await served();
+    assert.equal(unseen.allowanceState, "updating", "an unseen preview cannot be relabelled under the old snapshot");
+    assert.equal(unseen.allowanceReadState, "temporarily_unavailable");
+    assert.equal("allowanceBreakdowns" in unseen, false);
+    assert.equal((await binding.refresh()).effectiveVersion, 3);
+    const selected = await served();
+    assert.equal(selected.allowanceState, "ready");
+    assert.equal(selected.allowanceReadState, "confirmed");
+    const graph = selected.allowanceBreakdowns;
+    const labels = new Map(third.models.map(({ id, label }) => [id, label]));
+    const expectedRoster = third.display.publicPins.map(({ modelId, family }, order) => ({
+      id: modelId, label: labels.get(modelId), family, order,
+    }));
+    assert.deepEqual(graph.modelConfig, expectedRoster);
+    assert.equal(graph.modelConfig[0].label, "GPT-6.3 Astra");
+    assert.equal(graph.modelConfig.some(({ id }) => id === "gpt-6.2-sol"), true, "no-fit public model remains named");
+    assert.equal(graph.modelConfig.some(({ id }) => id === "gpt-6.3-astra-healthcare"), false);
+    assert.deepEqual(graph.days.map(({ day }) => day), [day]);
+    assert.deepEqual(graph.days[0].models, [["gpt-6.3-astra", 123.5, 1]]);
+
+    for (const corrupt of [
+      (p) => { p.models.modelConfig.find(({ modelId }) => modelId === "gpt-6.3-astra").label = "Wrong label"; },
+      (p) => { p.models.days[0].values[0][0] = "gpt-unknown-synthetic"; },
+      (p) => { p.participantId = "synthetic-private-fit"; },
+    ]) {
+      const invalid = structuredClone(newPreview);
+      corrupt(invalid);
+      await putPreview(invalid, 3);
+      const refused = await served();
+      assert.equal(refused.allowanceState, "updating");
+      assert.equal(refused.allowanceReadState, "temporarily_unavailable");
+      assert.equal("allowanceBreakdowns" in refused, false);
+      assert.deepEqual(refused.days, selected.days, "refusing the preview leaves daily evidence intact");
+    }
+    // Chart selection is independent of tuple eligibility. Old priced fits
+    // survive without a chart, but an unpriced model cannot supply a fit.
+    for (const id of ["gpt-5.5", "gpt-5.5-codex"]) {
+      await putPreview(makePreview(third, id), 3);
+      const uncharted = (await served()).allowanceBreakdowns;
+      assert.deepEqual(uncharted.days[0].models, [[id, 123.5, 1]]);
+      assert.deepEqual(uncharted.modelConfig, expectedRoster);
+      assert.equal(uncharted.modelConfig.some((entry) => entry.id === id), false);
+    }
+    const hidden = structuredClone(newPreview);
+    hidden.models.days[0].values[0][0] = "gpt-6.3-astra-healthcare";
+    await putPreview(hidden, 3);
+    const hiddenResult = await served();
+    assert.equal(hiddenResult.allowanceState, "ready");
+    assert.deepEqual(hiddenResult.allowanceBreakdowns.days[0].models, []);
+    assert.deepEqual(hiddenResult.allowanceBreakdowns.days[0].combined, graph.days[0].combined);
+    assert.equal(JSON.stringify(hiddenResult).includes("gpt-6.3-astra-healthcare"), false);
+    await putPreview(newPreview, 3);
+
+    for (const version of [4, 5]) {
+      const envelope = sequence.envelopes.find((entry) => entry.version === version);
+      await store.loadCatalogManifest({ pool, schema: isolated, envelopeText: envelope.envelopeText, trustedKeys });
+      await pin(version, "advance");
+    }
+    const novaEnvelope = JSON.parse(sequence.envelopes.find((entry) => entry.version === 5).envelopeText);
+    const novaManifest = JSON.parse(Buffer.from(novaEnvelope.payload, "base64url").toString("utf8"));
+    const pendingNova = await served();
+    assert.deepEqual(pendingNova.allowanceBreakdowns, graph, "the prior signed graph remains available until refresh");
+    await putPreview(makePreview(novaManifest, CATALOG_E2E_MODEL), 5);
+    const unseenNova = await served();
+    assert.equal(unseenNova.allowanceState, "updating");
+    assert.equal("allowanceBreakdowns" in unseenNova, false);
+    assert.equal((await binding.refresh()).effectiveVersion, 5);
+    const nova = await served();
+    assert.equal(nova.allowanceState, "ready");
+    assert.deepEqual(nova.allowanceBreakdowns.days[0].models, [[CATALOG_E2E_MODEL, 123.5, 1]]);
+    assert.deepEqual(nova.allowanceBreakdowns.modelConfig.find(({ id }) => id === CATALOG_E2E_MODEL),
+      { id: CATALOG_E2E_MODEL, label: "GPT Test Catalog Nova", family: "nova", order: novaManifest.display.publicPins.length - 1 });
+
+    // Rolling back the active catalog must not relabel an already published
+    // graph or apply the compiled selection rules to a signed preview.
+    await pool.query(`ALTER TABLE ${table("catalog_pin_events")} ALTER COLUMN set_at
+      SET DEFAULT TIMESTAMPTZ '2026-12-21T12:00:00.000Z'`);
+    await pin(1, "rollback");
+    assert.equal((await binding.refresh()).effectiveVersion, 1);
+    const noKeys = await served();
+    assert.equal(noKeys.allowanceState, "updating");
+    assert.equal("allowanceBreakdowns" in noKeys, false);
+    const signedServer = await createRouteServer([catalogTestRouteKeys(trustedKeys)]);
+    t.after(() => signedServer.close());
+    const signed = await signedServer.ssrLoadModule("/src/analytics-v2/community-daily-route.ts");
+    const verifyingReader = signed.createAnalyticsV2CommunityDailyRoute({
+      pool, schema: isolated, clock: () => nowMs, originMode: "fastpath-test",
+      catalogBinding: binding, catalogKeyChannel: "production",
+    });
+    assert.deepEqual((await served(verifyingReader)).allowanceBreakdowns, nova.allowanceBreakdowns);
+    await putPreview(makePreview(novaManifest, "gpt-5.5"), 5);
+    const retained = (await served(verifyingReader)).allowanceBreakdowns;
+    assert.deepEqual(retained.days[0].models, [["gpt-5.5", 123.5, 1]]);
+    assert.deepEqual(retained.modelConfig, nova.allowanceBreakdowns.modelConfig);
+    await putPreview(makePreview(novaManifest, "gpt-6.3-astra-healthcare"), 5);
+    assert.deepEqual((await served(verifyingReader)).allowanceBreakdowns.days[0].models, []);
+  } finally {
+    binding.close();
+    await pool.query(`DROP SCHEMA IF EXISTS "${isolated}" CASCADE`);
+  }
 });

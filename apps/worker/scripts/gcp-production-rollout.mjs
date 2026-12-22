@@ -27,7 +27,7 @@
  *              pre-migration on-demand backup of the primary instance (with
  *              point-in-time recovery, the owner's 2026-10-02 decision), then
  *              the production migration Job moved to the digest and commit and
- *              executed, and its 'tibotattle-gcp-migration-v1' receipt read
+ *              executed, and its 'tibotattle-gcp-migration-v2' receipt read
  *              back from the execution's log and verified. Writes the migrate
  *              receipt that roll requires.
  *   capture-edge  read-only against Cloudflare: writes the live edge capture
@@ -182,7 +182,7 @@ export const BUILD_ARCHIVE_NAME = "source.tar.gz";
 export const INFRA_READBACK_ARGV = Object.freeze(["node", "scripts/gcp-infra.mjs", "readback", "--require-clean"]);
 export const ROLLOUT_TARGET_KEYS = Object.freeze([
   "environment", "project", "projectNumber", "region", "service", "migrationJob", "jobNames", "primaryInstance",
-  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob",
+  "imageRepository", "builderServiceAccount", "verifierServiceAccount", "originAudience", "maintenanceJob", "catalogOperatorJob",
 ]);
 /** The health body the public path and the EP-6 verifier path both read. */
 export const HEALTH_PATH = "/api/health";
@@ -368,6 +368,8 @@ export function validateRolloutTarget(target, environment) {
       || target.jobNames.some((name) => typeof name !== "string" || !CLOUD_RUN_NAME.test(name))
       || new Set(target.jobNames).size !== target.jobNames.length
       || !target.jobNames.includes(target.migrationJob)
+      || typeof target.catalogOperatorJob !== "string" || !target.jobNames.includes(target.catalogOperatorJob)
+      || target.catalogOperatorJob === target.migrationJob || target.catalogOperatorJob === target.maintenanceJob
       || !INSTANCE_ID.test(target.primaryInstance ?? "")
       || !SERVICE_ACCOUNT.test(target.builderServiceAccount ?? "")
       || !isEdgeServiceAccountEmail(target.verifierServiceAccount)
@@ -586,6 +588,9 @@ function readScheduledJobs(context, target) {
   for (const entry of schedulers) {
     const job = scheduledRunJob(entry);
     if (job === null) continue;
+    // The catalog operator can change hosted selection. It is manual-only,
+    // including when an accidental scheduler trigger is currently paused.
+    if (job === target.catalogOperatorJob) fail("ROLLOUT_CATALOG_OPERATOR_SCHEDULED");
     const name = typeof entry?.name === "string" ? entry.name.split("/").at(-1) : "";
     if (!SCHEDULER_NAME.test(name)) fail("ROLLOUT_SCHEDULED_JOBS_READBACK_FAILED");
     triggers.push(Object.freeze({ name, job, state: typeof entry.state === "string" ? entry.state : "UNKNOWN" }));
@@ -1636,16 +1641,28 @@ function migrationDescription(context) {
   });
 }
 
-function readMigrationReceipt(context, target, execution) {
-  const stdout = runChecked(context, ROLLOUT_ARGV.migrationLog(target, target.migrationJob, execution),
-    "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  const entries = parseJson(stdout, "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  const receipts = Array.isArray(entries)
-    ? entries.filter((entry) => entry?.jsonPayload?.schema === PRODUCTION_MIGRATION_RECEIPT_SCHEMA
-      && entry?.labels?.["run.googleapis.com/execution_name"] === execution)
-    : [];
-  if (receipts.length !== 1) fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  return verifyProductionMigrationReceipt(receipts[0].jsonPayload);
+// Cloud Logging may ingest the successful job's receipt after the execution
+// completes. Only an empty result is retried. Every nonempty response must
+// contain exactly the expected execution's single valid receipt.
+async function readMigrationReceipt(context, target, execution, assertOwned) {
+  for (let attempt = 0; attempt <= 9; attempt += 1) {
+    if (attempt > 0) {
+      assertOwned();
+      await context.delay(10_000);
+      assertOwned();
+    }
+    const stdout = runChecked(context, ROLLOUT_ARGV.migrationLog(target, target.migrationJob, execution),
+      "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    const entries = parseJson(stdout, "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    if (!Array.isArray(entries)) fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    if (entries.length === 0) continue;
+    if (entries.length !== 1 || entries[0]?.jsonPayload?.schema !== PRODUCTION_MIGRATION_RECEIPT_SCHEMA
+        || entries[0]?.labels?.["run.googleapis.com/execution_name"] !== execution) {
+      fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    }
+    return verifyProductionMigrationReceipt(entries[0].jsonPayload);
+  }
+  fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
 }
 
 async function migrate(context, args, target) {
@@ -1695,7 +1712,7 @@ async function migrate(context, args, target) {
         || execution?.status?.succeededCount !== 1 || (execution?.status?.failedCount ?? 0) !== 0) {
       fail("ROLLOUT_MIGRATION_FAILED");
     }
-    const receipt = readMigrationReceipt(context, target, executionName);
+    const receipt = await readMigrationReceipt(context, target, executionName, assertOwned);
     if (receipt.environment !== args.environment || receipt.sourceCommit !== args.commit
         || receipt.job !== target.migrationJob || receipt.target.kind !== "environment"
         || receipt.target.instanceConnectionName !== `${target.project}:${target.region}:${target.primaryInstance}`
@@ -1847,6 +1864,7 @@ export async function runRollout(argv, dependencies = {}) {
     run: dependencies.run ?? spawnRunner,
     lockFactory: dependencies.lockFactory ?? createEnvironmentDeploymentLock,
     now: dependencies.now ?? Date.now,
+    delay: dependencies.delay ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))),
     uuid: dependencies.uuid ?? randomUUID,
     tmpdir: dependencies.tmpdir ?? tmpdir,
     fetch: dependencies.fetch ?? ((...request) => globalThis.fetch(...request)),

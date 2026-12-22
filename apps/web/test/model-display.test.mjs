@@ -2,7 +2,7 @@ import { modelUsagePresentation, modelThemeIcon } from "../public/model-visuals.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { formatModelName, finite } from "../public/ui-format.js";
+import { componentPriceForDisplay, eventPriceForDisplay, formatModelName, finite } from "../public/ui-format.js";
 import { translate, SUPPORTED_LOCALES } from "../public/localization.js";
 
 test("model names format Astra while preserving reviewed names and unknown identifiers", () => {
@@ -45,12 +45,31 @@ function element(tag, className = "", text = "") {
 }
 const contents = (node) => node.textContent + node.children.map(contents).join("");
 
+test("component bars and model details use the same labels in every language", async () => {
+  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const definitions = source.slice(source.indexOf("const MODEL_COMPONENT_ROWS ="), source.indexOf("function modelShareCell("));
+  const label = source.slice(source.indexOf("function componentLabel("), source.indexOf("function setGlobalState("));
+  for (const locale of SUPPORTED_LOCALES) {
+    const t = key => translate(key, {}, locale);
+    const { rows, format } = Function("t", "humanize",
+      `${definitions}\n${label}\nreturn { rows: MODEL_COMPONENT_ROWS, format: componentLabel };`)(t, () => "other");
+    assert.equal(rows.length, 6);
+    for (const [name, key] of rows) {
+      assert.equal(format(name), t(key));
+      assert.doesNotMatch(format(name), /accounting[.]/u);
+    }
+    assert.equal(format("unknown"), "other");
+  }
+});
+
 async function modelTable(locale) {
   const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
   const body = element("tbody");
+  const note = element("p");
   const t = (key, values) => translate(key, values, locale);
   const environment = {
-    $: (selector) => selector === "#accounting-models" ? body : null,
+    $: (selector) => selector === "#accounting-models" ? body
+      : selector === "#accounting-price-coverage" ? note : null,
     clear: (node) => { node.children = []; },
     node: element,
     rawNode: element,
@@ -58,6 +77,7 @@ async function modelTable(locale) {
     setRawText: (node, text) => { node.textContent = text; },
     setLocalizedText: (node, key) => { node.textContent = t(key); },
     t, finite, formatModelName, modelUsagePresentation, modelThemeIcon,
+    eventPriceForDisplay, componentPriceForDisplay,
     formatSharePercent: (part, whole) => whole > 0 ? `${(part / whole * 100).toFixed(1)}%` : null,
     formatCount: String,
     formatApiMoney: (value) => `$${value.toFixed(2)}`,
@@ -74,8 +94,76 @@ async function modelTable(locale) {
   assert.ok(start >= 0 && end > start);
   const render = Function(...Object.keys(environment),
     `${source.slice(start, end)}; return renderAccountingModels;`)(...Object.values(environment));
-  return { render, body, t };
+  return { render, body, note, t };
 }
+
+test("a recognized model before its first rate has neither a price nor a cost share", async () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    const { render, body, note, t } = await modelTable(locale);
+    const coverage = (fullyPricedEvents, partiallyPricedEvents, unpricedEvents) => ({
+      fullyPricedEvents, partiallyPricedEvents, unpricedEvents,
+    });
+    const unpriced = {
+      model: "gpt-6.3-astra", pricingStatus: "priced", events: 1, totalTokens: 10,
+      apiPriceEquivalentUsd: 0, pricingCoverage: coverage(0, 0, 1),
+      components: { input_uncached_tokens: 10 },
+      componentCosts: { input_uncached_tokens: { tokens: 10, pricedTokens: 0, unpricedTokens: 10, costUsd: 0 } },
+    };
+    const other = {
+      model: "gpt-5.5", pricingStatus: "priced", events: 1, totalTokens: 5,
+      apiPriceEquivalentUsd: 2, pricingCoverage: coverage(1, 0, 0),
+    };
+    const show = (row) => {
+      render({ modelUsage: [row, other], events: row.events + 1, totalTokens: row.totalTokens + 5,
+        pricingCoverage: row.pricingCoverage && { ...row.pricingCoverage,
+          fullyPricedEvents: row.pricingCoverage.fullyPricedEvents + 1 },
+        apiPriceEquivalentUsd: row.apiPriceEquivalentUsd + 2 });
+      return body.children.filter((tr) => tr.dataset.componentOf || contents(tr.children[0]).includes("Astra"));
+    };
+    render({ modelUsage: [unpriced], events: 1, totalTokens: 10,
+      pricingCoverage: unpriced.pricingCoverage, apiPriceEquivalentUsd: 0 });
+    assert.equal(contents(note), t("accounting.pricing.noMatchDetail"));
+    const [model, component] = show(unpriced);
+    assert.equal(contents(note), t("accounting.pricing.partialCoverage", { percent: "50.0%" }));
+    assert.equal(contents(model.children[4]), t("accounting.pricing.noMatch"));
+    assert.equal(model.children[4].title, t("accounting.pricing.noMatchDetail"));
+    assert.notEqual(contents(model.children[4]), t("accounting.model.noPublishedPrice"));
+    assert.equal(contents(component.children[4]), t("accounting.model.componentCostWithheld"));
+    for (const row of [model, component]) assert.equal(contents(row.children[5]), t("accounting.model.shareWithheld"));
+    const [legacy] = show({ ...unpriced, pricingCoverage: null });
+    assert.equal(contents(legacy.children[4]), t("accounting.model.notReported"));
+    assert.equal(contents(legacy.children[5]), t("accounting.model.shareWithheld"));
+    const [free, freePiece] = show({ ...unpriced, pricingCoverage: coverage(1, 0, 0),
+      componentCosts: { input_uncached_tokens: { tokens: 10, pricedTokens: 10, unpricedTokens: 0, costUsd: 0 } } });
+    for (const row of [free, freePiece]) {
+      assert.equal(contents(row.children[4]), "$0.00");
+      assert.equal(contents(row.children[5]), "0.0%");
+    }
+    const [mixed, input, output] = show({
+      ...unpriced, events: 2, totalTokens: 22, apiPriceEquivalentUsd: 2, pricingCoverage: coverage(1, 0, 1),
+      components: { input_uncached_tokens: 20, output_text_tokens: 2 },
+      componentCosts: {
+        input_uncached_tokens: { tokens: 20, pricedTokens: 10, unpricedTokens: 10, costUsd: 2 },
+        output_text_tokens: { tokens: 2, pricedTokens: 0, unpricedTokens: 2, costUsd: 0 },
+      },
+    });
+    for (const row of [mixed, input]) {
+      assert.equal(contents(row.children[4]), t("accounting.pricing.partialAmount", { amount: "$2.00" }));
+      assert.equal(row.children[4].title, t("accounting.pricing.partialDetail"));
+      assert.equal(contents(row.children[5]), t("accounting.pricing.partialAmount", { amount: "50.0%" }));
+      assert.equal(row.children[5].title, t("accounting.pricing.partialDetail"));
+      assert.doesNotMatch(contents(row.children[4]), /accounting[.]|\{amount\}/u);
+    }
+    const fullyPriced = body.children.find(row => contents(row.children[0]).includes("GPT-5.5"));
+    assert.equal(contents(fullyPriced.children[4]), "$2.00");
+    assert.equal(contents(fullyPriced.children[5]), t("accounting.pricing.partialAmount", { amount: "50.0%" }));
+    assert.equal(contents(fullyPriced.children[3]), "18.5%");
+    assert.equal(contents(output.children[4]), t("accounting.model.componentCostWithheld"));
+    assert.equal(contents(output.children[5]), t("accounting.model.shareWithheld"));
+    const [partial] = show({ ...unpriced, pricingCoverage: coverage(0, 1, 0), apiPriceEquivalentUsd: 2 });
+    assert.equal(contents(partial.children[4]), t("accounting.pricing.partialAmount", { amount: "$2.00" }));
+  }
+});
 
 test("model table preserves unavailable, unreviewed, separate-allowance and priced states in each locale", async () => {
   for (const locale of SUPPORTED_LOCALES) {
@@ -87,7 +175,8 @@ test("model table preserves unavailable, unreviewed, separate-allowance and pric
       { model: "unreviewed", pricingStatus: "unrecognized", apiPriceEquivalentUsd: 0 },
       { model: "gpt-5.3-codex-spark", pricingStatus: "known_unpriced", allowanceTrack: "spark", apiPriceEquivalentUsd: 0 },
       { model: "codex-auto-review", pricingStatus: "known_unpriced", apiPriceEquivalentUsd: 0 },
-      { model: "gpt-5.5", pricingStatus: "priced", apiPriceEquivalentUsd: 0 },
+      { model: "gpt-5.5", pricingStatus: "priced", apiPriceEquivalentUsd: 0,
+        pricingCoverage: { fullyPricedEvents: 1, partiallyPricedEvents: 0, unpricedEvents: 0 } },
     ].map((row) => ({ events: 1, totalTokens: 10, components: { input_cache_read_tokens: 10 }, ...row }));
     render({ modelUsage: rows, totalTokens: 50, apiPriceEquivalentUsd: 5 });
     const modelRows = body.children.filter((row) => !row.dataset.componentOf);

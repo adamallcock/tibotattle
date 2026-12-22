@@ -19,6 +19,13 @@ status: draft
 
 ## Scope and claim boundary
 
+The manual catalog operator has a dedicated Cloud SQL identity and no
+scheduler trigger or scheduler executor grant. Use the
+[hosted catalog runbook](2026-12-21-hosted-catalog-activation.md) for separate
+database grants and authorized manual execution. Pass 1 counts below reflect
+the synthetic rehearsal with a born bucket, pinned secrets and an existing
+build-source bucket. Actual plans depend on the estate and pins.
+
 This runbook covers, in order: the read-only plan, the synthetic secrets,
 pinning their versions, the bucket birth and its proof, committing the
 pins and the receipt, the owner's confirmation of the project-wide custom
@@ -87,7 +94,7 @@ node scripts/gcp-infra.mjs plan --environment=staging > "$SCRATCH/staging-plan-0
 Expected: `exit=2` (blockers). In the JSON: `"environment": "staging"`,
 `"project": "tibotattle"`, `summary.refused` 0, `findings` and `blockers`
 both exactly `["BUCKET_ABSENT", "BUCKET_PROOF_UNPINNED"]`. Executable
-operations create the six `tibotattle-staging-*` service accounts and their
+operations create the seven `tibotattle-staging-*` service accounts and their
 project roles, the custom role, the `tibotattle-staging-images` repository,
 seven `tibotattle-staging-*` secrets and their accessor bindings, the
 `tibotattle-staging-primary` instance, database and IAM users, and the
@@ -105,8 +112,8 @@ bucket is absent, the plan instead creates it and defers the binding (finding
 It existed on 2026-10-03, when the staging build staged there. Deferred: the
 service and its two
 invoker bindings (`SERVICE_RENDER_BUCKET_PROOF_UNPINNED`; the owner's Access
-AUD is committed), the three jobs and the scheduler's executor bindings
-(`BOOTSTRAP_IMAGE_REQUIRED`), the refresh trigger (`SCHEDULER_CADENCE_UNSET`)
+AUD is committed), the four jobs and the scheduled-job executor bindings
+(`BOOTSTRAP_IMAGE_REQUIRED` when the image is absent), the refresh trigger (`SCHEDULER_CADENCE_UNSET`)
 and the maintenance trigger (`BUCKET_PROOF_UNPINNED`). The verifier grant is
 not deferred.
 
@@ -305,17 +312,17 @@ entries that do not name a staging resource are `custom-role:create` for
 `gs://tibotattle_cloudbuild`.
 
 Expected plan: exit 0, no findings or blockers, `summary.refused` 0. With
-the secrets and bucket already made, the first plan has 28 executable
-operations and 9 deferred (round 12 retired the Google and Apple sign-in
-secrets from CR-3, and with them their two accessor bindings).
+the secrets and bucket already made, the first plan has 32 executable
+operations and 10 deferred. The operator has no scheduler trigger or
+scheduler executor binding.
 
 - Executable: the accounts, roles, repository, accessor bindings, Cloud SQL,
   the verifier grant from step 1, the staging builder's
   `roles/storage.objectViewer` on `gs://tibotattle_cloudbuild` (BUILD-SOURCE),
   and the maintenance trigger's create and pause (D-OPS4: apply creates a
   trigger and pauses it in the same apply).
-- Deferred: the service and its two invoker bindings, the three jobs, and
-  the scheduler's executor bindings on both jobs, all on
+- Deferred: the service and its two invoker bindings, the four jobs, and
+  the scheduler's executor bindings on the scheduled jobs, all on
   `BOOTSTRAP_IMAGE_REQUIRED`; the refresh trigger on
   `SCHEDULER_CADENCE_UNSET`.
 
@@ -324,7 +331,7 @@ from the `stagingOrigin` block, as the service does (STAGING-MAINT-RENDER),
 so it is no longer an environment deferral. The in-memory rehearsal of this
 pass is the last test of `scripts/gcp-ops-infra-staging-service.check.mjs`:
 its pass 1 binds the builder's read on the existing `tibotattle_cloudbuild`,
-its pass 2 creates the service and its two invoker bindings, the three jobs
+its pass 2 creates the service and its two invoker bindings, the four jobs
 and the scheduler's executor binding on the maintenance job, and the plan
 after it is clean.
 
@@ -391,12 +398,39 @@ at STG-PREP's base; take exact flags from the line you run.
 | Done: name the verifier's operator in `serviceAccounts.verifier.tokenCreators` | Cleared. The owner named the operator in round 9 ("Staging verifier operator"), and `d86f9155` committed it to the staging file. The grant is now an executable operation in steps 1 and 7, not a deferral. With the operator named, OPS-10 accepts the committed staging rollout target, so `ROLLOUT_TARGET_VERIFIER_TOKEN_CREATOR_UNASSIGNED` no longer applies (`17f3a78e`) |
 | Done: set `stagingOrigin.accessAud` to the staging admin Access application's AUD tag, commit | Cleared. The owner created the Access application on `admin.staging.tibotattle.com` (Google IdP, an allow policy for the owner's email only) and supplied its AUD tag on 2026-10-03; it is committed in the staging file (it is not a secret). The service and the maintenance job now wait only for the image |
 | Bootstrap image: `node scripts/gcp-production-rollout.mjs build --environment=staging --commit=<commit> --authorize=build:staging:<commit> --execute` | The verifier grant and the staging builder's `roles/storage.objectViewer` on `gs://tibotattle_cloudbuild` applied in pass 1 (step 7; BUILD-SOURCE, round 19), and the staging lock. The dry run must show `"buildSource": { "bucket": "tibotattle_cloudbuild", "sourceDir": "gs://tibotattle_cloudbuild/source" }` and a submit argv with `--gcs-source-staging-dir=gs://tibotattle_cloudbuild/source`. Before the lock, `build` reads that bucket and its policy. It refuses with `ROLLOUT_BUILD_SOURCE_BUCKET_UNAVAILABLE` (absent), `ROLLOUT_BUILD_SOURCE_BUCKET_FOREIGN` (not this project's) or `ROLLOUT_BUILD_SOURCE_BUCKET_UNQUALIFIED` (the binding is not applied, or the bucket has a public member). For `UNAVAILABLE`, or `UNQUALIFIED` from a missing binding: re-plan and apply OPS-2, then retry. For `FOREIGN`, or `UNQUALIFIED` from a public member: stop and escalate to the owner, since OPS-2 binds nothing on a foreign bucket and blocks on a public member (`docs/runbooks/gcp-rollout.md`, step 4). The bucket also holds the test estate's source archives, which the staging builder can read; the owner accepted this in round 19. Every OPS-10 mutating verb (`build`, `migrate`, `roll`) for staging takes the staging coordination lock by pushing `refs/heads/codex/staging-deployment-lock` to GitHub, and never takes or reads the production lock `refs/heads/codex/production-deployment-lock` (`scripts/production-deployment-lock.mjs`, closed mapping `DEPLOYMENT_LOCK_REFS`). The owner authorized pushes of that one staging ref on 2026-10-02 (round 9, "Deploy lock"); no other push is authorized. First run the same command without `--authorize` and `--execute`: stop unless its `lockRef` reads exactly `refs/heads/codex/staging-deployment-lock`. A dry run with no `lockRef` comes from a checkout without STG-LOCK, which would take the production lock: stop. A held or uncertain staging lock (`STAGING_COORDINATION_*`) is a stop; so is `ROLLOUT_LOCK_REF_MISMATCH` or `DEPLOYMENT_COORDINATION_*` |
-| Apply, pass 2: `plan --environment=staging --bootstrap-image-digest=<digest> --bootstrap-source-commit=<commit>`, then `apply` with the same bootstrap flags and the new plan digest. Creates the service and its invoker bindings, the migration, refresh and maintenance jobs, and the scheduler's executor grant on the maintenance job (its trigger was created and paused in pass 1) | The image. The refresh trigger stays absent until the owner sets the cadence (D3), and the scheduler account's `roles/run.jobsExecutor` grant on the refresh job waits with it (`SCHEDULER_CADENCE_UNSET`). The maintenance trigger stays PAUSED: apply never resumes a trigger |
+| Apply, pass 2: `plan --environment=staging --bootstrap-image-digest=<digest> --bootstrap-source-commit=<commit>`, then `apply` with the same bootstrap flags and the new plan digest. Creates the service and its invoker bindings, the migration, refresh, maintenance and manual catalog operator jobs, and the scheduler's executor grant on the maintenance job (its trigger was created and paused in pass 1) | The image. The refresh trigger stays absent until the owner sets the cadence (D3), and the scheduler account's `roles/run.jobsExecutor` grant on the refresh job waits with it (`SCHEDULER_CADENCE_UNSET`). The maintenance trigger stays PAUSED: apply never resumes a trigger |
 | The service | Cleared for its composition: D-CRB composes `HOST_MODE=staging`, and the `STAGING_HOST_COMPOSITION_PENDING` gate was removed with its check when D-CRB and STG-PREP met on the fast-path final line. The service waits only for the image |
 | The staging maintenance job | Cleared offline (STAGING-MAINT-RENDER). The render reads the `stagingOrigin` block and the inert identity identifiers, as the service does, and runs `--profile=staging-maintenance-job` with only `IDENTITY_LINK_SECRET`; CR-3's staging-maintenance-job profile accepts the render in `gcp-ops-infra-staging-service.check.mjs`. The staging rollout target now names the job, so OPS-10's origin-verifier roll can run its lifecycle pass. No live staging job has run yet |
 | Backup audit: `node scripts/gcp-backup-horizon.mjs audit --environment=staging --project=tibotattle --primary-instance=tibotattle-staging-primary --region=us-east1` | Read-only; exit 0 or 2 is usable, 3 is a breach. Backup tooling admits only the committed staging project/primary-instance pair; sharing a project with the test estate does not admit its instances |
 | Migrate: `node scripts/gcp-production-rollout.mjs migrate --environment=staging --commit=<commit> --digest=<digest> --backup-audit=<file> --migrate-receipt=<new file> --authorize=migrate:staging:<digest> --execute` | A clean readback (needs pass 2: the service, the verifier grant and the staging maintenance job), the staging lock as for the bootstrap image (the dry run's `lockRef` is `refs/heads/codex/staging-deployment-lock`), and quiescence: OPS-10 counts every Cloud Run job trigger in `us-east1`, so a running test-estate trigger refuses it |
 | Roll: `gcp-production-rollout.mjs capture-edge --environment=staging --inventory=<file> --inventory-sha256=<sha256> --output=<new file> --execute`, then within 15 minutes `gcp-production-rollout.mjs roll ... --edge-live=<that file>` | A migrate receipt and a fresh capture of the staging edge Worker `app-usagemonitor-staging-edge` on `staging.tibotattle.com` and `admin.staging.tibotattle.com` (pinned in the rollout; `wrangler.jsonc`'s workers.dev `env.staging` is no longer the staging edge). The inventory is the staging-edge driver's private inventory of that Worker, and `CLOUDFLARE_API_TOKEN` is set. `capture-edge` is built and tested locally only; it has not read the live staging edge. In `gcp` mode the roll also requires the edge's `EDGE_UPSTREAM_ORIGIN` to equal the service's `HOST_ORIGIN`, which is the service's own `run.app` origin, not `https://staging.tibotattle.com` (the service's `PUBLIC_ORIGIN`) |
+
+### First migration on an empty staging database
+
+Keep the edge fenced, admission closed, collection contained and schedules
+paused. Verify the exact database, a successful backup, IAM identities and
+schema ownership. On a fresh database the migrator may lack database
+`CREATE`. The migration job needs it to create the application schema and
+migration 0056 needs it to install the separate transfer schema. With owner
+authorization, grant just that database privilege to the staging migrator
+for the migration window. Remove a temporary grant on success or failure.
+Verify that the runtime and catalog operator never acquired it. Leave the
+transfer schema to migration 0056.
+
+A fresh database has no transferred telemetry namespace. After both
+migration histories match, verify the absence of participants, owner links,
+chunks, typed records, namespaces and admission state before initialization.
+Use the staging service's committed `telemetryStorageNamespace` and
+`encodeTypedTelemetryId` for the namespace row. In one transaction bind
+both `typed_v1_admission_state` and `typed_v11_admission_state` to that row,
+each with singleton ID 1, runtime contract 1 and first source row ID 1.
+Read both joins back before committing. Stop on any existing data or pin.
+Never use empty-database initialization for a restore or for production.
+
+Run maintenance and verify both health and readiness through the origin
+verifier. A successful maintenance pass with `BACKEND_STORAGE_UNAVAILABLE`
+on readiness warrants checking both namespace joins as well as the migration,
+retention and reconciliation records. Recheck the public fence independently.
 
 ## Backup-restore rehearsal (E-OPS7)
 

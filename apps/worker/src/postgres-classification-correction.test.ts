@@ -11,6 +11,7 @@ import {
   MAX_POSTGRES_CLASSIFICATION_RECORD_BYTES,
   preparePostgresClassificationCorrection,
 } from "./postgres-classification-correction";
+import * as correctionModule from "./postgres-classification-correction";
 import { telemetryV11LegacyProjection } from "./telemetry-v11-compatibility";
 
 type Format = 10 | 11 | 12;
@@ -171,6 +172,7 @@ describe("PostgreSQL classification correction pure proof", () => {
           beforeDigest: digest(canonical(format, before)), afterDigest: digest(canonical(format, after)),
           invariantDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
           beforeRecordJson: canonical(format, before), afterRecordJson: canonical(format, after),
+          comparableAfter: { provider: "openai_codex", modelId },
         });
         expect(proof!.beforeDigest, modelId).not.toBe(proof!.afterDigest);
       }
@@ -248,7 +250,8 @@ describe("PostgreSQL classification correction pure proof", () => {
       expect(proof).toEqual({ methodVersion: "classification-correction-v1", kind: "session-provider",
         beforeDigest: digest(canonical(format, before)), afterDigest: digest(canonical(format, after)),
         invariantDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
-        beforeRecordJson: canonical(format, before), afterRecordJson: canonical(format, after) });
+        beforeRecordJson: canonical(format, before), afterRecordJson: canonical(format, after),
+        comparableAfter: { provider: "openai_codex", modelId: null } });
       expect(await prepare(format, "session", reversed(before) as RecordFixture,
         reversed(after) as RecordFixture)).toEqual(proof);
     });
@@ -333,7 +336,8 @@ describe("PostgreSQL classification correction pure proof", () => {
         expect(proof).toEqual({ methodVersion: "classification-correction-v1", kind,
           beforeDigest: digest(canonical(beforeFormat, before)), afterDigest: digest(canonical(12, after)),
           invariantDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
-          beforeRecordJson: canonical(beforeFormat, before), afterRecordJson: canonical(12, after) });
+          beforeRecordJson: canonical(beforeFormat, before), afterRecordJson: canonical(12, after),
+          comparableAfter: { provider: afterPatch.provider, modelId: afterPatch.modelId } });
         expect(JSON.parse(proof!.afterRecordJson)).toMatchObject({
           schemaVersion: "usage-event-v1.2", boundaryFlags: 1, tieOrder: 7,
           cacheWriteTtl: { fiveMinuteTokens: 10, oneHourTokens: 20 },
@@ -455,5 +459,232 @@ describe("PostgreSQL classification correction pure proof", () => {
       beforeRecordJson: JSON.stringify(usage(11)), afterRecordJson: JSON.stringify({ ...usage(11), modelId: knownModel }) }));
     await rejected(preparePostgresClassificationCorrection({ beforeFormat: 12, afterFormat: 12, stream: "usage",
       beforeRecordJson: JSON.stringify(usage(11)), afterRecordJson: JSON.stringify({ ...usage(11), modelId: knownModel }) }));
+  });
+});
+
+// ---- classification-correction-v2 (S-ORIGIN F4, K1) ------------------------
+// The v2 kernel rule is static: it replaces the compiled reviewed-id list with
+// the wire grammar and changes nothing else. Intake (which targets a v2 link
+// may name) is postgres-classification-activation.ts's, outside this module.
+const V2 = "classification-correction-v2";
+const UNCATALOGUED = "gpt-e2e-zeta"; // synthetic; never in the compiled catalog
+const GRAMMAR_TOKENS = [UNCATALOGUED, "Synthetic.Model:9_x-1", "a", "z".repeat(64), "claude-sonnet-4-5", knownModel];
+type Prepare = (input: Parameters<typeof preparePostgresClassificationCorrection>[0]) =>
+  ReturnType<typeof preparePostgresClassificationCorrection>;
+
+/**
+ * Every v1 decision over a closed matrix (formats x streams x classifications),
+ * reduced to one digest. Pinned from bf07465fc's module (before v2 existed),
+ * so the default path is proven byte-identical: same refusals, same kinds,
+ * same before/after/invariant digests and the same canonical records.
+ */
+const V1_CORPUS_SHA256 = "f0386aa0cbae0b3d081666d24db3d099a5f259e25c3c220ad42ed13a8db999d1";
+async function v1CorpusDigest(prepare: Prepare): Promise<string> {
+  const outcomes: unknown[] = [];
+  const decide = async (label: unknown, input: Parameters<Prepare>[0]) => {
+    try {
+      const proof = await prepare(input);
+      outcomes.push([label, proof === null ? null : [proof.methodVersion, proof.kind, proof.beforeDigest,
+        proof.afterDigest, proof.invariantDigest, proof.beforeRecordJson, proof.afterRecordJson]]);
+    } catch (error) {
+      outcomes.push([label, (error as { code?: unknown }).code ?? "UNCLASSIFIED"]);
+    }
+  };
+  const targets = [...REVIEWED_CODEX_MODEL_IDS, "unknown", "Unknown", UNCATALOGUED, "claude-sonnet-4-5", "other"];
+  const providers = ["unknown", "openai_codex", "anthropic_claude"];
+  for (const beforeFormat of formats) for (const afterFormat of formats) {
+    for (const beforeModel of ["unknown", knownModel]) for (const beforeProvider of providers) {
+      for (const afterModel of targets) for (const afterProvider of providers) {
+        const before = { ...usage(beforeFormat), provider: beforeProvider, modelId: beforeModel };
+        const after = { ...usage(afterFormat), provider: afterProvider, modelId: afterModel };
+        await decide(["usage", beforeFormat, afterFormat, beforeModel, beforeProvider, afterModel, afterProvider],
+          { beforeFormat, afterFormat, stream: "usage", beforeRecordJson: JSON.stringify(before), afterRecordJson: JSON.stringify(after) });
+      }
+    }
+    for (const beforeProvider of providers) for (const afterProvider of providers) {
+      await decide(["session", beforeFormat, afterFormat, beforeProvider, afterProvider], { beforeFormat, afterFormat,
+        stream: "session", beforeRecordJson: JSON.stringify({ ...session(beforeFormat), provider: beforeProvider }),
+        afterRecordJson: JSON.stringify({ ...session(afterFormat), provider: afterProvider }) });
+    }
+  }
+  return digest(canonicalTelemetryV11Json(outcomes));
+}
+
+describe("classification-correction-v2 kernel rule (S-ORIGIN F4)", () => {
+  const v2 = (beforeFormat: Format, afterFormat: Format, stream: Stream, before: RecordFixture, after: RecordFixture) =>
+    preparePostgresClassificationCorrection({ beforeFormat, afterFormat, stream, method: V2,
+      beforeRecordJson: JSON.stringify(before), afterRecordJson: JSON.stringify(after) });
+  const v1 = (beforeFormat: Format, afterFormat: Format, stream: Stream, before: RecordFixture, after: RecordFixture) =>
+    preparePostgresClassificationCorrection({ beforeFormat, afterFormat, stream,
+      beforeRecordJson: JSON.stringify(before), afterRecordJson: JSON.stringify(after) });
+
+  it("exports exactly the two methods, v1 first and still the default constant", () => {
+    expect(correctionModule.POSTGRES_CLASSIFICATION_CORRECTION_METHOD).toBe("classification-correction-v1");
+    expect(correctionModule.POSTGRES_CLASSIFICATION_CORRECTION_METHOD_V2).toBe(V2);
+    expect(correctionModule.POSTGRES_CLASSIFICATION_CORRECTION_METHODS).toEqual(["classification-correction-v1", V2]);
+    expect(Object.isFrozen(correctionModule.POSTGRES_CLASSIFICATION_CORRECTION_METHODS)).toBe(true);
+    expect(REVIEWED_CODEX_MODEL_IDS).not.toContain(UNCATALOGUED);
+  });
+
+  it("K1.1 v1 is unchanged: default and explicit v1 reproduce the pre-v2 corpus digest and refusals", async () => {
+    const explicit: Prepare = input => preparePostgresClassificationCorrection({ ...input, method: "classification-correction-v1" });
+    expect(await v1CorpusDigest(preparePostgresClassificationCorrection)).toBe(V1_CORPUS_SHA256);
+    expect(await v1CorpusDigest(explicit)).toBe(V1_CORPUS_SHA256);
+  });
+
+  it("refuses a method outside the closed set", async () => {
+    const before = usage(11); const after = { ...before, modelId: knownModel };
+    for (const method of ["classification-correction-v3", "Classification-Correction-V2", "", "v2"]) {
+      await rejected(preparePostgresClassificationCorrection({ beforeFormat: 11, afterFormat: 11, stream: "usage",
+        method: method as typeof V2, beforeRecordJson: JSON.stringify(before), afterRecordJson: JSON.stringify(after) }));
+    }
+  });
+
+  describe.each(formats)("source format %s", format => {
+    it("K1.2 admits unknown to any grammar token with provider openai_codex (usage-model and usage-model-provider)", async () => {
+      for (const target of GRAMMAR_TOKENS) {
+        for (const beforeProvider of ["openai_codex", "unknown"] as const) {
+          const before = { ...usage(format), provider: beforeProvider, modelId: "unknown" };
+          const after = { ...before, provider: "openai_codex", modelId: target };
+          const proof = await v2(format, format, "usage", before, after);
+          expect(proof, `${beforeProvider} ${target}`).toEqual({
+            methodVersion: V2, kind: beforeProvider === "unknown" ? "usage-model-provider" : "usage-model",
+            beforeDigest: digest(canonical(format, before)), afterDigest: digest(canonical(format, after)),
+            invariantDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+            beforeRecordJson: canonical(format, before), afterRecordJson: canonical(format, after),
+            comparableAfter: { provider: "openai_codex", modelId: target },
+          });
+        }
+      }
+    });
+
+    it("K1.3 admits unknown to openai_codex with an uncatalogued token that v1 refuses", async () => {
+      const before = { ...usage(format), provider: "unknown", modelId: UNCATALOGUED };
+      const after = { ...before, provider: "openai_codex" };
+      await rejected(v1(format, format, "usage", before, after));
+      expect(await v2(format, format, "usage", before, after)).toMatchObject({ methodVersion: V2, kind: "usage-provider",
+        comparableAfter: { provider: "openai_codex", modelId: UNCATALOGUED } });
+    });
+
+    it.each([
+      ["known model to another (the alias case)", { modelId: knownModel }, { modelId: UNCATALOGUED }],
+      ["uncatalogued model to another", { modelId: UNCATALOGUED }, { modelId: "gpt-e2e-eta" }],
+      ["known model to unknown", { modelId: knownModel }, { modelId: "unknown" }],
+      ["relabel while the provider stays unknown", { provider: "unknown" }, { modelId: UNCATALOGUED }],
+      ["relabel to a Claude provider", { provider: "unknown" }, { provider: "anthropic_claude", modelId: UNCATALOGUED }],
+      ["Claude provider to Codex", { provider: "anthropic_claude" }, { provider: "openai_codex", modelId: UNCATALOGUED }],
+      ["known provider replacement", {}, { provider: "anthropic_claude" }],
+      ["known provider regression", {}, { provider: "unknown" }],
+      ["unreviewed provider", { provider: "unknown" }, { provider: "synthetic-provider" }],
+      ["provider case variant", { provider: "unknown" }, { provider: "OpenAI_Codex", modelId: UNCATALOGUED }],
+      ["model case variant of unknown", { modelId: "Unknown" }, { modelId: UNCATALOGUED }],
+    ])("K1.4 refuses %s", async (_label, beforePatch, afterPatch) => {
+      const before = { ...usage(format), ...beforePatch };
+      await rejected(v2(format, format, "usage", before, { ...before, ...afterPatch }));
+    });
+
+    const frozen = [...frozenUsageChanges, ...(format === 10 ? [] : attributionChanges), ...(format === 12 ? v12Changes : [])];
+    it.each(frozen)("K1.4 refuses an uncatalogued repair bundled with changed %s", async (_label, patch) => {
+      const before = usage(format);
+      await rejected(v2(format, format, "usage", before, { ...before, modelId: UNCATALOGUED, ...patch }));
+    });
+
+    it("K1.4 refuses session known-provider replacement and other session provider changes", async () => {
+      for (const [from, to] of [["openai_codex", "unknown"], ["openai_codex", "anthropic_claude"],
+        ["unknown", "anthropic_claude"], ["unknown", "synthetic-provider"]]) {
+        await rejected(v2(format, format, "session", { ...session(format), provider: from }, { ...session(format), provider: to }));
+      }
+      expect(await v2(format, format, "session", session(format), { ...session(format), provider: "openai_codex" }))
+        .toMatchObject({ methodVersion: V2, kind: "session-provider", comparableAfter: { provider: "openai_codex", modelId: null } });
+    });
+  });
+
+  it("K1.4 refuses out-of-grammar targets in every format", async () => {
+    // v1.1 and v1.2 parsers refuse these before the rule; the v1.0 typed form
+    // admits 65-256 character ids, which only the v2 grammar refuses.
+    for (const target of ["z".repeat(65), "z".repeat(256)]) {
+      const before = usage(10);
+      await rejected(v2(10, 10, "usage", before, { ...before, modelId: target }));
+      await rejected(v2(10, 10, "usage", { ...before, provider: "unknown" }, { ...before, provider: "openai_codex", modelId: target }));
+      for (const format of [11, 12] as const) {
+        await rejected(v2(format, format, "usage", usage(format), { ...usage(format), modelId: target }));
+      }
+    }
+    for (const target of ["gpt 6", "gpt/6", "gpt-6\u0000", ""]) {
+      for (const format of formats) await rejected(v2(format, format, "usage", usage(format), { ...usage(format), modelId: target }));
+    }
+  });
+
+  it("K1.2 admits the reviewed forward transitions 10->11, 10->12 and 11->12 under v2", async () => {
+    for (const [beforeFormat, afterFormat] of [[10, 11], [10, 12], [11, 12]] as const) {
+      const before = { ...usage(beforeFormat), provider: "unknown" };
+      const after = { ...usage(afterFormat), provider: "openai_codex", modelId: UNCATALOGUED };
+      await rejected(v1(beforeFormat, afterFormat, "usage", before, after));
+      expect(await v2(beforeFormat, afterFormat, "usage", before, after)).toMatchObject({ methodVersion: V2,
+        kind: "usage-model-provider", beforeDigest: digest(canonical(beforeFormat, before)),
+        afterDigest: digest(canonical(afterFormat, after)), comparableAfter: { provider: "openai_codex", modelId: UNCATALOGUED } });
+    }
+  });
+
+  it("K1.5 v1 and v2 proofs differ only by the method tag; comparableAfter is not hashed", async () => {
+    for (const format of formats) {
+      for (const [beforePatch, afterPatch, kind] of [
+        [{}, { modelId: knownModel }, "usage-model"],
+        [{ provider: "unknown" }, { provider: "openai_codex" }, "usage-provider"],
+        [{ provider: "unknown" }, { provider: "openai_codex", modelId: knownModel }, "usage-model-provider"],
+      ] as const) {
+        const before = { ...usage(format), ...beforePatch }; const after = { ...before, ...afterPatch };
+        const first = await v1(format, format, "usage", before, after);
+        const second = await v2(format, format, "usage", before, after);
+        const { methodVersion: m1, invariantDigest: i1, ...rest1 } = first!;
+        const { methodVersion: m2, invariantDigest: i2, ...rest2 } = second!;
+        expect([m1, m2]).toEqual(["classification-correction-v1", V2]);
+        expect(rest2).toEqual(rest1);
+        expect(rest1).toMatchObject({ kind });
+        // The invariant digest is the method tag over the same frozen evidence.
+        const frozenBefore = JSON.parse(first!.beforeRecordJson) as RecordFixture;
+        if (kind !== "usage-model") frozenBefore.provider = null;
+        if (kind !== "usage-provider") frozenBefore.modelId = null;
+        const invariant = (method: string) => digest(canonicalTelemetryV11Json([method, format, format, "usage", kind, frozenBefore]));
+        expect(i1).toBe(invariant("classification-correction-v1"));
+        expect(i2).toBe(invariant(V2));
+        expect(i2).not.toBe(i1);
+      }
+    }
+    // comparableAfter is the compared classification and is outside every digest.
+    const before = { ...usage(11), provider: "unknown" };
+    const proof = await v2(11, 11, "usage", before, { ...before, provider: "openai_codex", modelId: UNCATALOGUED });
+    expect(Object.isFrozen(proof!.comparableAfter)).toBe(true);
+    expect([proof!.beforeDigest, proof!.afterDigest, proof!.invariantDigest]).not.toContain(
+      digest(canonicalTelemetryV11Json(proof!.comparableAfter)));
+  });
+
+  // Guard v5 (postgres-classification-activation.ts) refuses an activation
+  // that re-keys accepted history: the same event at the same instant and in
+  // the same session under a new occurrence id. A relabel keeps the
+  // occurrence, so it is no re-key. This pins the other direction at the
+  // kernel: no method proves a pair whose occurrence identity differs, so a
+  // re-key can never be stored as a correction link, whatever its target.
+  it("K1.6 a cross-format re-key is never a relabel: a changed occurrence identity refuses under both methods", async () => {
+    const identity: [string, RecordFixture][] = [
+      ["event id (the re-key shape)", { eventId: `event:v2:${"d".repeat(64)}` }],
+      ["session identity", { sessionUuid: "00000000-0000-4000-8000-000000000002" }],
+      ["event clock", { eventTime: "2026-10-01T12:05:01.000Z" }],
+    ];
+    for (const [beforeFormat, afterFormat] of [[10, 10], [10, 11], [10, 12], [11, 11], [11, 12], [12, 12]] as const) {
+      const before = { ...usage(beforeFormat), provider: "unknown" };
+      for (const [target, prepareWith] of [[UNCATALOGUED, v2], [knownModel, v1], [knownModel, v2]] as const) {
+        const relabel = { ...usage(afterFormat), provider: "openai_codex", modelId: target };
+        // Control: the same occurrence relabelled is a correction.
+        expect(await prepareWith(beforeFormat, afterFormat, "usage", before, relabel),
+          `${beforeFormat}->${afterFormat} ${target}`).toMatchObject({ kind: "usage-model-provider" });
+        for (const [, patch] of identity) {
+          await rejected(prepareWith(beforeFormat, afterFormat, "usage", before, { ...relabel, ...patch }));
+          // Nor does a re-key without a relabel compare as unchanged (null).
+          await rejected(prepareWith(beforeFormat, afterFormat, "usage", before,
+            { ...usage(afterFormat), provider: "unknown", ...patch }));
+        }
+      }
+    }
   });
 });

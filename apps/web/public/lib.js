@@ -753,13 +753,22 @@ function deviationBucketContributors(buckets, startMs, endMs) {
   let totalTokens = 0;
   let usageEvents = 0;
   let unpricedEvents = 0;
+  let partiallyPricedEvents = 0;
   let bucketCount = 0;
   for (const bucket of buckets) {
     if (bucket.endMs < startMs || bucket.endMs > endMs) continue;
-    costUsd += bucket.cost;
+    costUsd = costUsd !== null && bucket.cost !== null && bucket.cost >= 0
+      ? costUsd + bucket.cost : null;
     totalTokens += bucket.tokens;
     usageEvents += bucket.events;
-    unpricedEvents += bucket.unpriced;
+    const valid = Number.isSafeInteger(bucket.unpriced)
+      && bucket.unpriced >= 0 && bucket.unpriced <= bucket.events;
+    const validPartial = valid && Number.isSafeInteger(bucket.partial)
+      && bucket.partial >= 0 && bucket.partial <= bucket.events - bucket.unpriced;
+    unpricedEvents = unpricedEvents !== null && valid && (validPartial || bucket.partial === undefined)
+      ? unpricedEvents + bucket.unpriced : null;
+    partiallyPricedEvents = partiallyPricedEvents !== null && validPartial
+      ? partiallyPricedEvents + bucket.partial : null;
     bucketCount += 1;
   }
   return {
@@ -767,8 +776,9 @@ function deviationBucketContributors(buckets, startMs, endMs) {
     totalTokens,
     usageEvents,
     unpricedEvents,
-    pricedEvents: Math.max(0, usageEvents - unpricedEvents),
-    unpricedEventShare: usageEvents > 0 ? unpricedEvents / usageEvents : null,
+    partiallyPricedEvents,
+    pricedEvents: unpricedEvents === null ? null : usageEvents - unpricedEvents,
+    unpricedEventShare: usageEvents > 0 && unpricedEvents !== null ? unpricedEvents / usageEvents : null,
     bucketCount,
   };
 }
@@ -833,10 +843,11 @@ export function detectDeviationPeriods(points, {
   const buckets = (Array.isArray(usageBuckets) ? usageBuckets : [])
     .map((bucket) => ({
       endMs: Date.parse(bucket?.endAt ?? ""),
-      cost: deviationNonNegative(bucket?.apiPriceEquivalentUsd),
+      cost: deviationNumberOrNull(bucket?.apiPriceEquivalentUsd),
       tokens: deviationNonNegative(bucket?.totalTokens),
       events: deviationNonNegative(bucket?.usageEvents),
-      unpriced: deviationNonNegative(bucket?.pricingCoverage?.unpricedEvents),
+      unpriced: bucket?.pricingCoverage?.unpricedEvents,
+      partial: bucket?.pricingCoverage?.partiallyPricedEvents,
     }))
     .filter((bucket) => Number.isFinite(bucket.endMs));
 

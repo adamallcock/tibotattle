@@ -114,6 +114,11 @@ export function isAuthoritativeDashboardSnapshot(snapshot) {
     return false;
   }
   const overview = snapshot.overview;
+  const stamp = overview?.pricing?.catalogManifest;
+  if (stamp !== undefined && (!stamp || typeof stamp !== "object" || Array.isArray(stamp)
+      || Object.keys(stamp).length !== 2 || !Number.isSafeInteger(stamp.version)
+      || stamp.version < 1 || stamp.version > 2 ** 31 - 1
+      || typeof stamp.digest !== "string" || !/^[0-9a-f]{64}$/u.test(stamp.digest))) return false;
   const accounting = overview?.accounting;
   const projection = accounting?.projection;
   const history = overview?.timeline?.history;

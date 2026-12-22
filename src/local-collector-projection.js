@@ -17,6 +17,7 @@ import {
   validObservedAt,
 } from "./local-companion-usage-model.js";
 import { createAccountingPricer } from "./replay-safe-accounting-cache.js";
+import { restoreTransportedLocalCatalogContext } from "./local-catalog-context.js";
 import {
   forEachLocalCollectorRecord,
   readLocalCollectorRecordSummary,
@@ -60,8 +61,16 @@ function safeText(value) {
 export async function readLocalCollectorProjection(
   stateFile,
   nowMs,
-  { summarizeUsageEvents = true, declaredSpeedBaselines = [] } = {},
+  {
+    summarizeUsageEvents = true,
+    declaredSpeedBaselines = [],
+    // The read catalog's transport, or null for a compiled-identity catalog:
+    // the collector figures recognise and price under the same catalog as
+    // the unified projection, so the two stay in parity.
+    catalog = null,
+  } = {},
 ) {
+  const catalogContext = await restoreTransportedLocalCatalogContext(catalog);
   let state;
   try {
     state = await readLocalCollectorState({ stateFile, includeRecords: false });
@@ -78,7 +87,7 @@ export async function readLocalCollectorProjection(
       latestRecordAt: null,
       firstExportableRecordAt: null,
       latestExportableRecordAt: null,
-      usage: summarizeUsage([], nowMs),
+      usage: summarizeUsage([], nowMs, catalogContext),
       quota: latestQuotaProjection([]),
       tools: summarizeToolClasses([]),
       timeline: {
@@ -116,7 +125,7 @@ export async function readLocalCollectorProjection(
   const toolCounts = Object.fromEntries([...KNOWN_TOOL_CLASSES].map((toolClass) => [toolClass, 0]));
   const recordCounts = indexedSummary?.recordCounts
     ?? { usage: 0, quota: 0, tools: 0, other: 0 };
-  const pricer = createAccountingPricer();
+  const pricer = createAccountingPricer({ catalog: catalogContext });
   const recentStartMs = nowMs - RECENT_TIMELINE_DAYS * 24 * 60 * 60 * 1_000;
   const timelineBuckets = new Map();
   const sparkTimelineBuckets = new Map();
@@ -360,7 +369,7 @@ function summarizeToolClasses(records) {
   return { total, counts };
 }
 
-function summarizeUsage(records, nowMs) {
+function summarizeUsage(records, nowMs, catalogContext) {
   const periods = [
     { summary: newUsagePeriod("24h", "Last 24 hours"), start: nowMs - 24 * 60 * 60 * 1_000 },
     { summary: newUsagePeriod("7d", "Last 7 days"), start: nowMs - 7 * 24 * 60 * 60 * 1_000 },
@@ -370,7 +379,7 @@ function summarizeUsage(records, nowMs) {
       start: nowMs - RECENT_TIMELINE_DAYS * 24 * 60 * 60 * 1_000,
     },
   ];
-  const pricer = createAccountingPricer();
+  const pricer = createAccountingPricer({ catalog: catalogContext });
   for (const record of records) {
     if (record.kind !== "codex_rollout_usage_snapshot") continue;
     const observedMs = validObservedAt(record);

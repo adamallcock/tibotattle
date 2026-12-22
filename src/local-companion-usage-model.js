@@ -12,13 +12,11 @@ import {
   sanitizeQuotaLimitId,
 } from "@app-usagemonitor/quota-analysis";
 import { TELEMETRY_PLAN_TYPES } from "@app-usagemonitor/telemetry-contract";
+import { OPENAI_CODEX_SPARK_MODEL_ID } from "./export/index.js";
 import {
-  codexModelApiPriceEquivalentApplicable,
-  codexModelPricingStatus,
-  codexUsageAllowanceTrack,
-  OPENAI_CODEX_SPARK_MODEL_ID,
-  recognizedCodexModelId,
-} from "./export/index.js";
+  COMPILED_LOCAL_CATALOG_CONTEXT,
+  LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH,
+} from "./local-catalog-context.js";
 
 // The companion's usage-accounting projection model, shared verbatim between
 // its two evidence sources: the bounded recent collector state and the unified
@@ -206,12 +204,10 @@ export function addComponentCosts(target, components, priced) {
   }
 }
 
+// Compiled recognition: a projection recognises under its pricer's catalog
+// (below), and this helper is the compiled default for every other caller.
 export function safeModel(model) {
-  return recognizedCodexModelId(model) ?? "unknown";
-}
-
-function modelPricingStatus(model) {
-  return codexModelPricingStatus(model);
+  return COMPILED_LOCAL_CATALOG_CONTEXT.recognition.safeCodexModel(model);
 }
 
 export function safeSpeed(speed) {
@@ -235,7 +231,12 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
     .map(([key, value]) => [key, value ?? 0]));
   const totalTokens = recorded.totalTokens ?? 0;
   if (totalTokens === 0) return null;
-  const model = safeModel(record.model);
+  // Model identity, pricing status and allowance track follow the catalog
+  // the pricer prices under, so a model is recognised exactly where it is
+  // priced (the compiled catalog without a catalog-bound pricer).
+  const catalog = pricer?.catalog ?? COMPILED_LOCAL_CATALOG_CONTEXT;
+  const recognition = catalog.recognition;
+  const model = recognition.safeCodexModel(record.model);
   const pricingComponents = { ...recorded.components };
   // The combined output alias is intentionally absent when the selected
   // representation is the split. It is not a missing billable component.
@@ -279,7 +280,7 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
   const rawCost = Number(priced.totalUsd);
   const priceCardIds = Array.isArray(priced.selectedPriceCardIds)
     ? [...new Set(priced.selectedPriceCardIds.filter((id) => (
-      typeof id === "string" && id.length > 0 && id.length <= 128
+      typeof id === "string" && id.length > 0 && id.length <= LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH
     )))].sort()
     : [];
   const priceCardBreakdown = Array.isArray(priced.priceCardBreakdown)
@@ -288,7 +289,7 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
       && typeof item === "object"
       && typeof item.priceCardId === "string"
       && item.priceCardId.length > 0
-      && item.priceCardId.length <= 128
+      && item.priceCardId.length <= LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH
       && Number.isSafeInteger(item.events)
       && item.events >= 0
       && typeof item.costUsd === "string"
@@ -314,7 +315,7 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
       costUsd: item.costUsd,
     }))
     : [];
-  const allowanceTrack = codexUsageAllowanceTrack(record.model, {
+  const allowanceTrack = recognition.codexUsageAllowanceTrack(record.model, {
     observedAt: record.observedAt,
     threadSource: record.surfaceClassification?.threadSource,
   });
@@ -325,11 +326,11 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
       eventTime: record.observedAt,
       standardPriceCardIds: priceCardIds,
     }),
-    modelPricingStatus: modelPricingStatus(record.model),
+    modelPricingStatus: recognition.codexModelPricingStatus(record.model),
     modelAllowanceTrack: allowanceTrack,
     modelApiPriceEquivalentApplicable:
       allowanceTrack === "primary"
-        && codexModelApiPriceEquivalentApplicable(record.model),
+        && recognition.codexModelApiPriceEquivalentApplicable(record.model),
     isSeparateAllowance: allowanceTrack !== "primary",
     isSpark: model === SPARK_MODEL,
     components,
@@ -370,14 +371,14 @@ export function newUsagePeriod(id, label, { includeSpark = true } = {}) {
     componentCosts: emptyComponentCosts(),
     apiPriceEquivalentUsd: 0,
     apiPriceEquivalentUsdExact: null,
-    priceCardIds: [],
-    priceCardBreakdown: {},
+    priceCardIds: new Set(),
+    priceCardBreakdown: Object.create(null),
     pricingCoverage: {
       fullyPricedEvents: 0,
       partiallyPricedEvents: 0,
       unpricedEvents: 0,
     },
-    byModel: {},
+    byModel: Object.create(null),
     bySpeed: emptyDimension(KNOWN_SPEEDS),
     byApiServiceTier: emptyDimension(KNOWN_API_TIERS),
     bySurface: emptyDimension(KNOWN_SURFACES),
@@ -497,10 +498,24 @@ export function addUsageToPeriod(period, projection) {
     // table reads the same whichever source produced the period.
     components: emptyComponents(),
     componentCosts: emptyComponentCosts(),
+    pricingCoverage: {
+      fullyPricedEvents: 0,
+      partiallyPricedEvents: 0,
+      unpricedEvents: 0,
+    },
   };
   modelSummary.events += 1;
   modelSummary.totalTokens += projection.totalTokens;
   modelSummary.apiPriceEquivalentUsd += projection.apiPriceEquivalentUsd;
+  // Catalog recognition is current. Coverage follows the event's price at
+  // the time it occurred, with the same classification in both summaries.
+  const coverageField = projection.pricingCoverageStatus === "fully_priced"
+    ? "fullyPricedEvents"
+    : projection.pricingCoverageStatus === "partially_priced"
+      ? "partiallyPricedEvents"
+      : "unpricedEvents";
+  modelSummary.pricingCoverage[coverageField] += 1;
+  period.pricingCoverage[coverageField] += 1;
   addComponents(modelSummary.components, projection.components);
   addComponentCosts(
     modelSummary.componentCosts,
@@ -517,7 +532,7 @@ export function addUsageToPeriod(period, projection) {
       );
   }
   for (const id of projection.priceCardIds) {
-    if (!period.priceCardIds.includes(id)) period.priceCardIds.push(id);
+    period.priceCardIds.add(id);
   }
   for (const item of projection.priceCardBreakdown) {
     const row = period.priceCardBreakdown[item.priceCardId] ?? {
@@ -542,12 +557,6 @@ export function addUsageToPeriod(period, projection) {
   } else {
     period.accountAttribution.unattributedEvents += 1;
   }
-  if (projection.pricingCoverageStatus === "fully_priced") {
-    period.pricingCoverage.fullyPricedEvents += 1;
-  } else if (projection.pricingCoverageStatus === "partially_priced") {
-    period.pricingCoverage.partiallyPricedEvents += 1;
-  }
-  else period.pricingCoverage.unpricedEvents += 1;
 }
 
 function finalizeDimension(dimension) {

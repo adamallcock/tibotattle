@@ -460,14 +460,43 @@ the owning kernel and analytics gates on the merged tree. This fix branch's
 focused checks do not qualify its retained branch-local kernel closure, deployment
 or combined performance; those remain integrator gates.
 
+## Signed model catalog
+
+The default selection uses the running kernel's compiled rates and the
+version 1 compatibility stamp. A signed version 3 can bootstrap a store
+without historical signatures. Loading a file does not change the selected
+catalog. Explicit pins bind recognition, effective-dated prices and public
+metadata to one digest. Before a production selection change, compare
+retained evidence and approve any historical differences. The next full
+refresh processes the recorded days in bounded batches.
+
+The runtime can read the six catalog control tables. Only a separately
+provisioned operator job may append to them. The schema owner applies
+`postgres/catalog-operator-grants.sql` after the runtime grant checks.
+Keep this identity separate from the web service and scheduled refreshes.
+
+The database qualification image includes both the primary and catalog
+migration series. A fresh or resumed transfer checks both histories against
+the ordered filenames and checksums in that checkout. Only verified history
+tables are exempt from the application data check on a fresh target.
+Qualification and fast-path seed readback require read-only runtime access
+to both histories. Independently seeded databases can record different
+migration times. The comparison validates each timestamp and requires
+identical versions, filenames and checksums.
+
+See [hosted review and recovery](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md)
+for the deployment lineage, operator commands and proof limits. Run
+`npm run catalog:manifest:check` here to check signing, then use
+`npm run catalog:e2e:check` and `npm run catalog:e2e:bundled:check` with a
+disposable PostgreSQL 17 cluster and the built Cloud Run jobs. These tests
+generate ephemeral keys. They never need the owner's signing credentials.
+
 ## Client classification compatibility
 
-The source contract accepts known `promax` plan attribution and the reviewed
-`gpt-6.1-sol` identity. This intake contract does not change the public allowance
-normalization or qualify installed-client uploads. The immutable catalog
-`catalog/manifest-0001.json` and its public model roster stay at their original
-identity; kernel11 and intake use the separately identified compiled v0.9 price
-registry. No catalog successor is loaded or activated by this change.
+The intake contract accepts known `promax` plan attribution and the reviewed
+`gpt-6.1-sol` identity. The original `catalog/manifest-0001.json` cutover
+record remains immutable. Catalog updates do not revise the upload contract,
+public allowance normalization or installed-client consent.
 
 Primary migration `0076_classification_correction_links.sql` follows the existing
 `0075_github_distribution_manifest_visibility.sql` without changing its bytes.
@@ -476,6 +505,19 @@ unknown-to-known classification link for the same owner, device, occurrence and
 clock. Nonclassification quantities and original typed rows stay immutable;
 effective readers validate the link and its activation receipt, and replay
 converges on the existing head. A differing quantity remains a conflict.
+
+The final catalog migration extends the method check from 0076 without
+replacing any existing evidence. Ordinary intake and owner maintenance
+both try v1 first. A correction to a newly cataloged Codex model can use
+`classification-correction-v2` only when the origin is bound to a signed
+catalog that recognizes it. Loading a manifest alone grants no permission.
+The same identity, duplicate, quantity and authorization checks still
+apply. Each proof records the active owner revision and epoch from
+`storage_owner_revisions` for the current source before publishing the
+new head. A fresh owner can correct a record before analytics delivery.
+Readers verify each stored link with its own method after rollback.
+Public views mask names that the selected catalog no longer recognizes.
+See [the migration and rollback checks](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md#preserve-existing-corrections-during-the-upgrade).
 
 For v1.2 usage only, a missing model and provider may be corrected to
 `gpt-6.3-astra` and `openai_codex` alongside the observed `persistent`
@@ -486,7 +528,7 @@ verified again when reading it. A partial parser, changed token count,
 changed identity or changed timestamp cannot use this rule.
 
 After reconciling duplicates, analytics can resolve a v1.2 name with an
-unknown provider against the compiled Codex catalog. Until review, public
+unknown provider against the selected Codex catalog. Until review, public
 analytics show it as unknown. The private submitted name stays intact so a
 later computation can recognize it. A literal `unknown` still requires a
 qualified replacement from the contributing device.

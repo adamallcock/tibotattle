@@ -60,6 +60,14 @@
  * is terminated, queued owners are refused, and the run writes nothing. A
  * failure's code is closed and content-free.
  *
+ * Catalog (S-BIND §7.2): the pool requires the run's catalog transfer
+ * (`catalog`, the binder's analyticsV2CatalogTransfer or the unbundled
+ * compiled transfer) and hands it to every Worker it spawns, owner and model
+ * block alike; each Worker binds it before any kernel module evaluates and
+ * checks its identity key against the main thread's. The pool checks only the
+ * transfer's closed shape (it reaches no binder): a missing or malformed one
+ * is ANALYTICS_V2_REFRESH_WORKERS_INVALID.
+ *
  * Determinism: an owner computation is a pure function of the run context,
  * the owner, its counts and the occurrences it loads (the same rows in the
  * same order, read from one snapshot); Workers share no state, and a retried
@@ -100,6 +108,9 @@ export const ANALYTICS_REFRESH_WORKER_BOUNDS = Object.freeze({ minimum: 1, maxim
 /** Bounds of the pool's concurrent loads (the run's snapshot read connections). */
 export const ANALYTICS_REFRESH_LOAD_CONCURRENCY_BOUNDS = Object.freeze({ minimum: 1, maximum: 8 });
 const SAFE_CODE = /^ANALYTICS_V2_[A-Z0-9_]+$/u;
+/** The binder's transfer schema and closed keys (src/analytics-v2/catalog-binding.ts). */
+const CATALOG_TRANSFER_SCHEMA = "analytics-v2-catalog-transfer-v2";
+const CATALOG_TRANSFER_KEYS = Object.freeze(["key", "manifestDigest", "manifestVersion", "mode", "payloadText", "schema"]);
 /** Thrown into a load whose Worker is gone, to stop its reads; never surfaced. */
 const ATTEMPT_GONE = Symbol("analytics-refresh-worker-attempt-gone");
 
@@ -143,12 +154,16 @@ export function analyticsRefreshWorkerPoolMinimumBytes(memoryBudgetBytes) {
  *   loadConcurrency?: number,
  *   workerUrl?: URL,
  *   createWorker?: (url: URL, options: object) => Worker,
+ *   catalog: object,
  * }} options
  */
 export function createAnalyticsRefreshOwnerPool({ workers, memoryBudgetBytes, poolBytes, loadConcurrency = 1, workerUrl,
-  createWorker, modelBlockSize = 10, modelFanOut = "auto", profileCapture = null } = {}) {
+  createWorker, modelBlockSize = 10, modelFanOut = "auto", profileCapture = null, catalog } = {}) {
   const model = ANALYTICS_REFRESH_WORKER_HEAP_MODEL;
-  if (!Number.isSafeInteger(modelBlockSize) || modelBlockSize < 1 || modelBlockSize > 70
+  if (catalog === null || typeof catalog !== "object" || Array.isArray(catalog)
+      || Object.keys(catalog).sort().join(",") !== CATALOG_TRANSFER_KEYS.join(",")
+      || catalog.schema !== CATALOG_TRANSFER_SCHEMA || typeof catalog.key !== "string" || catalog.key.length === 0
+      || !Number.isSafeInteger(modelBlockSize) || modelBlockSize < 1 || modelBlockSize > 70
       || !["auto", "all", "off"].includes(modelFanOut)
       || !Number.isSafeInteger(workers) || workers < ANALYTICS_REFRESH_WORKER_BOUNDS.minimum
       || workers > ANALYTICS_REFRESH_WORKER_BOUNDS.maximum
@@ -343,7 +358,7 @@ export function createAnalyticsRefreshOwnerPool({ workers, memoryBudgetBytes, po
       const childProfile = profileCapture?.grant("model-block", parent.profileId ?? null, parent.attempt);
       try {
         worker = spawn(url, { workerData: { ...(childProfile == null ? {} : { profileCapture: childProfile }), block: true, port: port2, task: parent.task,
-          context: parent.context, payloadBoundBytes, resultBoundBytes }, transferList: [port2],
+          context: parent.context, payloadBoundBytes, resultBoundBytes, catalog }, transferList: [port2],
           resourceLimits: { maxOldGenerationSizeMb: limitOf(child) / MIB,
             maxYoungGenerationSizeMb: model.youngGenerationBytes / MIB },
           env: {}, argv: [], stdout: false, stderr: false });
@@ -426,7 +441,7 @@ export function createAnalyticsRefreshOwnerPool({ workers, memoryBudgetBytes, po
     try {
       worker = spawn(url, {
         workerData: { ...(ownerProfile == null ? {} : { profileCapture: ownerProfile }), task: entry.task, context: entry.context,
-          modelBlockSize, modelFanOut: entry.alone ? "off" : modelFanOut },
+          modelBlockSize, modelFanOut: entry.alone ? "off" : modelFanOut, catalog },
         resourceLimits: { maxOldGenerationSizeMb: limitOf(entry) / MIB,
           maxYoungGenerationSizeMb: model.youngGenerationBytes / MIB },
         // The Worker inherits no environment and no argv: it reads neither.

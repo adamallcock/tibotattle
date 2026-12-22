@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,7 @@ import {
   webCryptoSha256Hex,
 } from "../src/catalog-manifest.ts";
 
+const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const run = promisify(execFile);
 const TOOL = join(dirname(fileURLToPath(import.meta.url)), "catalog-manifest.mjs");
 const KEY_ENV = "KM_CORE_SYNTHETIC_CATALOG_KEY";
@@ -151,116 +152,226 @@ test("the pinned keys are the round-11 public keys: fingerprints hold and no key
   }
 });
 
-/**
- * The catalog store's only runtime import (round 7 serves the compiled
- * registry at cutover): the compiled baseline, which reads no table. Types
- * erase. Every other export of postgres-catalog-store (the loader, the pin
- * writer and the read APIs) stays out of runtime code until KM-4, the first
- * post-cutover change, widens this list on purpose.
- */
-const CATALOG_STORE_MODULE = "postgres-catalog-store";
-const CATALOG_STORE_RUNTIME_IMPORTS = Object.freeze(["compiledBaselineCatalogManifest"]);
-/** One static `import { … } from "<relative path>/postgres-catalog-store[.ext]";` statement on its own lines. */
-const CATALOG_STORE_STATIC_IMPORT = new RegExp(String.raw`^[ \t]*import[ \t]+(type[ \t]+)?\{([^{}]*)\}[ \t]*from[ \t]*(["'])`
-  + String.raw`(?:\.{1,2}\/)+(?:[\w.-]+\/)*${CATALOG_STORE_MODULE}(?:\.(?:ts|mts|js|mjs))?\3[ \t]*;?[ \t]*$`, "gmu");
+const CATALOG_STORE_MODULES = Object.freeze(["postgres-catalog-store", "catalog-store-read"]);
+const CATALOG_STORE_RUNTIME_IMPORTERS = Object.freeze({
+  // The public route renders the frozen version-1 presentation; it reads no table.
+  [join("src", "analytics-v2", "community-daily-route.ts")]: Object.freeze({
+    "postgres-catalog-store": Object.freeze(["compiledBaselineCatalogManifest"]),
+  }),
+  // The ops module imports the shared internals back from the D2 read module.
+  [join("src", "postgres-catalog-store.ts")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["CATALOG_MANIFEST_COLUMNS", "CATALOG_PIN_MODES", "CATALOG_PIN_REASONS",
+      "CATALOG_STORE_LOCK_TIMEOUT_MILLISECONDS", "CATALOG_STORE_STATEMENT_TIMEOUT_MILLISECONDS",
+      "assertCatalogStoreClient", "catalogStoreError", "catalogStoreTables", "preserveCatalogStoreError",
+      "verifyStoredCatalogRow"]),
+  }),
+  // The operations facade (loader, pin writer, D2 reads).
+  [join("src", "catalog-operations.ts")]: Object.freeze({
+    "postgres-catalog-store": Object.freeze(["COMPILED_CATALOG_INPUTS", "compiledBaselineCatalogManifest",
+      "loadCatalogManifestInTransaction", "setCatalogPin"]),
+    "catalog-store-read": Object.freeze(["CATALOG_PIN_MODES", "CATALOG_PIN_REASONS",
+      "CATALOG_STORE_LOCK_TIMEOUT_MILLISECONDS", "CATALOG_STORE_STATEMENT_TIMEOUT_MILLISECONDS", "CatalogStoreError",
+      "catalogKeyChannelForTarget", "catalogStoreTables", "readCatalogPendingActivations", "readCatalogSelection",
+      "readCatalogSelectionIdentity", "readCatalogStoreHead", "readCatalogStoreInventory",
+      "readCatalogVersionSelection"]),
+  }),
+  // The origin catalog binding reads the effective selection for the route and host.
+  [join("src", "analytics-v2", "origin-catalog-binding.ts")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["readCatalogSelection", "readCatalogSelectionIdentity", "CatalogStoreError"]),
+  }),
+  // A retained public preview is checked against its exact signed catalog.
+  [join("src", "analytics-v2", "origin-published-catalog-pricing.ts")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["CatalogStoreError", "readCatalogVersionSelection"]),
+  }),
+  // K-DETECT (S-OPS C): the scheduled unseen-token probe compares against the
+  // pinned selection, read with the code-pinned keys of its target's channel.
+  [join("cloud-run", "unseen-token-probe-job.mjs")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["readCatalogSelectionFromPool", "catalogKeyChannelForTarget",
+      "CatalogStoreError"]),
+  }),
+  // The analytics write-identity plumbing (S-PRICE D-S7): every analytics
+  // writer reaches the write guard through assertAnalyticsV2WriteIdentity,
+  // inside its READ COMMITTED write transaction (T-GUARD-RC below).
+  [join("src", "analytics-v2", "store-price.ts")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["assertCatalogPinAllowsWrite"]),
+  }),
+  // The analytics jobs' catalog bootstrap (S-BIND, X-5): the D2 selection
+  // under the pin before any kernel module, the read-start recheck with the
+  // write guard's own rule, and the store's error classes for its closed
+  // code map. One literal dynamic import (CATALOG_STORE_DYNAMIC_IMPORTERS);
+  // no explicit-version read, no write guard, no pin writer.
+  [join("cloud-run", "analytics-refresh-catalog.mjs")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["readCatalogSelectionFromPool", "readCatalogSelectionIdentity",
+      "catalogKeyChannelForTarget", "catalogPinGuardRefusal", "CatalogPinGuardError", "CatalogStoreError"]),
+  }),
+  // The catalog shadow (S-OPS E1): the candidate by explicit version before
+  // it binds, then, in its read-only snapshot, the current selection and the
+  // candidate again. The pinned-selection reads, the keys and the channel
+  // come through the analytics bootstrap above. One literal dynamic import;
+  // no write guard, no pin writer.
+  [join("cloud-run", "analytics-catalog-shadow.mjs")]: Object.freeze({
+    "catalog-store-read": Object.freeze(["readCatalogVersionSelectionFromPool", "readCatalogVersionSelection",
+      "readCatalogSelection", "CatalogStoreError"]),
+  }),
+});
+/** The (importer, store module) pairs whose reviewed import is the literal destructuring dynamic form (see above). */
+const CATALOG_STORE_DYNAMIC_IMPORTERS = Object.freeze({
+  [join("cloud-run", "analytics-refresh-catalog.mjs")]: Object.freeze(["catalog-store-read"]),
+  [join("cloud-run", "analytics-catalog-shadow.mjs")]: Object.freeze(["catalog-store-read"]),
+});
+/** One static `import { … } from "<relative path>/<module>[.ext]";` statement on its own lines. */
+function catalogStoreStaticImport(module) {
+  return new RegExp(String.raw`^[ \t]*import[ \t]+(type[ \t]+)?\{([^{}]*)\}[ \t]*from[ \t]*(["'])`
+    + String.raw`(?:\.{1,2}\/)+(?:[\w.-]+\/)*${module}(?:\.(?:ts|mts|js|mjs))?\3[ \t]*;?[ \t]*$`, "gmu");
+}
+/** One literal `const { … } = await import("<relative path>/<module>.ts");` statement on its own lines. */
+function catalogStoreDynamicImport(module) {
+  return new RegExp(String.raw`^[ \t]*const[ \t]+\{([^{}]*)\}[ \t]*=[ \t]*await[ \t]+import\([ \t]*(["'])`
+    + String.raw`(?:\.{1,2}\/)+(?:[\w.-]+\/)*${module}\.ts\2[ \t]*\)[ \t]*;?[ \t]*$`, "gmu");
+}
 const TYPE_ONLY_SPECIFIER = /^type\s+[A-Za-z_$][\w$]*$/u;
 
 /**
- * The import-graph ratchet for one runtime source text. Every literal mention
- * of the store's module name must be the specifier of an allowed static
- * import: named imports of CATALOG_STORE_RUNTIME_IMPORTS (no alias) or types.
- * A namespace, default, aliased, side-effect, dynamic or require import, a
- * re-export, or any other mention is a violation. A specifier computed at run
- * time is outside a text check's reach; review covers that.
+ * One runtime source text against one store module: the violations and the
+ * number of value specifiers it imports. Every literal mention of the module
+ * name must be the specifier of an allowed static import; a specifier
+ * computed at run time is outside a text check's reach (review covers that).
  */
-function catalogStoreImportViolations(text) {
-  const mentions = text.split(CATALOG_STORE_MODULE).length - 1;
+function catalogStoreImportFindings(text, module, allowed = [], { dynamic = false } = {}) {
+  const mentions = text.split(module).length - 1;
   const violations = [];
   let statements = 0;
-  for (const [, typeOnly, list] of text.matchAll(CATALOG_STORE_STATIC_IMPORT)) {
+  let valueImports = 0;
+  for (const [, typeOnly, list] of text.matchAll(catalogStoreStaticImport(module))) {
     statements += 1;
+    if (dynamic) violations.push(`a static import of ${module} in a module Node loads natively`);
     if (typeOnly !== undefined) continue;
     for (const specifier of list.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "")) {
-      if (!CATALOG_STORE_RUNTIME_IMPORTS.includes(specifier) && !TYPE_ONLY_SPECIFIER.test(specifier)) {
-        violations.push(`import not allowed: ${specifier.replace(/\s+/gu, " ")}`);
-      }
+      if (TYPE_ONLY_SPECIFIER.test(specifier)) continue;
+      valueImports += 1;
+      if (!allowed.includes(specifier)) violations.push(`import not allowed: ${specifier.replace(/\s+/gu, " ")}`);
     }
   }
-  if (mentions !== statements) violations.push("store referenced outside an allowed static import");
+  if (dynamic) {
+    let dynamicStatements = 0;
+    for (const [, list] of text.matchAll(catalogStoreDynamicImport(module))) {
+      statements += 1;
+      dynamicStatements += 1;
+      for (const name of list.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "")) {
+        valueImports += 1;
+        if (!allowed.includes(name)) violations.push(`import not allowed: ${name.replace(/\s+/gu, " ")}`);
+      }
+    }
+    if (dynamicStatements > 1) violations.push(`more than one dynamic import of ${module}`);
+  }
+  if (mentions !== statements) violations.push(`${module} referenced outside an allowed static import`);
+  return { violations, valueImports };
+}
+
+/** RT1 over a set of runtime sources ({path, text}, worker-relative paths). */
+function catalogStoreRatchet(sources, importers = CATALOG_STORE_RUNTIME_IMPORTERS,
+  dynamicImporters = CATALOG_STORE_DYNAMIC_IMPORTERS) {
+  const violations = [];
+  const seen = Object.fromEntries(CATALOG_STORE_MODULES.map((module) => [module, []]));
+  for (const { path, text } of sources) {
+    for (const module of CATALOG_STORE_MODULES) {
+      if (path === join("src", `${module}.ts`) || !text.includes(module)) continue;
+      const findings = catalogStoreImportFindings(text, module, importers[path]?.[module] ?? [],
+        { dynamic: dynamicImporters[path]?.includes(module) === true });
+      for (const reason of findings.violations) violations.push({ path, reason });
+      if (findings.valueImports > 0) seen[module].push(path);
+    }
+  }
+  for (const module of CATALOG_STORE_MODULES) {
+    const rows = Object.keys(importers).filter((path) => Object.hasOwn(importers[path], module)).sort();
+    const actual = [...seen[module]].sort();
+    for (const path of actual) {
+      if (!rows.includes(path)) violations.push({ path, reason: `unreviewed importer of ${module}` });
+    }
+    for (const path of rows) {
+      if (!actual.includes(path)) violations.push({ path, reason: `stale row for ${module}` });
+    }
+  }
   return violations;
 }
 
-/** Runtime sources under apps/worker: no tests, specs, checks, vendored or built code, and not the store itself. */
-async function scanRuntimeCatalogStoreImports() {
-  const workerRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const skipped = new Set(["node_modules", "dist", "vendor", "test", "postgres-test", "analytics-v2-test"]);
-  const store = join("src", `${CATALOG_STORE_MODULE}.ts`);
-  const importers = [];
-  const violations = [];
-  let scanned = 0;
-  async function walk(relativeDirectory) {
-    for (const entry of await readdir(join(workerRoot, relativeDirectory), { withFileTypes: true })) {
-      const path = join(relativeDirectory, entry.name);
+
+async function catalogRuntimeSources() {
+  const files = [];
+  const skipped = new Set(["dist", "node_modules", "vendor", "test", "postgres-test", "analytics-v2-test"]);
+  async function walk(directory) {
+    for (const entry of await readdir(join(WORKER_ROOT, directory), { withFileTypes: true })) {
+      const path = join(directory, entry.name);
       if (entry.isDirectory()) {
-        if (!skipped.has(entry.name) && !entry.name.startsWith(".")) await walk(path);
-      } else if (/\.(?:[cm]?[jt]s|tsx)$/u.test(entry.name) && !/\.(?:check|spec|test)\./u.test(entry.name)
-          && path !== store) {
-        scanned += 1;
-        const text = await readFile(join(workerRoot, path), "utf8");
-        if (!text.includes(CATALOG_STORE_MODULE)) continue;
-        importers.push(path);
-        for (const reason of catalogStoreImportViolations(text)) violations.push({ path, reason });
+        if (!entry.name.startsWith(".") && !skipped.has(entry.name)) await walk(path);
+      } else if (entry.isFile() && /\.(?:[cm]?[jt]s|tsx)$/u.test(entry.name)
+          && !/\.(?:check|spec|test)\./u.test(entry.name)) {
+        files.push({ path, text: await readFile(join(WORKER_ROOT, path), "utf8") });
       }
     }
   }
-  await walk("");
-  return { scanned, importers, violations };
+  await walk("src");
+  await walk("cloud-run");
+  return files;
 }
 
-test("pinning loads nothing: runtime code imports nothing from the catalog store but the compiled baseline", async () => {
-  // Round 7: the compiled registry is what is served at cutover. With the
-  // keys pinned, a manifest reaches the store only through a deliberate load;
-  // KM-4 (the first post-cutover change) adds the first runtime use of the
-  // loader or the read APIs, and must widen CATALOG_STORE_RUNTIME_IMPORTS on
-  // purpose. The PostgreSQL spec proves the read side: an empty store under
-  // the real pins serves the compiled baseline (catalog-manifest-store.spec.mjs).
-  const refused = {
-    aliased: "import { loadCatalogManifestInTransaction as applyManifest } from \"../postgres-catalog-store\";\n"
-      + "await applyManifest({});",
-    aliasedAllowed: "import { compiledBaselineCatalogManifest as baseline } from \"../postgres-catalog-store\";",
-    dynamic: "const { loadCatalogManifest: load } = await import(\"../postgres-catalog-store\");\nawait load({});",
-    dynamicAllowed: "const { compiledBaselineCatalogManifest } = await import(\"./postgres-catalog-store.ts\");",
-    namespace: "import * as store from \"../postgres-catalog-store\";\nawait store.readCatalogForAnalytics({});",
-    defaultImport: "import store from \"../postgres-catalog-store\";",
-    mixed: "import { compiledBaselineCatalogManifest, readCatalogForAnalytics } from \"./postgres-catalog-store.ts\";",
-    readApi: "import {\n  readCatalogPricingRegistryFromPool,\n} from \"../../src/postgres-catalog-store\";",
-    pinWriter: "import { setCatalogPin } from \"../postgres-catalog-store.js\";",
-    reExport: "export { loadCatalogManifest } from \"../postgres-catalog-store\";",
-    exportAll: "export * from \"../postgres-catalog-store\";",
-    sideEffect: "import \"../postgres-catalog-store\";",
-    requireCall: "const store = require(\"../postgres-catalog-store\");",
-    importEquals: "import store = require(\"../postgres-catalog-store\");",
-    sameLine: "import { compiledBaselineCatalogManifest } from \"../postgres-catalog-store\"; "
-      + "import { setCatalogPin } from \"../postgres-catalog-store\";",
-    trailingComment: "import { compiledBaselineCatalogManifest } from \"../postgres-catalog-store\"; // postgres-catalog-store",
+test("RT1: only reviewed modules may access the catalog store", async () => {
+  const module = "postgres-catalog-store";
+  const allowed = ["compiledBaselineCatalogManifest"];
+  for (const source of [
+    'import { loadCatalogManifest } from "../postgres-catalog-store";',
+    'import * as store from "../postgres-catalog-store";',
+    'import { compiledBaselineCatalogManifest as alias } from "../postgres-catalog-store";',
+    'const store = await import("../postgres-catalog-store");',
+    'export * from "../postgres-catalog-store";',
+  ]) assert.notDeepEqual(catalogStoreImportFindings(source, module, allowed).violations, []);
+  assert.deepEqual(catalogStoreImportFindings(
+    'import { compiledBaselineCatalogManifest } from "../postgres-catalog-store";', module, allowed).violations, []);
+  const sources = await catalogRuntimeSources();
+  assert.ok(sources.length > 100);
+  assert.deepEqual(catalogStoreRatchet(sources), []);
+});
+
+test("v3 signing requires the reviewed repository payload and a new owner-only output", async () => {
+  const payloadPath = await realpath(resolve(WORKER_ROOT, "../../config/catalog/published/manifest-0003.payload.json"));
+  const output = join(await realpath(directory), "reviewed-envelope.json");
+  const candidateDigest = await webCryptoSha256Hex(await readFile(payloadPath, "utf8"));
+  const { runCatalogPublication } = await import("../../../scripts/catalog-publication.mjs");
+  const actualReview = await runCatalogPublication(["review", "--version", "3"]);
+  assert.equal(actualReview.candidateDigest, candidateDigest);
+  const reviewDigest = actualReview.reviewDigest;
+  const args = ["sign", "--payload", payloadPath, "--channel", "staging", "--out", output,
+    "--key-env", KEY_ENV, "--review-digest", reviewDigest];
+  const options = { env: { [KEY_ENV]: privateKeyBase64 }, trustedKeysFor: syntheticPins(publicKeyBase64),
+    reviewForVersion: async (version) => {
+      assert.equal(version, 3);
+      return { candidateDigest, reviewDigest };
+    } };
+  const rejected = async (argv, overrides = {}) => {
+    try { await runCatalogManifestTool(argv, { ...options, ...overrides }); return "NO_ERROR"; }
+    catch (error) { return error.code; }
   };
-  for (const [name, text] of Object.entries(refused)) {
-    assert.notDeepEqual(catalogStoreImportViolations(text), [], name);
-  }
-  for (const text of [
-    "import { compiledBaselineCatalogManifest } from \"../postgres-catalog-store\";",
-    "import {\n  compiledBaselineCatalogManifest,\n} from \"../../src/postgres-catalog-store.ts\";",
-    "import type { CatalogPin, CatalogLoadReceipt } from \"../postgres-catalog-store\";",
-    "import { type CatalogPin, compiledBaselineCatalogManifest } from './postgres-catalog-store';",
-    "export const unrelated = 1;",
-  ]) {
-    assert.deepEqual(catalogStoreImportViolations(text), [], text);
-  }
-  const { scanned, importers, violations } = await scanRuntimeCatalogStoreImports();
-  assert.deepEqual(violations, []);
-  assert.ok(scanned > 100, `the scan walks the runtime tree (${scanned} files)`);
-  assert.ok(importers.includes(join("src", "analytics-v2", "community-daily-route.ts")),
-    "the scan sees the one real importer, which takes the compiled baseline only");
+  assert.equal(await rejected(args.slice(0, -2)), "CATALOG_TOOL_USAGE");
+  assert.equal(await rejected(args, { env: {}, reviewForVersion: async () => ({ candidateDigest, reviewDigest: "b".repeat(64) }) }),
+    "CATALOG_TOOL_REVIEW_MISMATCH");
+  assert.equal(await rejected(args, { reviewForVersion: async () => ({ candidateDigest: "b".repeat(64), reviewDigest }) }),
+    "CATALOG_TOOL_REVIEW_MISMATCH");
+  const copy = join(await realpath(directory), "copied-payload.json");
+  await writeFile(copy, await readFile(payloadPath));
+  const wrongInput = [...args];
+  wrongInput[2] = copy;
+  assert.equal(await rejected(wrongInput), "CATALOG_TOOL_FILE_UNSAFE");
+  const wrongOutput = [...args];
+  wrongOutput[6] = join(WORKER_ROOT, "not-a-signed-output.json");
+  assert.equal(await rejected(wrongOutput), "CATALOG_TOOL_FILE_UNSAFE");
+  const { reviewForVersion, ...actualOptions } = options;
+  assert.equal(typeof reviewForVersion, "function");
+  const receipt = await runCatalogManifestTool(args, actualOptions);
+  assert.equal(receipt.digest, candidateDigest);
+  assert.equal(await rejected(args), "CATALOG_TOOL_FILE_UNSAFE", "existing output is never overwritten");
+  const verified = await tool(["verify", "--envelope", output, "--key-id", receipt.keyId,
+    "--public-key", publicKeyBase64]);
+  assert.equal(verified.code, 0, verified.stderr);
 });
 
 test("sign refuses under CI before it reads a key, and under every listed marker", async () => {

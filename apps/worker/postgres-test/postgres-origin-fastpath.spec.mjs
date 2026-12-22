@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { createServer } from "vite";
 import { validateTelemetryV12Envelope } from "@app-usagemonitor/telemetry-contract";
-import { applyPostgresMigrations } from "../scripts/postgres-migrations.mjs";
+import { applyCurrentPostgresMigrations } from "../scripts/postgres-migrations.mjs";
 import { createPostgresTestV12DayManifestDispatch } from "../cloud-run/postgres-test-dispatch.mjs";
 import { registerContributionEnvelope } from "../cloud-run/contribution-envelope-registry.mjs";
 
@@ -182,7 +182,7 @@ async function withSchemas(prefix, run) {
       await base.query(`CREATE SCHEMA "${schema}"`);
       created.push(schema);
     }
-    await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
+    await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
     const nowIso = new Date().toISOString();
     await base.query(`UPDATE "${primarySchema}"."collection_controls"
         SET revision=2, control_state='operational', enrollment_enabled=true,

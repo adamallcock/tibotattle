@@ -10,6 +10,10 @@ import { applyPostgresMigrations as applyStockMigrations, readPostgresMigrations
 import { loadExpansionReaders, compareExpansionRead } from "../scripts/gcp-read-expansion-ab.mjs";
 import { applyStockAndStagedMigrations, stagedOrPromotedMigrationName } from "./staged-migrations-harness.mjs";
 import analyticsV2Config from "../vitest.analytics-v2.config.mjs";
+import { CATALOG_E2E_MODEL, catalogE2eSequence } from "../scripts/catalog-e2e-fixtures.mjs";
+import {
+  prepareScaleSchema, scaleUsage, scaleV12DomainManifest, seedScaleDevice, seedScaleParticipant, stageScaleV12Day,
+} from "./fixtures/classification-scale.mjs";
 import {
   CORRECTED_TOTALS,
   D1,
@@ -93,6 +97,9 @@ before(async () => {
   modules = {
     owners: await load("/src/analytics-v2/owners.ts"),
     occurrences: await load("/src/analytics-v2/occurrence-source.ts"),
+    catalogPreview: await load("/src/analytics-v2/catalog-source-preview.ts"),
+    catalogReplay: await load("/src/analytics-v2/catalog-replay-source.ts"),
+    catalogLocks: await load("/src/analytics-v2/catalog-shadow-state.ts"),
     devices: await load("/src/analytics-v2/devices.ts"),
     queued: await load("/src/analytics-v2/queued-days.ts"),
     pin: await load("/src/analytics-v2/pin.ts"),
@@ -125,6 +132,101 @@ after(async () => {
 });
 
 const context = (runtime) => ({ pool, schema: fixtures[runtime].schema, nowMs: NOW_MS });
+
+test("catalog preview rebuilds a recorded owner-day from reconciled sources without writes",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const owner = fixtures.active.owners.bravo;
+    const options = { owner, day: D1, maxCandidates: 10 };
+    const first = await modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"), options);
+    const again = await modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"), options);
+    assert.deepEqual(again, first, "source proof and result are deterministic");
+    assert.equal(first.candidates, 1);
+    assert.match(first.evidenceSha256, /^[0-9a-f]{64}$/u);
+    assert.equal(first.daily.counts.usage, 1);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { ...options, day: D3 }), /ANALYTICS_V2_CATALOG_PREVIEW_SOURCE_UNAVAILABLE/u);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { ...options, maxCandidates: 0 }), /ANALYTICS_V2_CATALOG_PREVIEW_LIMIT/u);
+    await assert.rejects(modules.catalogPreview.previewAnalyticsV2CatalogOwnerDay(context("active"),
+      { owner: fixtures.active.owners.alpha, day: D1, maxCandidates: 1 }));
+  });
+
+test("source fingerprints can be rechecked in an existing transaction", { skip: SKIP, timeout: 120_000 }, async () => {
+  const ctx = context("active");
+  const ownerDigest = fixtures.active.owners.bravo.ownerDigest;
+  const options = { ownerDigest, fromDay: D1, throughDay: D1 };
+  const expected = await modules.occurrences.readOwnerDayFingerprints(ctx, options);
+  const expectedWatermark = await modules.occurrences.readOwnerWatermarks(ctx, [ownerDigest]);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert.deepEqual(await modules.occurrences.readOwnerDayFingerprintsFromClient(
+      client, ctx.schema, ctx.nowMs, options), expected);
+    assert.deepEqual(await modules.occurrences.readOwnerWatermarksFromClient(
+      client, ctx.schema, ctx.nowMs, [ownerDigest]), expectedWatermark);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+});
+
+test("catalog replay ignores an erased identity outside the fresh eligible roster",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const ctx = context("active"), client = await pool.connect();
+    const old = fixtures.active.owners.alpha, fresh = fixtures.active.owners.bravo;
+    const options = { schema: ctx.schema, nowMs: ctx.nowMs, days: [D1, D2] };
+    try {
+      await client.query("BEGIN");
+      await modules.catalogLocks.lockCatalogShadowSources(client, ctx.schema);
+      // A contradictory receipt for an eligible digest must fail closed, even
+      // if the roster still looks active. PostgreSQL's trigger prevents this
+      // state in ordinary operation, so inject the read result here.
+      const contradictory = { query: (sql, binds) => sql.includes("storage_owner_erasure_receipts")
+        ? Promise.resolve({ rows: [{ "?column?": 1 }] }) : client.query(sql, binds) };
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplayProof(contradictory, options),
+        /ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE/u);
+      await client.query(`UPDATE "${ctx.schema}".participants SET state='deleting' WHERE id=$1`, [old.participantId]);
+      await client.query(`UPDATE "${ctx.schema}".storage_v11_owner_links SET state='erased' WHERE owner_digest=$1`, [old.ownerDigest]);
+      const receipt = await client.query(`SELECT owner_digest FROM "${ctx.schema}".storage_owner_erasure_receipts
+        WHERE owner_digest=$1`, [old.ownerDigest]);
+      assert.equal(receipt.rowCount, 1);
+      const proof = await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options);
+      assert.ok(!proof.evidenceOwners.get(D1).includes(old.ownerDigest));
+      assert.ok(proof.evidenceOwners.get(D1).includes(fresh.ownerDigest));
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
+test("catalog replay evidence changes when retained exclusions change under the source locks",
+  { skip: SKIP, timeout: 120_000 }, async () => {
+    const ctx = context("active"), client = await pool.connect();
+    const options = { schema: ctx.schema, nowMs: ctx.nowMs, days: [D1, D2] };
+    try {
+      await client.query("BEGIN");
+      const original = await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options);
+      assert.match(original, /^[0-9a-f]{64}$/u);
+      assert.equal(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options), original);
+      const proof = await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options);
+      assert.equal(proof.digest, original, "owner coverage and digest use the same evidence");
+      const evidence = proof.evidenceOwners;
+      assert.ok(evidence.get(D1).includes(fixtures.active.owners.alpha.ownerDigest));
+      assert.ok(evidence.get(D1).includes(fixtures.active.owners.bravo.ownerDigest));
+      await modules.catalogLocks.lockCatalogShadowSources(client, ctx.schema);
+      await client.query(`INSERT INTO "${ctx.schema}".community_aggregate_exclusions
+        (exclusion_id,participant_id,scope,reason_code,state,effective_at,created_at,created_by_digest)
+        VALUES ('synthetic-replay-race',$1,'community_weekly','manual_review','active',$2,$2,$3)`,
+      [fixtures.active.owners.alpha.participantId, `${D1}T00:00:00.000Z`, "c".repeat(64)]);
+      assert.notEqual(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(client, options), original);
+      const excluded = (await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(client, options)).evidenceOwners;
+      assert.ok(!excluded.get(D1).includes(fixtures.active.owners.alpha.ownerDigest));
+      assert.ok(excluded.get(D1).includes(fixtures.active.owners.bravo.ownerDigest));
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
 
 function only(rows, occurrenceId) {
   const matches = rows.filter((row) => row.occurrenceId === occurrenceId);
@@ -1343,4 +1445,226 @@ test("READ-EXPANSION: missing correction dictionaries cannot hide a later logica
     client.release();
     await readers.close();
   }
+});
+
+// A signed catalog can admit a model to v2 correction intake. The accepted
+// links remain independently verifiable after the pin rolls back.
+const K3_DAY = "2026-10-02";
+const K3_NEXT_DAY = "2026-10-03";
+const K3_EVENTS = 3;
+const K3_CONFLICT = { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" };
+const K3_PROMOTED = { provider: "openai_codex", modelId: CATALOG_E2E_MODEL };
+const k3Records = (day, patch = {}) => Array.from({ length: K3_EVENTS }, (_, index) => scaleUsage(12, day, index, patch));
+
+async function correctionV2Schema(label) {
+  const domainModule = {
+    ...await load("/src/postgres-typed-v12-domain.ts"),
+    ...await load("/src/postgres-typed-v12-admission.ts"),
+  };
+  const catalogStore = await load("/src/postgres-catalog-store.ts");
+  const catalogReads = await load("/src/catalog-store-read.ts");
+  const linkReader = await load("/src/postgres-classification-links.ts");
+  const schema = `analytics_v2_k3_${label}_${randomBytes(6).toString("hex")}`;
+  await pool.query(`CREATE SCHEMA "${schema}"`);
+  schemas.push(schema);
+  await applyStockMigrations({ role: "primary", schema, pool });
+  await applyStockMigrations({ role: "primary", series: "catalog", schema, pool });
+  await prepareScaleSchema(pool, schema, "active");
+  const { trustedKeys, envelopes } = await catalogE2eSequence();
+  // The anchor and its signed successor are loaded before either pin is used.
+  for (const { envelopeText } of envelopes.slice(0, 2)) {
+    await catalogStore.loadCatalogManifest({ pool, schema, envelopeText, trustedKeys });
+  }
+  const withClient = async (work) => {
+    const client = await pool.connect();
+    try { return await work(client); } finally { client.release(); }
+  };
+  const pin = async (version) => {
+    await withClient((client) => catalogStore.setCatalogPin({ client, schema, mode: "pinned", version,
+      reason: version === 3 ? "rollback" : "advance" }));
+    const selection = await withClient((client) => catalogReads.readCatalogSelection({
+      client, schema, trustedKeys, nowMs: Date.parse("2027-01-01T00:00:00Z"),
+    }));
+    assert.equal(selection.manifestVersion, version);
+    assert.ok(selection.verified);
+    const ids = new Set(selection.verified.manifest.models.filter((model) => model.provider === "openai_codex").map((model) => model.id));
+    return { ids, selection };
+  };
+  const { ids, selection } = await pin(4);
+  assert.ok(ids.has(CATALOG_E2E_MODEL));
+  const options = { schema: { primarySchema: schema } };
+  const domain = (models) => domainModule.createPostgresTypedV12Domain(pool, models === undefined ? options
+    : { ...options, classificationCatalog: { catalogedCodexModelIds: () => models } });
+  const scoped = () => ({ pool, schema, nowMs: Date.now() });
+  return {
+    schema, pin, ids, selection, domain, withClient, linkReader, scoped,
+    async owner(name) {
+      const participant = await seedScaleParticipant(pool, schema, name);
+      return { participant, principal: await seedScaleDevice(pool, schema, participant, name) };
+    },
+    stage: (owner, day, records) => stageScaleV12Day(domainModule, pool, schema, options, owner.principal, day, records),
+    async activate(target, owner, days) {
+      return target.activate(owner.principal, scaleV12DomainManifest(await target.createPredecessor(owner.principal), days));
+    },
+    async day(owner, day) {
+      const result = {};
+      for (const stream of ["usage", "quota", "session"]) {
+        result[stream] = (await modules.occurrences.readOwnerOccurrences(scoped(), {
+          ownerDigest: owner.participant.ownerDigest, stream, fromDay: K3_DAY, throughDay: K3_NEXT_DAY,
+        })).get(day) ?? [];
+      }
+      return result;
+    },
+    fingerprints: (owner) => modules.occurrences.readOwnerDayFingerprints(scoped(), {
+      ownerDigest: owner.participant.ownerDigest, fromDay: K3_DAY, throughDay: K3_NEXT_DAY,
+    }),
+    async evidence(owner, client = pool) {
+      return (await client.query(`SELECT to_jsonb(link) AS row FROM "${schema}".telemetry_classification_correction_links link
+        WHERE participant_id=$1 ORDER BY id`, [owner.participant.participantId])).rows;
+    },
+  };
+}
+
+// Mirror the production catalog-binding edge for the scheduled reader in an
+// isolated Vite module graph. The real binder and substitute supply the model
+// IDs. The ordinary graph remains compiled and is used after rollback.
+async function k3BoundUsage(k3, owner) {
+  const virtual = "\0k3-bound-telemetry-contract";
+  const contractPackage = "@app-usagemonitor/telemetry-contract";
+  let rebound = false;
+  const plugin = {
+    name: "k3-bound-occurrence-catalog",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (source === contractPackage && importer?.endsWith("/analytics-v2/occurrence-source.ts")) {
+        rebound = true;
+        return virtual;
+      }
+      if (source === contractPackage && importer === virtual) {
+        return this.resolve(source, resolve(WORKER_ROOT, "src/analytics-v2/occurrence-source.ts"), { skipSelf: true });
+      }
+      return null;
+    },
+    load(id) {
+      if (id !== virtual) return null;
+      return `export { canonicalTelemetryV11Json } from "${contractPackage}";\n`
+        + 'export { REVIEWED_CODEX_MODEL_IDS } from "/src/analytics-v2/catalog-bound-model-catalog.ts";';
+    },
+  };
+  const boundVite = await createServer({ root: WORKER_ROOT, configFile: false, logLevel: "error",
+    plugins: [plugin, ...analyticsV2Config.plugins], resolve: analyticsV2Config.resolve,
+    ssr: { noExternal: [contractPackage] },
+    server: { middlewareMode: true, hmr: false, watch: null }, appType: "custom" });
+  try {
+    const binder = await boundVite.ssrLoadModule("/src/analytics-v2/catalog-binding.ts");
+    const { manifestVersion, manifestDigest, verified } = k3.selection;
+    const identity = await binder.bindAnalyticsV2Catalog({ mode: "manifest", manifestVersion, manifestDigest,
+      payloadText: verified.payloadText });
+    assert.equal(identity.manifestVersion, 4);
+    const occurrences = await boundVite.ssrLoadModule("/src/analytics-v2/occurrence-source.ts");
+    assert.equal(rebound, true, "the scheduled reader uses the bound model catalog");
+    return (await occurrences.readOwnerOccurrences(k3.scoped(), { ownerDigest: owner.participant.ownerDigest,
+      stream: "usage", fromDay: K3_DAY, throughDay: K3_NEXT_DAY })).get(K3_DAY) ?? [];
+  } finally {
+    await boundVite.close();
+  }
+}
+
+async function k3PromotedOwner(k3) {
+  const owner = await k3.owner("promoted");
+  await k3.activate(k3.domain(), owner, [await k3.stage(owner, K3_DAY, k3Records(K3_DAY))]);
+  const initial = await k3.fingerprints(owner);
+  const provider = await k3.stage(owner, K3_DAY, k3Records(K3_DAY, { provider: "openai_codex" }));
+  assert.equal((await k3.activate(k3.domain(), owner, [provider])).replay, false);
+  const corrected = await k3.stage(owner, K3_DAY, k3Records(K3_DAY, K3_PROMOTED));
+  await assert.rejects(k3.activate(k3.domain(), owner, [corrected]), K3_CONFLICT, "v1 cannot name the new model");
+  assert.equal((await k3.activate(k3.domain(k3.ids), owner, [corrected])).replay, false);
+  const links = await k3.withClient((client) => k3.linkReader.readLinks(client, `"${k3.schema}"`,
+    owner.participant.participantId, "usage", k3Records(K3_DAY).map((record) => record.eventId)));
+  assert.deepEqual(links.map(({ method_version, kind }) => [method_version, kind]), [
+    ...Array(K3_EVENTS).fill(["classification-correction-v1", "usage-provider"]),
+    ...Array(K3_EVENTS).fill(["classification-correction-v2", "usage-model"]),
+  ]);
+  assert.ok(links.filter((link) => link.method_version === "classification-correction-v2")
+    .every((link) => JSON.parse(link.after_record_json).modelId === CATALOG_E2E_MODEL));
+  assert.notEqual((await k3.fingerprints(owner)).get(K3_DAY), initial.get(K3_DAY),
+    "the source fingerprint changes with the accepted correction chain");
+  return { owner, corrected };
+}
+
+test("K3(a) mixed v1/v2 correction links re-prove against immutable source evidence", {
+  skip: SKIP, timeout: 300_000,
+}, async () => {
+  const k3 = await correctionV2Schema("a");
+  const { owner } = await k3PromotedOwner(k3);
+  const fresh = await k3.owner("fresh");
+  await k3.activate(k3.domain(), fresh, [await k3.stage(fresh, K3_DAY, k3Records(K3_DAY, K3_PROMOTED))]);
+  const promoted = await k3.day(owner, K3_DAY);
+  const direct = await k3.day(fresh, K3_DAY);
+  const effective = (rows) => rows.map(({ occurrenceId, status, eventTime, recordJson }) =>
+    [occurrenceId, status, eventTime, recordJson]);
+  assert.equal(promoted.usage.length, K3_EVENTS);
+  assert.deepEqual(effective(promoted.usage), effective(direct.usage),
+    "a corrected chain composes like a fresh record under the same compiled public view");
+  const evidence = await k3.evidence(owner);
+  await assert.rejects(pool.query(`UPDATE "${k3.schema}".telemetry_classification_correction_links
+    SET kind=kind WHERE participant_id=$1`, [owner.participant.participantId]),
+  { code: "P1005", message: "telemetry_classification_correction_retained" });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL session_replication_role=replica");
+    const changed = await client.query(`UPDATE "${k3.schema}".telemetry_classification_correction_links
+      SET method_version='classification-correction-v1' WHERE participant_id=$1 AND method_version='classification-correction-v2'`,
+    [owner.participant.participantId]);
+    assert.equal(changed.rowCount, K3_EVENTS);
+    await assert.rejects(k3.linkReader.readLinks(client, `"${k3.schema}"`, owner.participant.participantId,
+      "usage", k3Records(K3_DAY).map((record) => record.eventId)),
+    { code: "POSTGRES_CLASSIFICATION_CORRECTION_INVALID" }, "v1 cannot re-prove a v2 model link");
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+  assert.deepEqual(await k3.evidence(owner), evidence, "rolled-back tampering leaves signed evidence unchanged");
+  assert.deepEqual(await k3.day(owner, K3_DAY), promoted);
+});
+
+test("K3(b) scheduled reads re-prove v2 after catalog rollback without admitting a new promotion", {
+  skip: SKIP, timeout: 300_000,
+}, async () => {
+  const k3 = await correctionV2Schema("b");
+  const { owner, corrected } = await k3PromotedOwner(k3);
+  const evidence = await k3.evidence(owner);
+  const before = await k3.fingerprints(owner);
+  const bound = await k3BoundUsage(k3, owner);
+  assert.deepEqual(bound.map(({ status, recordJson }) => [status, JSON.parse(recordJson).provider,
+    JSON.parse(recordJson).modelId]), Array(K3_EVENTS).fill(["compatible", "openai_codex", CATALOG_E2E_MODEL]),
+  "the signed catalog is bound to the scheduled reader before rollback");
+  const { ids: rolledBack } = await k3.pin(3);
+  assert.equal(rolledBack.has(CATALOG_E2E_MODEL), false);
+  // A first submission can preserve an unseen name. Submit an unknown event
+  // first so the next activation actually requests a correction of that event.
+  const later = await k3.stage(owner, K3_NEXT_DAY, k3Records(K3_NEXT_DAY));
+  assert.equal((await k3.activate(k3.domain(rolledBack), owner, [corrected, later])).replay, false);
+  const promoteAgain = await k3.stage(owner, K3_NEXT_DAY, k3Records(K3_NEXT_DAY, K3_PROMOTED));
+  await assert.rejects(k3.activate(k3.domain(rolledBack), owner, [corrected, promoteAgain]), K3_CONFLICT,
+    "the rolled-back catalog cannot authorize a new promotion");
+  assert.equal((await k3.activate(k3.domain(rolledBack), owner, [corrected, later])).replay, true);
+  const day = await k3.day(owner, K3_DAY);
+  assert.deepEqual(day.usage.map(({ status, recordJson }) => [status, JSON.parse(recordJson).provider,
+    JSON.parse(recordJson).modelId]), Array(K3_EVENTS).fill(["compatible", "unknown", "unknown"]),
+  "the compiled public view masks a model absent from the rolled-back catalog");
+  const fingerprints = await k3.fingerprints(owner);
+  assert.deepEqual([...fingerprints.keys()].sort(), [K3_DAY, K3_NEXT_DAY], "both days remain readable");
+  assert.equal(fingerprints.get(K3_DAY), before.get(K3_DAY), "unchanged retained evidence stays stable");
+  assert.deepEqual(await k3.evidence(owner), evidence, "rollback and later activation preserve earlier links");
+  const links = await k3.withClient((client) => k3.linkReader.readLinks(client, `"${k3.schema}"`,
+    owner.participant.participantId, "usage", k3Records(K3_DAY).map((record) => record.eventId)));
+  assert.equal(links.length, 2 * K3_EVENTS);
+  assert.ok(links.some((link) => link.method_version === "classification-correction-v2"
+    && JSON.parse(link.after_record_json).modelId === CATALOG_E2E_MODEL),
+  "the retained v2 proof still names the original model");
+  const next = await k3.day(owner, K3_NEXT_DAY);
+  assert.deepEqual(next.usage.map(({ recordJson }) => [JSON.parse(recordJson).provider, JSON.parse(recordJson).modelId]),
+    Array(K3_EVENTS).fill(["unknown", "unknown"]));
 });

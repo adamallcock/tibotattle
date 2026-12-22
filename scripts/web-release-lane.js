@@ -9,14 +9,25 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkI18nBrowserMirror } from "./generate-i18n-browser-mirror.js";
 import {
-  buildPublicModelCatalogMirror,
-  buildTelemetryBrowserMirror,
-  readVerifiedTelemetryBrowserMirror,
-} from "./generate-telemetry-browser-mirror.js";
-import {
   PUBLIC_RELEASE_MANIFEST_SCHEMA,
   PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN,
 } from "./public-release-provenance.js";
+import {
+  CATALOG_SOURCE_PATH,
+  CATALOG_IDENTITIES_PATH,
+  projectCatalogManifestFromSource,
+  updateCatalogIdentities,
+  validateCatalogSource,
+} from "./lib/catalog-source.mjs";
+import {
+  CATALOG_PUBLISHED_DIRECTORY,
+  CATALOG_PUBLISHED_FILE_MAX_BYTES,
+  CatalogPublicationError,
+  PRODUCTION_CATALOG_TRUST,
+  catalogFeedFiles,
+  catalogPublishedFileName,
+  verifyPublishedCatalog,
+} from "./lib/catalog-published.mjs";
 
 export const WEB_RELEASE_RECEIPT_SCHEMA =
   "usage-monitor-web-release-receipt-v0.1";
@@ -38,40 +49,27 @@ export const I18N_BROWSER_MIRROR_PATH = "apps/web/public/i18n.generated.js";
 const I18N_CATALOG_ENTRY_PATTERN =
   /^ {2}"[A-Za-z][A-Za-z0-9._-]*": "(?:[^"\\]|\\.)*",$/u;
 
-/**
- * The public site renders model names through the reviewed identity vocabulary,
- * so a vocabulary change lands in the canonical module and both browser mirrors
- * are regenerated from it by `scripts/generate-telemetry-browser-mirror.js`.
- * `model-catalog.generated.js` is the public site asset. `telemetry-shared.generated.js`
- * is app-only and is never published - the release-site build and the production
- * staging guard both refuse it by name - but it embeds the same canonical module,
- * so a candidate that leaves it behind is stale rather than correct. It is
- * admitted here only so a proven regeneration can move with its source; no other
- * `packages/` file becomes permissible.
- */
-export const MODEL_CATALOG_CANONICAL_PATH =
-  "packages/telemetry-contract/src/model-catalog.js";
-export const MODEL_CATALOG_BROWSER_MIRROR_PATH =
-  "apps/web/public/model-catalog.generated.js";
-export const TELEMETRY_SHARED_MIRROR_PATH =
-  "apps/web/public/telemetry-shared.generated.js";
-const MODEL_CATALOG_MIRROR_PATHS = Object.freeze([
-  MODEL_CATALOG_BROWSER_MIRROR_PATH,
-  TELEMETRY_SHARED_MIRROR_PATH,
-]);
-const TELEMETRY_CANONICAL_SOURCE_PREFIX = "packages/telemetry-contract/src/";
-const MODEL_CATALOG_BASENAME = "model-catalog.js";
-const MODEL_CATALOG_CONTRACT_BASENAME = "model-catalog-contract.js";
-/** The reviewed source directory is a small flat module set; refuse a tree that grew. */
-const MAXIMUM_TELEMETRY_CANONICAL_MODULES = 64;
+// Catalog source and its identity ledger may move only with an owner-signed
+// publication. Compiled modules and their mirrors remain unchanged in this lane.
+export const MODEL_CATALOG_CANONICAL_PATH = CATALOG_SOURCE_PATH;
+export const MODEL_CATALOG_GENERATED_PATH = "packages/telemetry-contract/src/model-catalog.js";
+export const MODEL_CATALOG_BROWSER_MIRROR_PATH = "apps/web/public/model-catalog.generated.js";
+export const TELEMETRY_SHARED_MIRROR_PATH = "apps/web/public/telemetry-shared.generated.js";
 
-/**
- * A literal reviewed identity row, with the optional reviewed pricing columns:
- * `  ["gpt-5.5", "GPT-5.5"],` or `  ["x", "X", "unpriced", null],`. The label is
- * literal text with no escape or quote, so presentation cannot carry expressions.
- */
-const MODEL_CATALOG_ROW_PATTERN =
-  /^ {2}\["[a-z0-9][a-z0-9.-]*", "[^"\\]*"(?:, "[a-z][a-z_]*", (?:"[a-z0-9][a-z0-9.-]*"|null))?\],$/u;
+const CATALOG_PUBLISHED_RECORD_PATTERN = /^config\/catalog\/published\/manifest-([0-9]{4,10})\.(payload|envelope|promotion)\.json$/u;
+const MAXIMUM_CATALOG_PUBLISHED_ENTRIES = 8192;
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function catalogPublishedRecord(path) {
+  const match = typeof path === "string" ? CATALOG_PUBLISHED_RECORD_PATTERN.exec(path) : null;
+  if (match === null) return null;
+  const version = Number(match[1]);
+  try {
+    return path === `${CATALOG_PUBLISHED_DIRECTORY}/${catalogPublishedFileName(version, match[2])}`
+      ? Object.freeze({ version, kind: match[2] }) : null;
+  } catch {
+    return null;
+  }
+}
 
 const PUBLIC_RELEASE_SOURCE_BASENAMES = new Set([
   "apple.svg",
@@ -113,6 +111,7 @@ const WEB_RELEASE_TOOLING_PATHS = new Set([
   "test/electron-public-site.test.js",
   "packages/i18n/index.js",
   MODEL_CATALOG_CANONICAL_PATH,
+  CATALOG_IDENTITIES_PATH,
   "tools/tool-inventory.json",
   "config/release-evidence.js",
   "schemas/release-evidence-v1/manifest.schema.json",
@@ -259,9 +258,12 @@ function parseNameStatus(raw) {
 export function isAllowedWebReleasePath(path) {
   if (!safeRelativePath(path)) return false;
   if (WEB_RELEASE_TOOLING_PATHS.has(path)) return true;
-  // App-only and never published; admitted only as the paired regeneration of
-  // the reviewed model vocabulary, which the catalogue proof below enforces.
-  if (path === TELEMETRY_SHARED_MIRROR_PATH) return true;
+  // Admissible only as an addition; `assertCatalogPublicationScope` refuses
+  // every other status, and the catalog publication proof verifies them.
+  if (catalogPublishedRecord(path) !== null) return true;
+  // Compiled catalog artifacts cannot change in this lane.
+  if (path === MODEL_CATALOG_GENERATED_PATH || path === TELEMETRY_SHARED_MIRROR_PATH
+      || path === MODEL_CATALOG_BROWSER_MIRROR_PATH) return false;
   const prefix = "apps/web/public/";
   if (!path.startsWith(prefix)) return false;
   const basename = path.slice(prefix.length);
@@ -327,26 +329,6 @@ export function assertI18nCatalogScope({ repositoryRoot, baseCommit, sourceCommi
   const after = git(repositoryRoot, ["show", `${sourceCommit}:${I18N_CANONICAL_PATH}`]);
   if (strip(before) !== strip(after)) {
     throw new Error("Web-only release changed i18n runtime code, not only catalogue copy.");
-  }
-}
-
-/**
- * Only literal reviewed identity rows may change in the canonical model
- * catalogue: the catalogue version, the derived exports, the allowance-track
- * and pricing projections, and the reasoning-effort runtime must stay
- * byte-identical to the reviewed deployed base, so contract code cannot ride
- * along with a site-visible model name.
- */
-export function assertModelCatalogScope({ repositoryRoot, baseCommit, sourceCommit, git }) {
-  const strip = (value) => value.split("\n")
-    .filter((line) => !MODEL_CATALOG_ROW_PATTERN.test(line))
-    .join("\n");
-  const before = git(repositoryRoot, ["show", `${baseCommit}:${MODEL_CATALOG_CANONICAL_PATH}`]);
-  const after = git(repositoryRoot, ["show", `${sourceCommit}:${MODEL_CATALOG_CANONICAL_PATH}`]);
-  if (strip(before) !== strip(after)) {
-    throw new Error(
-      "Web-only release changed model catalogue contract code, not only reviewed identity rows.",
-    );
   }
 }
 
@@ -437,185 +419,182 @@ export async function verifyWebReleaseI18nProof({
 }
 
 /**
- * Materialise the candidate's canonical telemetry source tree so the generator
- * runs against it exactly as it runs against a checkout. The generator owns
- * which modules it reads, so the whole reviewed source directory is written
- * rather than a lane-local list of basenames.
+ * Published catalog records only ever arrive: every change touching one is a
+ * plain addition (never a modification, deletion, type change, rename or
+ * copy), and every added payload of version 3 or later comes with its added
+ * envelope. Historical versions are fixed by their anchors.
  */
-async function writeTelemetryCanonicalSource({
-  repositoryRoot,
-  commit,
-  sourceDirectory,
-  git,
-}) {
-  const listed = git(repositoryRoot, [
-    "ls-tree", "-r", "-z", "--name-only", commit, "--", TELEMETRY_CANONICAL_SOURCE_PREFIX,
-  ]).split("\0").filter((value) => value !== "");
-  if (listed.length === 0 || listed.length > MAXIMUM_TELEMETRY_CANONICAL_MODULES) {
-    throw new Error("Web-only release candidate telemetry source has an unsupported module count.");
-  }
-  const written = new Map();
-  for (const path of listed) {
-    if (!safeRelativePath(path) || !path.startsWith(TELEMETRY_CANONICAL_SOURCE_PREFIX)) {
-      throw new Error("Web-only release candidate telemetry source contains an unsafe path.");
+export function assertCatalogPublicationScope(changes) {
+  const added = new Map();
+  for (const change of changes) {
+    const paths = change.from === undefined ? [change.path] : [change.path, change.from];
+    for (const path of paths) {
+      const record = catalogPublishedRecord(path);
+      if (record === null) continue;
+      if (change.status !== "A" || change.from !== undefined) {
+        throw new Error(
+          `Web-only release may only add published catalog records; it changed ${path}.`,
+        );
+      }
+      added.set(path, record);
     }
-    const basename = path.slice(TELEMETRY_CANONICAL_SOURCE_PREFIX.length);
-    if (basename === "" || basename.includes("/")) {
-      throw new Error("Web-only release candidate telemetry source is not a flat module directory.");
+  }
+  for (const [path, record] of added) {
+    const envelope = `${CATALOG_PUBLISHED_DIRECTORY}/${catalogPublishedFileName(record.version, "envelope")}`;
+    if (record.kind === "payload" && record.version >= 3 && !added.has(envelope)) {
+      throw new Error(`Web-only release added ${path} without its signed envelope.`);
     }
-    const source = blobAtCommit(repositoryRoot, commit, path, git);
-    await writeFile(join(sourceDirectory, basename), source, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    written.set(basename, source);
+    if (record.kind === "promotion" && (record.version < 4 || added.has(envelope))) {
+      throw new Error(`Web-only release must promote an already staged signed version: ${path}.`);
+    }
   }
-  if (!written.has(MODEL_CATALOG_BASENAME)) {
-    throw new Error(`Web-only release candidate does not carry ${MODEL_CATALOG_CANONICAL_PATH}.`);
+  return added;
+}
+
+function runGitBytes(repositoryRoot, arguments_, maximumBytes) {
+  const result = spawnSync("/usr/bin/git", ["-C", repositoryRoot, ...arguments_], {
+    encoding: null,
+    maxBuffer: maximumBytes + 1,
+  });
+  if (result.error || result.status !== 0 || !Buffer.isBuffer(result.stdout)) {
+    throw new Error("Unable to read the web-release candidate's published catalog records.");
   }
-  return written;
+  return result.stdout;
 }
 
 /**
- * Run the telemetry-contract package's own exported vocabulary contract against
- * one materialised canonical source tree. This is the package's validator, not
- * a lane-local restatement, and it is taken from the tree being judged.
+ * The candidate commit's published directory, read from Git with the same
+ * rules as the checkout reader: only canonical record names, regular blobs of
+ * at most 1 MiB, strict UTF-8 (a BOM is kept, so the canonical-JSON check
+ * refuses it). Returns `{ payloads, envelopes }`, version to exact text.
  */
-async function reviewedModelVocabulary(sourceDirectory, label) {
-  const module = `${TELEMETRY_CANONICAL_SOURCE_PREFIX}${MODEL_CATALOG_CONTRACT_BASENAME}`;
-  let contract;
-  try {
-    contract = await import(
-      pathToFileURL(join(sourceDirectory, MODEL_CATALOG_CONTRACT_BASENAME)).href
-    );
-  } catch {
-    throw new Error(`Web-only release ${label} does not carry ${module}.`);
+function publishedCatalogAtCommit({ repositoryRoot, commit, git }) {
+  const listing = git(repositoryRoot, [
+    "ls-tree", "-z", "-l", "--full-tree", commit, "--", `${CATALOG_PUBLISHED_DIRECTORY}/`,
+  ]).split("\0").filter((entry) => entry !== "");
+  if (listing.length > MAXIMUM_CATALOG_PUBLISHED_ENTRIES) {
+    throw new Error("Web-only release candidate has too many published catalog records.");
   }
-  if (typeof contract.assertReviewedModelCatalogCompleteness !== "function") {
-    throw new Error(
-      `Web-only release ${label} ${module} does not export the model vocabulary completeness contract.`,
-    );
+  const payloads = new Map();
+  const envelopes = new Map();
+  const promotions = new Map();
+  for (const entry of listing) {
+    const tab = entry.indexOf("\t");
+    const [mode, type, object, size] = entry.slice(0, tab).trim().split(/\s+/u);
+    const path = entry.slice(tab + 1);
+    const record = catalogPublishedRecord(path);
+    const bytes = Number(size);
+    if (tab < 0 || record === null || type !== "blob" || !["100644", "100755"].includes(mode)
+        || !/^[a-f0-9]{40,64}$/u.test(object ?? "")
+        || !Number.isSafeInteger(bytes) || bytes > CATALOG_PUBLISHED_FILE_MAX_BYTES) {
+      // Never echo an unknown entry's name.
+      throw new Error("Web-only release candidate has an unsupported published catalog entry.");
+    }
+    const contents = runGitBytes(repositoryRoot, ["cat-file", "blob", object], CATALOG_PUBLISHED_FILE_MAX_BYTES);
+    let text;
+    try {
+      if (contents.length !== bytes) throw new Error("size");
+      text = STRICT_UTF8.decode(contents);
+    } catch {
+      throw new Error(`Web-only release candidate published catalog record is unreadable: ${path}.`);
+    }
+    ({ payload: payloads, envelope: envelopes, promotion: promotions })[record.kind].set(record.version, text);
   }
-  try {
-    return contract.assertReviewedModelCatalogCompleteness();
-  } catch (error) {
-    throw new Error(
-      `Web-only release ${label} model vocabulary is incomplete: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-}
-
-async function assertRegeneratedMirror({
-  mirrorPath,
-  outputFile,
-  sourceDirectory,
-  buildMirror,
-}) {
-  try {
-    return await readVerifiedTelemetryBrowserMirror({
-      outputFile,
-      sourceDirectory,
-      buildMirror,
-    });
-  } catch {
-    throw new Error(
-      `Web-only release candidate ${mirrorPath} was not regenerated from ${MODEL_CATALOG_CANONICAL_PATH}.`,
-    );
-  }
+  const ascending = (map) => new Map([...map.entries()].sort(([left], [right]) => left - right));
+  return Object.freeze({ payloads: ascending(payloads), envelopes: ascending(envelopes), promotions: ascending(promotions) });
 }
 
 /**
- * Prove the candidate's model-catalogue mirrors were actually regenerated from
- * its canonical source. Each comparison is the generator's own `--check`
- * against the candidate's canonical source tree, not a restatement of it, with
- * `buildPublicModelCatalogMirror` selecting the public model mirror and the
- * default build covering the app-only shared mirror that embeds the same
- * module.
- *
- * Both the candidate and the deployed base are then validated by the
- * telemetry-contract package's own exported
- * `assertReviewedModelCatalogCompleteness`, and their identity projections must
- * match. A web-only release may move a site-visible label; it may not move the
- * vocabulary itself, which is reviewed against the accounting price cards, the
- * export registries and the closed v0.2 `modelId` enum - none of which are in
- * this lane's scope. That contract module is not an admissible candidate path,
- * so a candidate cannot weaken the validator it is judged by.
+ * Prove a feed-only candidate: when the candidate adds published catalog
+ * records, its whole published directory at the candidate commit must verify
+ * with the publication library's own rules (closed names, anchors,
+ * contiguity, the CONTRACT validators and successor rule, every envelope under
+ * `catalogTrust` - the production pins unless a test injects trust - and one
+ * registry SHA per registry pair), and every added record must be in that
+ * verified set. Returns the verified feed the site must serve, or null for a
+ * candidate that adds no record.
  */
-export async function verifyWebReleaseModelCatalogProof({
+export async function verifyWebReleaseCatalogPublicationProof({
   repositoryRoot,
   scope,
   git = runGit,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
 }) {
-  const changedPaths = new Set((scope?.changes ?? []).map((change) => change.path));
-  if (!changedPaths.has(MODEL_CATALOG_CANONICAL_PATH)
-      && !MODEL_CATALOG_MIRROR_PATHS.some((path) => changedPaths.has(path))) {
+  const added = assertCatalogPublicationScope(scope?.changes ?? []);
+  const stateChanged = (scope?.changes ?? []).some(({ path, from }) =>
+    [CATALOG_SOURCE_PATH, CATALOG_IDENTITIES_PATH].includes(path)
+      || [CATALOG_SOURCE_PATH, CATALOG_IDENTITIES_PATH].includes(from));
+  if (added.size === 0) {
+    if (stateChanged) throw new Error("Web-only release changed catalog state without an added signed envelope.");
     return null;
   }
   const root = resolve(repositoryRoot);
-  const browserMirror = blobAtCommit(
-    root, scope.sourceCommit, MODEL_CATALOG_BROWSER_MIRROR_PATH, git,
-  );
-  const sharedMirror = blobAtCommit(
-    root, scope.sourceCommit, TELEMETRY_SHARED_MIRROR_PATH, git,
-  );
-  const directory = await mkdtemp(join(tmpdir(), "usage-monitor-web-release-model-catalog-"));
+  const published = publishedCatalogAtCommit({ repositoryRoot: root, commit: scope.sourceCommit, git });
+  let verified;
   try {
-    const sourceDirectory = join(directory, "candidate");
-    const baseDirectory = join(directory, "base");
-    await mkdir(sourceDirectory, { recursive: true, mode: 0o700 });
-    await mkdir(baseDirectory, { recursive: true, mode: 0o700 });
-    const canonical = await writeTelemetryCanonicalSource({
-      repositoryRoot: root,
-      commit: scope.sourceCommit,
-      sourceDirectory,
-      git,
+    const source = JSON.parse(git(root, ["show", `${scope.sourceCommit}:${CATALOG_SOURCE_PATH}`]));
+    const baseSource = JSON.parse(git(root, ["show", `${scope.baseCommit}:${CATALOG_SOURCE_PATH}`]));
+    const baseLedger = JSON.parse(git(root, ["show", `${scope.baseCommit}:${CATALOG_IDENTITIES_PATH}`]));
+    const candidateLedger = JSON.parse(git(root, ["show", `${scope.sourceCommit}:${CATALOG_IDENTITIES_PATH}`]));
+    validateCatalogSource(baseSource);
+    validateCatalogSource(source);
+    updateCatalogIdentities(baseLedger, baseSource);
+    const expectedLedger = updateCatalogIdentities(baseLedger, source, { record: true });
+    if (JSON.stringify(candidateLedger) !== JSON.stringify(expectedLedger)) {
+      throw new Error("Web-only release catalog identity ledger is not the append-only source update.");
+    }
+    verified = await verifyPublishedCatalog(published, {
+      catalogTrust,
+      projectNext: (release, previous) => projectCatalogManifestFromSource(source, {
+        release, previous, display: source.display,
+      }),
     });
-    await writeTelemetryCanonicalSource({
-      repositoryRoot: root,
-      commit: scope.baseCommit,
-      sourceDirectory: baseDirectory,
-      git,
-    });
-    const browserMirrorFile = join(directory, "model-catalog.generated.js");
-    const sharedMirrorFile = join(directory, "telemetry-shared.generated.js");
-    await writeFile(browserMirrorFile, browserMirror, { encoding: "utf8", mode: 0o600 });
-    await writeFile(sharedMirrorFile, sharedMirror, { encoding: "utf8", mode: 0o600 });
-    const browser = await assertRegeneratedMirror({
-      mirrorPath: MODEL_CATALOG_BROWSER_MIRROR_PATH,
-      outputFile: browserMirrorFile,
-      sourceDirectory,
-      buildMirror: buildPublicModelCatalogMirror,
-    });
-    const shared = await assertRegeneratedMirror({
-      mirrorPath: TELEMETRY_SHARED_MIRROR_PATH,
-      outputFile: sharedMirrorFile,
-      sourceDirectory,
-      buildMirror: buildTelemetryBrowserMirror,
-    });
-    const vocabulary = await reviewedModelVocabulary(sourceDirectory, "candidate");
-    const deployed = await reviewedModelVocabulary(baseDirectory, "deployed base");
-    // The catalog version is already a non-row line that `assertModelCatalogScope`
-    // pins, but the proof is reachable with a caller-supplied scope, so it stands
-    // on its own evidence here.
-    if (deployed.version !== vocabulary.version
-        || JSON.stringify(deployed.identities) !== JSON.stringify(vocabulary.identities)) {
+    if (verified.pending.length !== 0 || verified.unpublishedChanges !== false
+        || verified.signedHighest < 3) {
+      throw new Error("Web-only release catalog source does not match its signed publication.");
+    }
+  } catch (error) {
+    if (error instanceof CatalogPublicationError) {
       throw new Error(
-        "Web-only release candidate changed the reviewed model identity vocabulary, not only its site-visible labels.",
+        `Web-only release candidate published catalog records do not verify (${error.code} at ${error.path}${
+          error.cause === null ? "" : `: ${error.cause}`}).`,
       );
     }
-    return Object.freeze({
-      catalogVersion: vocabulary.version,
-      identityCount: vocabulary.identityCount,
-      canonicalSha256: sha256(canonical.get(MODEL_CATALOG_BASENAME)),
-      browserMirrorSha256: browser.sha256,
-      browserMirrorBytes: browser.byteLength,
-      sharedMirrorSha256: shared.sha256,
-      sharedMirrorBytes: shared.byteLength,
-    });
-  } finally {
-    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  for (const [path, record] of added) {
+    const row = verified.versions[record.version - 1];
+    if (row === undefined || row.version !== record.version || (record.kind === "envelope" && !row.signed)
+        || (record.kind === "promotion" && !verified.promotions.some(({ version }) => version === record.version))) {
+      throw new Error(`Web-only release added ${path}, which is not in the verified published catalog.`);
+    }
+  }
+  return Object.freeze({
+    signedHighest: verified.signedHighest,
+    latestVersion: verified.latestVersion,
+    feed: Object.freeze(catalogFeedFiles(verified).map(({ path, version, sha256 }) =>
+      Object.freeze({ path, version, sha256 }))),
+  });
+}
+
+/**
+ * A feed-only candidate's generated site must serve exactly the feed its
+ * commit verifies: the same files, versions and bytes, and no block when the
+ * feed is still empty. The staging guard proves the block's provenance.
+ */
+function assertSiteServesCatalogFeed(site, catalogProof) {
+  if (catalogProof === null) return;
+  const block = Object.hasOwn(site.manifest, "catalogFeed") ? site.manifest.catalogFeed : null;
+  const served = block === null
+    ? []
+    : Array.isArray(block?.files)
+      ? block.files.map((row) => ({ path: row?.path, version: row?.version, sha256: row?.sha256 }))
+      : null;
+  if (JSON.stringify(served) !== JSON.stringify(catalogProof.feed)
+      || (block !== null && block.latestVersion !== catalogProof.latestVersion)) {
+    throw new Error(
+      "Generated web-release site does not serve the candidate's verified catalog feed.",
+    );
   }
 }
 
@@ -665,20 +644,20 @@ export function inspectWebReleaseScope({
       `Web-only release candidate changed an unsupported path: ${unsupported.path}`,
     );
   }
+  assertCatalogPublicationScope(changes);
   // A rename away from any paired path is still a change to it, so the pairing
   // checks read both sides of every change.
   const touchedPaths = new Set(changes.flatMap((change) =>
     change.from === undefined ? [change.path] : [change.path, change.from],
   ));
   assertCanonicalMirrorPairing(touchedPaths, I18N_CANONICAL_PATH, [I18N_BROWSER_MIRROR_PATH]);
-  assertCanonicalMirrorPairing(
-    touchedPaths, MODEL_CATALOG_CANONICAL_PATH, MODEL_CATALOG_MIRROR_PATHS,
-  );
-  if (changes.some((change) => change.path === I18N_CANONICAL_PATH)) {
+  if (touchedPaths.has(I18N_CANONICAL_PATH)) {
     assertI18nCatalogScope({ repositoryRoot: root, baseCommit, sourceCommit, git });
   }
-  if (changes.some((change) => change.path === MODEL_CATALOG_CANONICAL_PATH)) {
-    assertModelCatalogScope({ repositoryRoot: root, baseCommit, sourceCommit, git });
+  const catalogStateChanged = touchedPaths.has(CATALOG_SOURCE_PATH) || touchedPaths.has(CATALOG_IDENTITIES_PATH);
+  if (catalogStateChanged && !changes.some((change) => change.status === "A"
+      && catalogPublishedRecord(change.path)?.kind === "envelope")) {
+    throw new Error("Web-only release changed catalog source or identities without an added signed envelope.");
   }
   if (changes.some((change) => change.path === "package.json")) {
     assertPackageJsonScope({
@@ -987,6 +966,7 @@ export async function writeWebReleaseReceipt({
   preparedAt = new Date().toISOString(),
   installerOnlyProof = null,
   git = runGit,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
 }) {
   if (scope === null || typeof scope !== "object"
       || !PUBLIC_RELEASE_SOURCE_COMMIT_PATTERN.test(scope.baseCommit ?? "")
@@ -998,7 +978,12 @@ export async function writeWebReleaseReceipt({
   const repository = resolve(repositoryRoot);
   const target = assertReceiptPath(repository, receiptPath);
   await verifyWebReleaseI18nProof({ repositoryRoot: repository, scope, git });
-  await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+  const catalogProof = await verifyWebReleaseCatalogPublicationProof({
+    repositoryRoot: repository,
+    scope,
+    git,
+    catalogTrust,
+  });
   let existing = null;
   try {
     existing = await lstat(target);
@@ -1019,6 +1004,7 @@ export async function writeWebReleaseReceipt({
   }
   const installerOnly = installerOnlyProof === null ? null
     : await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: installerOnlyProof, site, git });
+  assertSiteServesCatalogFeed(site, catalogProof);
   const receipt = {
     schemaVersion: WEB_RELEASE_RECEIPT_SCHEMA,
     kind: installerOnly === null ? "web-only" : "installer-only",
@@ -1071,6 +1057,7 @@ export async function verifyWebReleaseReceipt({
   repositoryRoot,
   receiptPath = expectedReceiptPath(repositoryRoot),
   git = runGit,
+  catalogTrust = PRODUCTION_CATALOG_TRUST,
 }) {
   const repository = resolve(repositoryRoot);
   const target = assertReceiptPath(repository, receiptPath);
@@ -1098,10 +1085,16 @@ export async function verifyWebReleaseReceipt({
     throw new Error("Web-only release receipt no longer matches the candidate diff.");
   }
   await verifyWebReleaseI18nProof({ repositoryRoot: repository, scope, git });
-  await verifyWebReleaseModelCatalogProof({ repositoryRoot: repository, scope, git });
+  const catalogProof = await verifyWebReleaseCatalogPublicationProof({
+    repositoryRoot: repository,
+    scope,
+    git,
+    catalogTrust,
+  });
   const site = await releaseManifestForCandidate({
     repositoryRoot: repository,
   });
+  assertSiteServesCatalogFeed(site, catalogProof);
   if (site.manifestSha256 !== receipt.site.manifestSha256
       || JSON.stringify(site.manifest.source) !== JSON.stringify(receipt.site.source)) {
     throw new Error("Web-only release receipt no longer matches the generated site.");

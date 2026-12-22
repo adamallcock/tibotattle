@@ -52,7 +52,7 @@ export function isKernel10PublishedSpend(value: unknown, usageEvents: unknown): 
   });
 }
 
-function isHistoricalPublishedDailyPayload(value: unknown, identity: HistoricalSpendIdentity): boolean {
+export function isHistoricalPublishedDailyPayload(value: unknown, identity: HistoricalSpendIdentity): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Record<string, unknown>;
   const totals = payload.totals;

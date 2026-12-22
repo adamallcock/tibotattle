@@ -19,6 +19,7 @@ import {
   type AnalyticsV2RunOutputs,
 } from "./contract";
 import type { AnalyticsV2RunStamp } from "./kernel";
+import { preserveAnalyticsV2ContributionPriceInputs } from "./store-owner-sets";
 import {
   fail,
   insertRecordset,
@@ -49,6 +50,7 @@ export async function writeAnalyticsV2DerivedFamilies(client: PostgresClient, sc
   if (typeof retainedOwners !== "number" || !Number.isSafeInteger(retainedOwners) || retainedOwners < 0) {
     fail("ANALYTICS_V2_WRITE_FAILED", "retainedOwners");
   }
+  await preserveAnalyticsV2ContributionPriceInputs(client, schema, computedOwners, horizon.ownerDayFromDay);
   await client.query(
     `DELETE FROM ${relation(schema, tables.ownerDay)} WHERE owner_digest = ANY($1::text[]) AND day >= $2::date`,
     [computedOwners, horizon.ownerDayFromDay],

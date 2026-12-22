@@ -303,7 +303,7 @@ test("the checked-in inventory classifies every retained tool entry point and np
     true,
     formatToolInventoryReport(result),
   );
-  // 172 records / 173 executable paths: release-documentation, Codex contract,
+  // 177 records / 178 executable paths: release-documentation, Codex contract,
   // documentation governance, repository-layout, macOS bundle-version, and
   // local index-recovery gates are reviewed repository operations invoked by
   // CI, release runbooks, or supported internal product tooling.
@@ -340,8 +340,9 @@ test("the checked-in inventory classifies every retained tool entry point and np
   // mount-only diagnostic each have an explicit owner; neither qualifies a release.
   // The controlled AppArmor comparison helper owns exact-profile generation and
   // cleanup; the final host owns the same-profile installed lifecycle handoff.
-  assert.equal(result.records, 173);
-  assert.equal(result.candidates.length, 174);
+  // Two catalog entrypoints and their shared generation and chain-verification libraries.
+  assert.equal(result.records, 177);
+  assert.equal(result.candidates.length, 178);
   // Integration also retains the reviewed GCP operation tools.
   assert.ok(result.aliases >= 25);
 });

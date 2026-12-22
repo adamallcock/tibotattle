@@ -7,8 +7,8 @@
 // client records every statement; no database, connector or credential is used.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFile, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ import {
   ensureSchema,
   GCP_TEST_DATABASE_GRANT_CODE_PREFIX,
   grantRuntimePrivileges,
+  inspectRuntimePrivileges,
   JobError,
 } from "./gcp-test-database.mjs";
 import { readPostgresMigrations } from "./postgres-migrations.mjs";
@@ -37,7 +38,7 @@ const RUNTIME_SIGNATURES = RUNTIME_PRIMARY_FUNCTIONS.map(functionSignature);
 const OPERATOR_SIGNATURES = OPERATOR_ONLY_PRIMARY_FUNCTIONS.map(functionSignature);
 const POSTURE = Object.freeze({
   schema_usage: true, schema_create: false, application_tables_dml: true, sequences_access: true,
-  history_select: true, history_insert: false, history_update: false, history_delete: false,
+  history_select: true, history_insert: false, history_update: false, history_delete: false, catalog_history_readonly: true, catalog_controls_readonly: true, catalog_sequences_closed: true,
   default_tables_dml: true, default_sequences_access: true,
   no_global_table_defaults: true, no_global_sequence_defaults: true,
 });
@@ -61,6 +62,8 @@ function injectedClient({ role = "primary", posture = {}, extra = [], failOn = (
         granted.add(`${grant[1]}(${grant[2]})`);
         return EMPTY;
       }
+      if (sql.includes("seq.relname AS sequence_name")) return { rows: [], rowCount: 0 };
+      if (sql === "SELECT to_regclass($1)::text AS history") return { rows: [{ history: null }], rowCount: 1 };
       if (/^(?:GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)/u.test(sql)) return EMPTY;
       if (sql.includes("has_schema_privilege($1, $2, 'USAGE')")) {
         const restricted = role === "primary"
@@ -79,6 +82,74 @@ function injectedClient({ role = "primary", posture = {}, extra = [], failOn = (
 }
 
 const refusedWith = (code) => (error) => error instanceof JobError && error.code === code;
+
+const qualificationManifest = Object.freeze({
+  roles: { primary: [{ version: 1, name: "0001_primary.sql", sha256: "a".repeat(64) }] },
+  catalog: [{ version: 1, name: "0001_catalog.sql", sha256: "b".repeat(64) }],
+  sha256: "c".repeat(64), catalogSha256: "d".repeat(64),
+});
+const qualificationPrivileges = Object.freeze({
+  schema_exists: true, data_table_exists: true, schema_usage: true, schema_create: false,
+  data_select: true, data_insert: true, data_update: true, data_delete: true,
+  history_select: true, history_insert: false, history_update: false, history_delete: false,
+  history_extra: false, history_columns_closed: true, catalog_history_exists: true, catalog_history_select: true,
+  catalog_history_write: false, catalog_history_columns_closed: true,
+});
+
+function qualificationPool({ primary, catalog, privileges = qualificationPrivileges, failure } = {}) {
+  const receipt = (entry) => ({ version: entry.version, name: entry.name, checksum_sha256: entry.sha256 });
+  const statements = [];
+  return { statements, async query(sql, params) {
+    statements.push({ sql, params });
+    if (failure && sql.includes(failure)) throw new Error("synthetic driver detail");
+    if (sql.includes("has_schema_privilege")) return { rows: [privileges] };
+    if (sql.includes("_tibotattle_catalog_migration_history")) {
+      return { rows: catalog ?? qualificationManifest.catalog.map(receipt) };
+    }
+    if (sql.includes("_tibotattle_migration_history")) {
+      return { rows: primary ?? qualificationManifest.roles.primary.map(receipt) };
+    }
+    throw new Error("unexpected query");
+  } };
+}
+
+test("qualification checks both exact migration receipts and read-only history privileges", async () => {
+  const pool = qualificationPool();
+  const result = await inspectRuntimePrivileges(pool, PRIMARY, RUNTIME, qualificationManifest);
+  assert.equal(result.migrations.applied, 1);
+  assert.equal(result.migrations.catalog.applied, 1);
+  assert.equal(result.privileges.catalogMigrationTable.select, true);
+  assert.equal(result.privileges.catalogMigrationTable.write, false);
+  assert.ok(pool.statements[2].params.includes(`${PRIMARY.schema}._tibotattle_catalog_migration_history`));
+  for (const series of ["primary", "catalog"]) {
+    for (const bad of [[], [{ version: 1, name: "changed", checksum_sha256: "0".repeat(64) }],
+      [{ version: 1, name: "0001_catalog.sql", checksum_sha256: "0".repeat(64) }]]) {
+      await assert.rejects(inspectRuntimePrivileges(qualificationPool({ [series]: bad }), PRIMARY, RUNTIME,
+        qualificationManifest), refusedWith("PRIMARY_MIGRATION_METADATA_MISMATCH"), series);
+    }
+  }
+  await assert.rejects(inspectRuntimePrivileges(qualificationPool({ failure: "_tibotattle_catalog_migration_history" }),
+    PRIMARY, RUNTIME, qualificationManifest), refusedWith("PRIMARY_MIGRATION_METADATA_UNAVAILABLE"));
+  await assert.rejects(inspectRuntimePrivileges(qualificationPool(), PRIMARY, RUNTIME,
+    { ...qualificationManifest, catalog: [] }), refusedWith("PRIMARY_MIGRATION_METADATA_MISMATCH"));
+  for (const [field, value] of Object.entries({
+    schema_create: true, data_insert: false, history_select: false, history_insert: true,
+    history_update: true, history_delete: true, history_extra: true,
+    history_columns_closed: false, catalog_history_select: false, catalog_history_write: true,
+    catalog_history_columns_closed: false,
+  })) {
+    const privileges = { ...qualificationPrivileges, [field]: value };
+    await assert.rejects(inspectRuntimePrivileges(qualificationPool({ privileges }), PRIMARY, RUNTIME,
+      qualificationManifest), refusedWith("PRIMARY_RUNTIME_PRIVILEGES_INVALID"), field);
+  }
+  for (const field of ["catalog_history_exists", "catalog_history_select", "catalog_history_write", "history_extra",
+    "history_columns_closed", "catalog_history_columns_closed"]) {
+    const privileges = { ...qualificationPrivileges };
+    delete privileges[field];
+    await assert.rejects(inspectRuntimePrivileges(qualificationPool({ privileges }), PRIMARY, RUNTIME,
+      qualificationManifest), refusedWith("PRIMARY_SCHEMA_UNAVAILABLE"), field);
+  }
+});
 
 test("importing the job runs nothing; it applies the shared policy under its own code family", () => {
   assert.equal(GCP_TEST_DATABASE_GRANT_CODE_PREFIX, "");
@@ -206,7 +277,7 @@ test("the job configures one primary database and refuses any retired LEDGER_ se
     refusedWith("PRIMARY_INSTANCE_CONNECTION_NAME_MISSING"));
 });
 
-test("the qualification build context carries the checkout's current primary migrations and lockfile", async () => {
+test("the qualification build context carries both current migration series and the lockfile", async () => {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), "tibotattle-gcp-test-context-")));
   const output = join(scratch, "context");
   const worker = join(output, "apps/worker");
@@ -218,7 +289,9 @@ test("the qualification build context carries the checkout's current primary mig
     assert.equal(checked.status, "ok");
     assert.equal(created.status, "ok");
     assert.equal(checked.primaryMigrations, 78);
+    assert.equal(checked.catalogMigrations, 6);
     assert.equal(created.primaryMigrations, checked.primaryMigrations);
+    assert.equal(created.catalogMigrations, checked.catalogMigrations);
     assert.equal(created.sourceContentDigest, checked.sourceContentDigest);
     assert.match(created.sourceContentDigest, /^[0-9a-f]{64}$/u);
     assert.equal(await readFile(join(worker, "gcp-test/source-content-digest.txt"), "utf8"),
@@ -230,9 +303,39 @@ test("the qualification build context carries the checkout's current primary mig
     const packaged = await readPostgresMigrations({ role: "primary", rootDirectory: migrations });
     assert.equal(packaged.at(-1)?.name, "0078_classification_link_lookup_indexes.sql");
     assert.deepEqual(fingerprints(packaged), fingerprints(await readPostgresMigrations({ role: "primary" })));
+    const postgres = join(worker, "postgres");
+    assert.deepEqual((await readdir(postgres)).sort(), ["catalog-migrations", "migrations"]);
+    assert.deepEqual(await readdir(join(postgres, "catalog-migrations")), ["primary"]);
+    const catalog = await readPostgresMigrations({ role: "primary", series: "catalog", rootDirectory: migrations });
+    assert.equal(catalog.at(-1)?.name, "0006_classification_correction_v2.sql");
+    assert.deepEqual(fingerprints(catalog),
+      fingerprints(await readPostgresMigrations({ role: "primary", series: "catalog" })));
+    const dockerfile = await readFile(join(worker, "gcp-test/Dockerfile"), "utf8");
+    assert.match(dockerfile, /COPY apps\/worker\/postgres\/catalog-migrations .\/apps\/worker\/postgres\/catalog-migrations/u);
 
     const lock = "gcp-test/package-lock.json";
     assert.ok((await readFile(join(worker, lock))).equals(await readFile(join(sourceWorker, lock))));
+
+    const builder = join(worker, "scripts/gcp-test-build-context.mjs");
+    await copyFile(contextScript, builder);
+    const check = () => spawnSync(process.execPath, [builder, "--check"], { encoding: "utf8" });
+    const baseline = check();
+    assert.equal(baseline.status, 0, baseline.stderr);
+    assert.equal(JSON.parse(baseline.stdout).sourceContentDigest, created.sourceContentDigest);
+    const refuseTail = () => {
+      const result = check();
+      assert.equal(result.status, 1);
+      assert.equal(JSON.parse(result.stderr).code, "GCP_TEST_CONTEXT_MIGRATION_SET_UNEXPECTED");
+    };
+    const catalogDirectory = join(postgres, "catalog-migrations/primary");
+    const tail = join(catalogDirectory, catalog.at(-1).name);
+    await rename(tail, join(scratch, "saved.sql"));
+    refuseTail();
+    await rename(join(scratch, "saved.sql"), join(catalogDirectory, "0006_other.sql"));
+    refuseTail();
+    await rename(join(catalogDirectory, "0006_other.sql"), tail);
+    await writeFile(join(catalogDirectory, "0007_future.sql"), "SELECT 1;\n", { flag: "wx" });
+    refuseTail();
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

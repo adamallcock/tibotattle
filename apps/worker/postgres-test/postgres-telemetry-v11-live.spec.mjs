@@ -23,6 +23,7 @@ import { createTelemetryV11DomainPredecessorRouteModule } from "../cloud-run/rou
 import { createTelemetryV11DomainActivateRouteModule } from "../cloud-run/routes/v11-domain-activate.mjs";
 import { applyStockAndStagedMigrations, postgresTestEndpoint } from "./staged-migrations-harness.mjs";
 import { telemetryV11DayShape, TELEMETRY_V11_SHAPE_TABLES } from "./fixtures/telemetry-v11-row-shape.mjs";
+import { CATALOG_E2E_MODEL, catalogE2eSequence } from "../scripts/catalog-e2e-fixtures.mjs";
 
 /*
  * PostgreSQL 17 qualification of the live v1.1 intake family (GCP fast path,
@@ -961,7 +962,7 @@ async function loadModules() {
 }
 
 /** Synthetic accountless lease graph, identical to the live client's authority. */
-async function seedAdoptionOwner(pool, schema, label) {
+async function seedAdoptionOwner(pool, schema, label, beforeV11) {
   const participantId = `synthetic-adoption-${label}-${randomUUID()}`;
   const deviceId = randomUUID();
   const now = new Date(Date.now() - 5 * DAY_MS).toISOString();
@@ -972,7 +973,7 @@ async function seedAdoptionOwner(pool, schema, label) {
   await pool.query(`INSERT INTO ${q(schema, "attribution_enrollments")} (participant_id, namespace, created_at)
     VALUES ($1, $2, $3)`, [participantId, sha256Hex(`synthetic-adoption-${participantId}`), now]);
   await pool.query(`INSERT INTO ${q(schema, "telemetry_transport_participant_floors")}
-    (participant_id, minimum_rank, revision, changed_at) VALUES ($1, 11, 0, $2)`, [participantId, now]);
+    (participant_id, minimum_rank, revision, changed_at) VALUES ($1, $3, 0, $2)`, [participantId, now, beforeV11 ? 10 : 11]);
   await pool.query(`INSERT INTO ${q(schema, "accountless_enrollment_ledger")}
     (device_id, device_secret_hash, installation_principal_id, schema_version, policy_version,
      authorization_basis, state, issued_at, expires_at)
@@ -985,6 +986,11 @@ async function seedAdoptionOwner(pool, schema, label) {
     (enrollment_device_id, participant_id, device_credential_id, policy_version, authorization_basis, authorized_at, expires_at, state)
     VALUES ($1, $2, $1, 'accountless-opt-out-v1', 'accountless-policy-v1', $3, $4, 'active')`,
     [deviceId, participantId, now, expires]);
+  if (beforeV11) {
+    await beforeV11({ participantId, deviceId });
+    await pool.query(`UPDATE ${q(schema, "telemetry_transport_participant_floors")}
+       SET minimum_rank=11, revision=revision+1, changed_at=clock_timestamp() WHERE participant_id=$1`, [participantId]);
+  }
   await pool.query(`INSERT INTO ${q(schema, "accountless_v11_device_authorizations")}
     (enrollment_device_id, participant_id, device_credential_id, telemetry_schema_version,
      field_dictionary_version, privacy_contract_version, authorized_at, expires_at, state)
@@ -2199,4 +2205,119 @@ test("v1.1 admission answers the Worker's caps, conflicts, v0.2 refusal and conc
   } finally {
     await close();
   }
+});
+
+test("owner v1.1 adoption retains a signed v2 classification after rollback and replays without changes", {
+  skip: endpoint === null, timeout: 300_000,
+}, async () => {
+  const { primaryPool: pool, schema, close } = await openSchemas("signedadopt", [STAGED]);
+  try {
+    const modules = await loadModules();
+    const { live, compatibility } = modules;
+    const { verifyCatalogEnvelope } = await load("/src/catalog-manifest.ts");
+    const { createPostgresOwnerMaintenance, originClassificationCatalog } = await load("/cloud-run/postgres-production-host.mjs");
+    const { trustedKeys, envelopes } = await catalogE2eSequence();
+    const verified = await verifyCatalogEnvelope(envelopes[1].envelopeText, { trustedKeys });
+    const codexIds = new Set(verified.manifest.models.filter(row => row.provider === "openai_codex").map(row => row.id));
+    assert.ok(codexIds.has(CATALOG_E2E_MODEL));
+    const bound = { status: "bound", current: { codexModelIds: codexIds } };
+    let state = { status: "compiled" };
+    const classificationCatalog = originClassificationCatalog({ snapshot: () => state });
+    const s = schema.primarySchema;
+    await applyPostgresMigrations({ role: "primary", series: "catalog", schema: s, pool });
+    const options = { schema, sourceNamespace: SOURCE_NAMESPACE };
+    await pool.query(`UPDATE ${q(s, "collection_controls")} SET control_state = 'operational',
+      enrollment_enabled = true, upload_registration_enabled = true, processing_enabled = true,
+      publication_enabled = true, revision = revision + 1, updated_at = clock_timestamp() WHERE singleton = 1`);
+    await pool.query(`UPDATE ${q(s, "telemetry_transport_formats")} SET lifecycle = 'accepted'
+      WHERE schema_version = 'telemetry-contribution-v1.1'`);
+    await live.initializePostgresTypedV11Admission(pool, options);
+    await pool.query(`INSERT INTO ${q(s, "typed_v1_admission_state")}
+      (id, source_namespace, namespace_id, runtime_contract_version, next_source_row_id)
+      SELECT 1, source_namespace, namespace_id, 1, 1000 FROM ${q(s, "typed_v11_admission_state")}`);
+    const sourceId = "synthetic-signed-adoption-source";
+    await pool.query(`INSERT INTO ${q(s, "storage_source_state")}
+      (singleton, source_id, authority_epoch) VALUES (1,$1,0)`, [sourceId]);
+    const domain = live.createPostgresTelemetryV11Domain(pool, { ...options, classificationCatalog });
+    const base = new Date(Date.now() - 3 * DAY_MS).toISOString().slice(0, 10);
+    const next = new Date(Date.parse(base) + DAY_MS).toISOString().slice(0, 10);
+    const actor = "synthetic-signed-adoption-owner";
+    const cursorSecret = "synthetic-signed-adoption-cursor-secret-00000001";
+    const body = { action: "run_maintenance", v11EvidenceAdoption: { dryRun: false, maxDevices: 2 } };
+    const task = createPostgresOwnerMaintenance({ pool, primarySchema: s, cursorSecret,
+      objectStore: { async delete() { throw new Error("unexpected object deletion"); } },
+      classificationCatalog }).v11EvidenceAdoption;
+    const ownerDigest = randomBytes(32).toString("hex");
+    const candidate = { ...fixture.records.usage[0], eventTime: `${base}T00:00:01.000Z`,
+      eventId: `event:v2:${sha256Hex("signed-adoption-bound")}`, provider: "openai_codex", modelId: CATALOG_E2E_MODEL };
+    const prior = { ...candidate, provider: "unknown", modelId: "unknown" };
+    const legacy = JSON.parse(compatibility.telemetryV11LegacyProjection("usage", prior).canonicalRecord);
+    let digests;
+    // Preserve the real ordering. Legacy admission precedes the one-way v1.1 floor.
+    const owner = await seedAdoptionOwner(pool, s, "bound", async principal => {
+      await pool.query(`INSERT INTO ${q(s, "storage_v11_owner_links")} (participant_id, owner_digest, state)
+        VALUES ($1,$2,'active')`, [principal.participantId, ownerDigest]);
+      // Fresh intake records its authority in the journal. Use the same
+      // owner-active transition that creates the authoritative revision head.
+      await pool.query(`SELECT ${q(s, "storage_journal_append")}('owner-active',$1,$2,$3,$4)`,
+        [ownerDigest, sha256Hex("signed-adoption-owner-active-event"),
+          sha256Hex("signed-adoption-owner-active-object"), sha256Hex("signed-adoption-owner-active-content")]);
+      const chunk = await seedTypedV1Chunk(modules, pool, s, principal,
+        { day: base, stream: "usage", chunkSeq: 0, records: [legacy] });
+      digests = await chunk.admit({ ownerDigest, firstSourceRowId: 1 });
+    });
+    const first = await stageDay(modules, pool, schema, owner,
+      makeV11Day(base, { usage: [candidate] }, "synthetic-signed-adoption"), options);
+    // This is the fresh-sync case: no legacy analytics owner row exists.
+    // The exact journal head must prove revision 1 and epoch 1 before activation.
+    const authority = (await pool.query(`SELECT head.revision::int AS revision,
+      head.authority_epoch::int AS authority_epoch, head.state, head.seeded_partial,
+      change.kind, change.event_tuple_version::int AS event_tuple_version,
+      change.revision::int AS journal_revision, change.authority_epoch::int AS journal_epoch
+      FROM ${q(s, "storage_owner_revisions")} head
+      JOIN ${q(s, "storage_ingestion_changes")} change
+        ON change.source_id = head.source_id AND change.owner_digest = head.owner_digest
+        AND change.sequence = head.last_sequence
+      WHERE head.source_id = $1 AND head.owner_digest = $2`, [sourceId, ownerDigest])).rows;
+    assert.deepEqual(authority, [{ revision: 1, authority_epoch: 1, state: "active",
+      seeded_partial: false, kind: "owner-active", event_tuple_version: 1,
+      journal_revision: 1, journal_epoch: 1 }]);
+    const legacyOwner = await pool.query(`SELECT count(*)::int AS n FROM ${q(s, "analytics_owner_state")}
+      WHERE source_id = $1 AND owner_digest = $2`, [sourceId, ownerDigest]);
+    assert.equal(legacyOwner.rows[0].n, 0);
+    const initialTime = Date.parse(`${base}T12:00:00.000Z`);
+    const predecessor = await domain.createPredecessor(owner.principal, initialTime);
+    const manifest = domainManifest(predecessor, [first]);
+    const initial = await bridgeState(pool, s, owner.participantId);
+    await assert.rejects(domain.activate(owner.principal, manifest, initialTime),
+      { status: 409, code: "TELEMETRY_COMPATIBILITY_PROOF_UNAVAILABLE" });
+    assert.deepEqual(await bridgeState(pool, s, owner.participantId), initial);
+    state = bound;
+    assert.equal((await domain.activate(owner.principal, manifest, initialTime)).replay, false);
+    await stageDay(modules, pool, schema, owner, makeV11Day(next, {}, "synthetic-signed-adoption"), options);
+    const before = await bridgeState(pool, s, owner.participantId);
+    const readLinks = async () => (await pool.query(`SELECT method_version,kind,encode(before_digest,'hex') AS before_digest,
+      before_record_json,after_record_json FROM ${q(s, "telemetry_classification_correction_links")}
+      WHERE participant_id=$1 ORDER BY id`, [owner.participantId])).rows;
+    const links = await readLinks();
+    assert.equal(links.length, 1);
+    assert.equal(links[0].method_version, "classification-correction-v2");
+    assert.equal(links[0].kind, "usage-model-provider");
+    assert.equal(links[0].before_digest, digests[0]);
+    assert.equal(JSON.parse(links[0].before_record_json).modelId, "unknown");
+    assert.equal(JSON.parse(links[0].after_record_json).modelId, CATALOG_E2E_MODEL);
+    // Extension keeps the accepted correction. Rolling the catalog back
+    // must not invalidate the existing proof or create another one.
+    state = { status: "compiled" };
+    const result = await task({ body, identityKey: actor });
+    assert.equal(result.outcomes.adopted, 1);
+    const after = await bridgeState(pool, s, owner.participantId);
+    assert.equal(after.receipts.length, before.receipts.length + 1);
+    assert.equal(after.journal.length, before.journal.length + 1);
+    assert.deepEqual(await readLinks(), links);
+    const repeat = await task({ body, identityKey: actor });
+    assert.equal(repeat.outcomes.adopted, 0);
+    assert.deepEqual(await bridgeState(pool, s, owner.participantId), after);
+    assert.deepEqual(await readLinks(), links);
+  } finally { await close(); }
 });

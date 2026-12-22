@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createAnalyticsRefreshStatementLedger, createSnapshotReadPool } from "./analytics-refresh-read.mjs";
 import { analyticsRefreshFailureReceipt, runAnalyticsRefresh } from "./analytics-refresh.mjs";
+import { ANALYTICS_COMPILED_CATALOG_TRANSFER, ANALYTICS_UNBUNDLED_COMPILED_BINDER } from "./analytics-refresh-catalog.mjs";
 
 const SNAPSHOT = "00000003-0000001B-1";
 const failure = (code = "57014") => Object.assign(new Error("synthetic-private-error-sentinel"), {
@@ -12,6 +13,46 @@ const failure = (code = "57014") => Object.assign(new Error("synthetic-private-e
 const queryText = (family) => `/* analytics_v2:${family} */ SELECT $1`;
 function poolFor(query) {
   return { async connect() { return { query, async release() {} }; } };
+}
+
+/**
+ * S-BIND: a synthetic catalog module set (analytics-refresh-catalog.mjs
+ * resolveAnalyticsCatalogModules), as an unbundled run injects one: the D2
+ * selection the store would return, the read-start identity, and the pin rule
+ * (a version other than the bound one moved; the real rule is
+ * catalog-store-read's catalogPinGuardRefusal, proven on PostgreSQL).
+ */
+class SyntheticStoreError extends Error {
+  constructor(code) { super(code); this.code = code; }
+}
+class SyntheticPinGuardError extends Error {
+  constructor(code, phase) { super(code); this.code = code; this.phase = phase; }
+}
+const IMPLICIT_PIN = Object.freeze({ mode: "latest_verified", version: null });
+const COMPILED_SELECTION = Object.freeze({ tablesPresent: true, pinEventNo: null, pin: IMPLICIT_PIN, resolvedVersion: null,
+  manifestVersion: 1, manifestDigest: null, compiledReason: "no_active_manifest", source: "compiled", verified: null,
+  registrySha256: null });
+function catalogModulesStub({ selection = COMPILED_SELECTION, readError = null, identity = selection, recheckError = null,
+  calls = [] } = {}) {
+  return {
+    async readCatalogSelectionFromPool({ trustedKeys }) {
+      calls.push(["select", trustedKeys]);
+      if (readError !== null) throw readError;
+      return selection;
+    },
+    async readCatalogSelectionIdentity() {
+      calls.push(["recheck"]);
+      if (recheckError !== null) throw recheckError;
+      return identity;
+    },
+    catalogKeyChannelForTarget: (target) => target ?? "staging",
+    catalogPinGuardRefusal: (resolved, guard) => (resolved.manifestVersion !== guard.manifestVersion
+      ? "ANALYTICS_V2_CATALOG_PIN_MOVED" : null),
+    CatalogPinGuardError: SyntheticPinGuardError,
+    CatalogStoreError: SyntheticStoreError,
+    catalogTrustedKeys: (channel) => [{ keyId: `synthetic-${channel}`, publicKey: "AA" }],
+    resolveBundledCatalogKernel: () => ({ kernelId: 1 }),
+  };
 }
 
 test("failed calls preserve exact error identity and successful ledger shape, with closed family and SQLSTATE", async () => {
@@ -98,7 +139,8 @@ test("unavailable initial timing omits successful observations rather than fabri
   await reads.close();
 });
 
-function runFixture(stage, { noReadFailure = false, success = false } = {}) {
+function runFixture(stage, { noReadFailure = false, success = false, catalogModules = catalogModulesStub(),
+  catalogDays, events = [] } = {}) {
   const raw = failure();
   let closed = false;
   const pool = poolFor(async text => {
@@ -120,16 +162,36 @@ function runFixture(stage, { noReadFailure = false, success = false } = {}) {
   };
   const store = {
     resolveAnalyticsV2Kernel: () => ({}), analyticsV2BundledKernelIdentity: () => ({}),
-    analyticsV2BaselineRunStamp: () => ({ kernel: { kernelId: "synthetic-kernel" }, manifestVersion: "synthetic-manifest" }),
-    readAnalyticsV2RefreshState: async () => ({ cursor: null }), proveAnalyticsV2PriceTransitions: async () => ({}),
-    writeRunOutputs: async () => {
+    analyticsV2RunStamp: (kernel, catalog) => ({ kernel: { kernelId: "synthetic-kernel" }, manifestVersion: catalog.manifestVersion }),
+    readAnalyticsV2RefreshState: async () => { events.push("state"); return { cursor: null }; },
+    readAnalyticsV2CatalogReplaySource: async (_client, options) => {
+      assert.equal(options.schema, "synthetic");
+      assert.ok(Number.isSafeInteger(options.nowMs));
+      assert.deepEqual(options.days, [...catalogDays].sort());
+      return "a".repeat(64);
+    },
+    ...(catalogDays === undefined ? {} : { readAnalyticsV2CatalogRecomputeDays: async (_client, options) => {
+      assert.deepEqual(options, { schema: "synthetic", eventNo: "5", limit: 64 });
+      return catalogDays;
+    } }),
+    proveAnalyticsV2PriceTransitions: async () => ({}),
+    writeRunOutputs: async (client, outputs, options) => {
       assert.equal(success, true, "failed reads must never write");
+      assert.deepEqual(options.catalogGuard, { manifestVersion: 1, manifestDigest: null }, "the write names the bound catalog");
+      if (catalogDays !== undefined) {
+        assert.deepEqual(options.catalogRecomputeDays, { eventNo: "5", days: [...catalogDays].sort() });
+        assert.equal(options.catalogReplaySourceSha256, catalogDays.length ? "a".repeat(64) : undefined);
+      }
       return { state: "complete", runId: "synthetic-run", owners: 0, ownerDays: 0, retainedOwners: 0, refusals: 0,
-        publication: { published: 0, unchanged: [], blocked: 0, ownerSets: null }, cursor: null, timings: {} };
+        publication: { published: 0, unchanged: [], stampOnlyKept: 0, blocked: 0, ownerSets: null }, cursor: null,
+        timings: {} };
     },
   };
   const pipeline = {
-    read: async ({ pool }) => stage === "read" ? readCall(pool) : { pool },
+    read: async ({ pool, catalogDays: days }) => {
+      if (catalogDays !== undefined) assert.deepEqual(days, [...catalogDays].sort());
+      return stage === "read" ? readCall(pool) : { pool };
+    },
     compute: async (inputs, options) => {
       if (!success) return readCall(inputs.pool);
       const client = await inputs.pool.connect();
@@ -138,9 +200,12 @@ function runFixture(stage, { noReadFailure = false, success = false } = {}) {
       return { mode: options.mode, nowMs: options.nowMs, revisionSeed: options.revisionSeed };
     },
   };
+  const modules = { store, pipeline };
   return { closed: () => closed, run: () => runAnalyticsRefresh({ argv: ["--mode=full", "--schema=synthetic"],
     env: { PG_TEST_HOST: "127.0.0.1", ANALYTICS_V2_MEMORY_BUDGET_MIB: "1024" },
-    dependencies: { modules: { store, pipeline }, heapLimitBytes: 16 * 1024 ** 3, createPool: () => pool,
+    dependencies: { catalogModules,
+      get modules() { events.push("modules"); return modules; },
+      heapLimitBytes: 16 * 1024 ** 3, createPool: () => { events.push("pool"); return pool; },
       closeResources: async () => { closed = true; } } }) };
 }
 
@@ -183,5 +248,118 @@ test("a successful refresh preserves the existing receipt and statement summary 
   assert.deepEqual(Object.keys(receipt.reads.statements).sort(), ["calls", "families", "wallMs"]);
   assert.equal(receipt.reads.statements.families["occurrences.scope"].calls, 1);
   assert.deepEqual(Object.keys(receipt.reads.statements.families["occurrences.scope"]).sort(), ["bytes", "calls", "rows", "wallMs"]);
+  // S-BIND: the receipt states the catalog the run bound (first-roll safety), content-free.
+  assert.deepEqual(receipt.catalog, { source: "compiled", manifestVersion: 1, manifestDigest: null, pin: IMPLICIT_PIN,
+    pinEventNo: null, compiledReason: "no_active_manifest" });
+  assert.deepEqual(receipt.kernel, { kernelId: "synthetic-kernel", manifestVersion: 1 });
+  // S-DELTA D-Δ9: the publication block reports the stamp-only kept count beside the unchanged count.
+  assert.deepEqual([receipt.unchanged, receipt.stampOnlyKept], [0, 0]);
   assert.equal(fixture.closed(), true);
+});
+
+/** A refused run's content-free line, checked for every leak this file guards. */
+function refusedLine(error) {
+  const receipt = analyticsRefreshFailureReceipt(error);
+  assert.doesNotMatch(JSON.stringify(receipt), /sentinel|SELECT|stack|message|detail|synthetic-staging|AA/u);
+  return receipt;
+}
+
+test("S-BIND: a catalog store fault is refused with its closed code in the catalog phase, before any kernel module, lock or write", async () => {
+  const mapped = { CATALOG_STORE_TAMPERED: "ANALYTICS_V2_CATALOG_STORE_TAMPERED",
+    CATALOG_STORE_KEY_UNTRUSTED: "ANALYTICS_V2_CATALOG_KEY_UNTRUSTED",
+    CATALOG_STORE_SCHEMA_UNSUPPORTED: "ANALYTICS_V2_CATALOG_MANIFEST_UNSUPPORTED",
+    CATALOG_STORE_VERSION_UNKNOWN: "ANALYTICS_V2_CATALOG_VERSION_UNKNOWN",
+    CATALOG_PIN_NOT_ACTIVE: "ANALYTICS_V2_CATALOG_PIN_NOT_ACTIVE",
+    CATALOG_STORE_UNAVAILABLE: "ANALYTICS_V2_CATALOG_UNAVAILABLE",
+    CATALOG_STORE_ARGUMENT_INVALID: "ANALYTICS_V2_CATALOG_UNAVAILABLE" };
+  const faults = [...Object.keys(mapped).map((code) => [new SyntheticStoreError(code), mapped[code]]),
+    // Not a store error (a driver fault with private text): unavailable, nothing echoed.
+    [Object.assign(new Error("synthetic-private-error-sentinel"), { code: "57014", detail: "sentinel" }),
+      "ANALYTICS_V2_CATALOG_UNAVAILABLE"]];
+  for (const [fault, code] of faults) {
+    const events = [];
+    const calls = [];
+    const fixture = runFixture("read", { success: true, events, catalogModules: catalogModulesStub({ readError: fault, calls }) });
+    await assert.rejects(fixture.run(), (error) => {
+      assert.deepEqual(refusedLine(error), { schemaVersion: "analytics-refresh-receipt-v1", status: "failed", code,
+        phase: "catalog" }, code);
+      return true;
+    });
+    // The selection read used the code-pinned keys of the target's channel (no target: staging).
+    assert.deepEqual(calls, [["select", [{ keyId: "synthetic-staging", publicKey: "AA" }]]]);
+    assert.deepEqual(events, ["pool"], "no kernel module is loaded and no state is read");
+    assert.equal(fixture.closed(), true);
+  }
+});
+
+test("S-BIND: an unbundled run binds the compiled catalog only: a manifest selection is BINDING_UNAVAILABLE before any kernel module", async () => {
+  const manifest = Object.freeze({ ...COMPILED_SELECTION, source: "manifest", manifestVersion: 2, resolvedVersion: 2,
+    manifestDigest: "4".repeat(64), compiledReason: null, verified: Object.freeze({ manifest: {} }),
+    pin: Object.freeze({ mode: "pinned", version: 2 }), pinEventNo: 2 });
+  const events = [];
+  const fixture = runFixture("read", { success: true, events, catalogModules: catalogModulesStub({ selection: manifest }) });
+  await assert.rejects(fixture.run(), (error) => {
+    assert.deepEqual(refusedLine(error), { schemaVersion: "analytics-refresh-receipt-v1", status: "failed",
+      code: "ANALYTICS_V2_CATALOG_BINDING_UNAVAILABLE", phase: "catalog" });
+    return true;
+  });
+  assert.deepEqual(events, ["pool"]);
+  // The unbundled binder: compiled only, the compiled transfer, no stamp facts and no card source.
+  assert.deepEqual(await ANALYTICS_UNBUNDLED_COMPILED_BINDER.bindCatalog(COMPILED_SELECTION),
+    { mode: "compiled", manifestVersion: 1, manifestDigest: null });
+  await assert.rejects(ANALYTICS_UNBUNDLED_COMPILED_BINDER.bindCatalog(manifest), { code: "ANALYTICS_V2_CATALOG_BINDING_UNAVAILABLE" });
+  assert.equal(ANALYTICS_UNBUNDLED_COMPILED_BINDER.transfer(), ANALYTICS_COMPILED_CATALOG_TRANSFER);
+  assert.throws(() => ANALYTICS_UNBUNDLED_COMPILED_BINDER.stampFacts(), { code: "ANALYTICS_V2_CATALOG_BINDING_UNAVAILABLE" });
+  assert.equal(ANALYTICS_UNBUNDLED_COMPILED_BINDER.compiledPriceCardSource(), null);
+});
+
+test("S-BIND: a malformed selection or catalog module set is refused before any kernel module", async () => {
+  for (const [catalogModules, code, phase] of [
+    [catalogModulesStub({ selection: { ...COMPILED_SELECTION, manifestDigest: "4".repeat(64) } }), "ANALYTICS_V2_CATALOG_UNAVAILABLE", "catalog"],
+    [catalogModulesStub({ selection: { ...COMPILED_SELECTION, pin: { mode: "pinned", version: null } } }), "ANALYTICS_V2_CATALOG_UNAVAILABLE", "catalog"],
+    [catalogModulesStub({ selection: null }), "ANALYTICS_V2_CATALOG_UNAVAILABLE", "catalog"],
+    [{ ...catalogModulesStub(), catalogPinGuardRefusal: undefined }, "ANALYTICS_V2_CATALOG_MODULES_UNAVAILABLE", "catalog-modules"],
+    [{ ...catalogModulesStub(), resolveBundledCatalogKernel() { throw Object.assign(new Error("x"), { code: "ANALYTICS_V2_KERNEL_UNREGISTERED" }); } },
+      "ANALYTICS_V2_KERNEL_UNREGISTERED", "catalog-modules"],
+  ]) {
+    const events = [];
+    const fixture = runFixture("read", { success: true, events, catalogModules });
+    await assert.rejects(fixture.run(), (error) => {
+      assert.deepEqual(refusedLine(error), { schemaVersion: "analytics-refresh-receipt-v1", status: "failed", code, phase });
+      return true;
+    });
+    assert.deepEqual(events, phase === "catalog" ? ["pool"] : [], `${code} ${phase}`);
+  }
+});
+
+test("S-BIND: a pin that moved since the bind ends the run at the read-start recheck, before any read, compute or write", async () => {
+  for (const [options, code] of [
+    [{ identity: { ...COMPILED_SELECTION, manifestVersion: 2, manifestDigest: "4".repeat(64), compiledReason: null } },
+      "ANALYTICS_V2_CATALOG_PIN_MOVED"],
+    // The write guard's mapping: a pin on a version not active yet moved; a tampered table is tampering.
+    [{ recheckError: new SyntheticStoreError("CATALOG_PIN_NOT_ACTIVE") }, "ANALYTICS_V2_CATALOG_PIN_MOVED"],
+    [{ recheckError: new SyntheticStoreError("CATALOG_STORE_TAMPERED") }, "ANALYTICS_V2_CATALOG_STORE_TAMPERED"],
+    [{ recheckError: new SyntheticStoreError("CATALOG_STORE_UNAVAILABLE") }, "ANALYTICS_V2_CATALOG_UNAVAILABLE"],
+  ]) {
+    const events = [];
+    const calls = [];
+    const fixture = runFixture("read", { success: true, events, catalogModules: catalogModulesStub({ ...options, calls }) });
+    await assert.rejects(fixture.run(), (error) => {
+      assert.deepEqual(refusedLine(error), { schemaVersion: "analytics-refresh-receipt-v1", status: "failed", code,
+        phase: "read" }, code);
+      return true;
+    });
+    assert.deepEqual(calls.map(([name]) => name), ["select", "recheck"]);
+    assert.deepEqual(events, ["pool", "modules"], "the recheck precedes the refresh state read");
+    assert.equal(fixture.closed(), true);
+  }
+});
+
+test("a pinned catalog requeues its reviewed days and records the exact event on write", async () => {
+  const selection = { ...COMPILED_SELECTION, pinEventNo: 5, pin: { mode: "pinned", version: 1 } };
+  const fixture = runFixture("compute", { success: true, catalogModules: catalogModulesStub({ selection }),
+    catalogDays: ["2026-09-29", "2026-09-28"] });
+  const receipt = await fixture.run();
+  assert.equal(receipt.status, "ok");
+  assert.equal(receipt.catalog.pinEventNo, 5);
 });

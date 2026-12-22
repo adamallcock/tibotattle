@@ -9,6 +9,7 @@ import {
   defaultLocalUnifiedIndexPath,
   openLocalUnifiedIndex,
   readUnifiedIndexGenerationDescriptor,
+  unifiedModelEvidenceColumns,
 } from "./local-unified-index.js";
 import { declaredSpeedModeAt } from "./codex-speed-baseline.js";
 import {
@@ -27,13 +28,13 @@ import {
   PARSER_VERSION,
 } from "./codex-transition-miner.js";
 import { validAbortSignal } from "./valid-abort-signal.js";
+import { OPENAI_CODEX_SPARK_MODEL_ID } from "./export/index.js";
 import {
-  codexModelApiPriceEquivalentApplicable,
-  codexModelPricingStatus,
-  codexUsageAllowanceTrack,
-  OPENAI_CODEX_SPARK_MODEL_ID,
-  recognizedCodexModelId,
-} from "./export/index.js";
+  COMPILED_LOCAL_CATALOG_CONTEXT,
+  cacheMatchesCatalogContext,
+  LOCAL_CATALOG_MAX_PRICE_CARDS,
+  LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH,
+} from "./local-catalog-context.js";
 import {
   DEFAULT_EXPORT_RESOURCE_LIMITS,
   createExportResourceGuard,
@@ -48,8 +49,6 @@ import {
   FAST_MODE_ASSUMED_MULTIPLIER,
   FAST_MODE_QUOTA_MULTIPLIERS,
   priceCodexUsageEvent,
-  APP_OFFICIAL_PRICE_CARDS,
-  APP_PRICE_REGISTRY_MANIFEST,
 } from "@app-usagemonitor/accounting";
 import { codexPrimaryAllowanceBasis } from "./codex-primary-allowance-basis.js";
 import {
@@ -151,7 +150,7 @@ import {
 // and keep separate-allowance usage out of primary periods and calibration.
 // Prior aggregates lack the event metadata needed to recover this distinction.
 export const REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION =
-  "local-replay-safe-accounting-v0.19";
+  "local-replay-safe-accounting-v0.20";
 const { scanCodexLogEvents } = localCodexLogScanner;
 const ALLOWANCE_CAPACITY_SCHEMA_VERSION =
   "codex-primary-allowance-capacity-v0.1";
@@ -925,6 +924,55 @@ function mapUnifiedReaderError(error) {
   return mapped;
 }
 
+// The registry stamp a cache (or a period) built under `catalogContext`
+// carries: the context's registry pair, plus the manifest identity for a
+// context that is not compiled-identity. A compiled-identity stamp has no
+// manifest field at all, so compiled caches stay byte-identical.
+function catalogRegistryStamp(catalogContext) {
+  const identity = catalogContext.cacheIdentity;
+  return {
+    priceRegistryVersion: identity.priceRegistryVersion,
+    priceRegistryObservedAt: identity.priceRegistryObservedAt,
+    ...(identity.priceCatalogManifest === null
+      ? {}
+      : {
+        priceCatalogManifest: {
+          version: identity.priceCatalogManifest.version,
+          digest: identity.priceCatalogManifest.digest,
+        },
+      }),
+  };
+}
+
+/**
+ * The catalog identity a stored accounting cache was built under: its
+ * registry pair and its manifest stamp (null for a cache built under a
+ * compiled-identity catalog, which carries no manifest field). Never throws.
+ */
+export function cacheStampIdentity(cache) {
+  return {
+    priceRegistryVersion: cache?.priceRegistryVersion,
+    priceRegistryObservedAt: cache?.priceRegistryObservedAt,
+    priceCatalogManifest: cache?.priceCatalogManifest ?? null,
+  };
+}
+
+// A catalog-context option: a local catalog context (this module only reads
+// its identity, price registry and recognition; the context module built and
+// validated everything else).
+function validCatalogContextOption(value) {
+  return value !== null
+    && typeof value === "object"
+    && value.schemaVersion === COMPILED_LOCAL_CATALOG_CONTEXT.schemaVersion
+    && value.cacheIdentity !== null
+    && typeof value.cacheIdentity === "object"
+    && value.priceRegistry !== null
+    && typeof value.priceRegistry === "object"
+    && value.recognition !== null
+    && typeof value.recognition === "object"
+    && Object.hasOwn(value, "transport");
+}
+
 function historyUnavailable(
   errorCode,
   coverage = null,
@@ -1087,9 +1135,6 @@ function safeEnum(value, allowed) {
   return allowed.has(value) ? value : "unknown";
 }
 
-function safeModel(value) {
-  return recognizedCodexModelId(value) ?? "unknown";
-}
 
 function emptyDimension(keys) {
   return Object.fromEntries([...keys].map((key) => [
@@ -1108,14 +1153,14 @@ function newPeriod(id, label, { includeSpark = true } = {}) {
     componentCosts: emptyComponentCosts(),
     apiPriceEquivalentUsd: 0,
     apiPriceEquivalentUsdExact: "0",
-    priceCardIds: [],
-    priceCardBreakdown: {},
+    priceCardIds: new Set(),
+    priceCardBreakdown: Object.create(null),
     pricingCoverage: {
       fullyPricedEvents: 0,
       partiallyPricedEvents: 0,
       unpricedEvents: 0,
     },
-    byModel: {},
+    byModel: Object.create(null),
     bySpeed: emptyDimension(SPEEDS),
     byApiServiceTier: emptyDimension(API_TIERS),
     bySurface: emptyDimension(SURFACES),
@@ -1217,44 +1262,97 @@ function flushExactUsd(target, key) {
   target[EXACT_SCALED] = 0n;
 }
 
+// A card applies through its inclusive upper bound. Put a cut at the first
+// millisecond outside that interval as well as the start of the next rate.
+// A gap must never inherit the previous rate, including within one UTC day.
+function priceTimeCuts(cards) {
+  const cuts = new Set();
+  for (const { effective: { from, to } } of cards) {
+    if (from !== undefined) cuts.add(Date.parse(from));
+    if (to !== undefined) cuts.add(Date.parse(to) + (to.length === 10 ? 86_400_000 : 1));
+  }
+  return [...cuts].sort((left, right) => left - right);
+}
+
+function effectivePriceInterval(cuts, instant) {
+  if (instant === null) return "missing_timestamp";
+  if (cuts.length === 0) return 0;
+  const time = Date.parse(instant);
+  let lower = 0;
+  let upper = cuts.length;
+  while (lower < upper) {
+    const middle = (lower + upper) >>> 1;
+    if (time < cuts[middle]) upper = middle;
+    else lower = middle + 1;
+  }
+  return lower;
+}
+
 // Exported for the unified-index companion read: one memoized unit-price plan
-// per (model, context band, effective date), integer-scaled per event, falling
+// per (model, context band, effective interval), integer-scaled per event, falling
 // back to the full pricer whenever a plan cannot be proven exact. This is the
 // same pricer the replay-safe cache itself accounts with.
-export function createAccountingPricer() {
+//
+// `catalog` is the local catalog context the pricer prices under: its price
+// registry supplies the cards (and the context-band floors), and the returned
+// function carries it as a non-enumerable `catalog` property so every reader
+// that receives the pricer also recognises models under the same catalog. The
+// compiled registry keeps the package's default pricing path, so compiled
+// figures stay byte-identical to the pricer before catalog contexts.
+export function createAccountingPricer({ catalog = COMPILED_LOCAL_CATALOG_CONTEXT } = {}) {
+  if (catalog === null || typeof catalog !== "object"
+      || catalog.priceRegistry === null || typeof catalog.priceRegistry !== "object"
+      || !Array.isArray(catalog.priceRegistry.priceCards)
+      || catalog.recognition === null || typeof catalog.recognition !== "object") {
+    throw new TypeError("catalog must be a local catalog context");
+  }
+  const registryOptions = catalog.priceRegistry.kind === "compiled"
+    ? {}
+    : { registry: catalog.priceRegistry };
+  const priceCards = catalog.priceRegistry.priceCards;
+  const priceCodexEvent = (event, options) => priceCodexUsageEvent(event, {
+    ...options,
+    ...registryOptions,
+  });
   const plans = new Map();
-  const contextFloors = new Map();
-  return (event, components) => {
+  const modelBounds = new Map();
+  const price = (event, components) => {
     // Incomplete observations need the full ledger's coverage and context
     // checks. Zero-filled display totals cannot establish an exact unit plan.
-    if (COMPONENT_KEYS.some((name) => (
+    if (Object.keys(components).some((name) => !COMPONENT_KEYS.includes(name))
+        || COMPONENT_KEYS.some((name) => (
       components[name] === null
       || event.componentAvailability?.[name] === false
-      || (name.startsWith("input_") && !Number.isSafeInteger(components[name]))
+      || ((components[name] !== undefined || name.startsWith("input_"))
+        && (!Number.isSafeInteger(components[name]) || components[name] < 0))
     ))) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceCodexEvent({ ...event, components }, {
         apiServiceTier: "standard", priceEpochBasis: "event_time",
       });
     }
     // Derive the threshold from the public reviewed cards. Older models begin
     // the long band at 272,000; GPT6 models begin at 272,001. The representative
     // template must itself belong to the keyed band.
-    if (!contextFloors.has(event.model)) {
-      const floors = new Set(APP_OFFICIAL_PRICE_CARDS
-        .filter((card) => card.provider === "openai"
-          && card.service_tier === "standard"
-          && (card.model === event.model || card.aliases?.includes(event.model)))
-        .flatMap((card) => card.components
+    if (!modelBounds.has(event.model)) {
+      const cards = priceCards.filter((card) => card.provider === "openai"
+        && card.service_tier === "standard"
+        && (card.model === event.model || card.aliases?.includes(event.model)));
+      const floors = new Set(cards.flatMap((card) => card.components
           .filter((component) => component.unit === "token")
           .map((component) => component.conditions?.min_total_input_tokens)
           .filter((floor) => floor !== undefined)
           .map(Number)));
-      contextFloors.set(event.model, floors.size === 1
-        ? [...floors][0] : floors.size === 0 ? Infinity : null);
+      const floor = floors.size === 1
+        ? [...floors][0] : floors.size === 0 ? Infinity : null;
+      // A catalog can add many models and a long history can span many dates.
+      // Bound these optional memo tables; uncached entries still use the same
+      // pricing calculation.
+      if (modelBounds.size >= 8192) modelBounds.clear();
+      modelBounds.set(event.model, { contextFloor: floor, timeCuts: priceTimeCuts(cards) });
     }
-    const contextFloor = contextFloors.get(event.model);
+    const { contextFloor, timeCuts } = modelBounds.get(event.model);
     if (contextFloor === null) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceCodexEvent({ ...event, components }, {
         apiServiceTier: "standard", priceEpochBasis: "event_time",
       });
     }
@@ -1264,7 +1362,7 @@ export function createAccountingPricer() {
     const reportedTotal = suppliedTotal === undefined || suppliedTotal === null
       ? null : Number(suppliedTotal);
     if (reportedTotal !== null && (!Number.isSafeInteger(reportedTotal) || reportedTotal < 0)) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceCodexEvent({ ...event, components }, {
         apiServiceTier: "standard", priceEpochBasis: "event_time",
       });
     }
@@ -1275,11 +1373,8 @@ export function createAccountingPricer() {
       (reportedTotal ?? inputSum) >= contextFloor
         ? "long"
         : "short";
-    // Keep the effective date in the fast-plan key: official price cards may
-    // change by date, and a later plan must never price an earlier event.
-    const effectiveDate = canonicalInstant(event.timestamp)?.slice(0, 10)
-      ?? "missing_timestamp";
-    const key = `${event.model}\0${contextBand}\0${effectiveDate}`;
+    const interval = effectivePriceInterval(timeCuts, canonicalInstant(event.timestamp));
+    const key = `${event.model}\0${contextBand}\0${interval}`;
     let plan = plans.get(key);
     if (plan === undefined) {
       const templateComponents = Object.fromEntries(
@@ -1288,7 +1383,7 @@ export function createAccountingPricer() {
           name === "output_combined_tokens" ? 0 : 1,
         ]),
       );
-      const template = priceCodexUsageEvent({
+      const template = priceCodexEvent({
         ...event,
         totalInputContextTokens:
           contextBand === "long" ? contextFloor : 0,
@@ -1324,10 +1419,11 @@ export function createAccountingPricer() {
           selectedPriceCardIds: template.selectedPriceCardIds,
         }
         : null;
+      if (plans.size >= 8192) plans.clear();
       plans.set(key, plan);
     }
     if (plan === null) {
-      return priceCodexUsageEvent({
+      return priceCodexEvent({
         ...event,
         components,
       }, {
@@ -1344,7 +1440,7 @@ export function createAccountingPricer() {
       if (!Number.isSafeInteger(quantity) || quantity <= 0) continue;
       const template = plan.rows.get(name);
       if (!template || typeof template.unitPriceUsd !== "string") {
-        return priceCodexUsageEvent({
+        return priceCodexEvent({
           ...event,
           components,
         }, {
@@ -1360,7 +1456,7 @@ export function createAccountingPricer() {
           || !Number.isSafeInteger(
             totalUsdScaled + costUsdScaled,
           )) {
-        return priceCodexUsageEvent({
+        return priceCodexEvent({
           ...event,
           components,
         }, {
@@ -1395,6 +1491,13 @@ export function createAccountingPricer() {
         });
       }
     }
+    // An empty event must not inherit the template's example card ids.
+    // The full ledger also distinguishes zero usage without rate evidence.
+    if (pricedComponents.length === 0) {
+      return priceCodexEvent({ ...event, components }, {
+        apiServiceTier: "standard", priceEpochBasis: "event_time",
+      });
+    }
     for (const [priceCardId, scaled] of cardScaled) {
       priceCardBreakdown.get(priceCardId).costUsd = scaledUsdString(scaled);
     }
@@ -1416,6 +1519,8 @@ export function createAccountingPricer() {
     });
     return priced;
   };
+  Object.defineProperty(price, "catalog", { value: catalog, enumerable: false });
+  return price;
 }
 
 function eventProjection(event, price) {
@@ -1431,7 +1536,10 @@ function eventProjection(event, price) {
   }
   const totalTokens = tokenTotal(components);
   if (totalTokens === 0) return null;
-  const model = safeModel(event.model);
+  // Recognition follows the pricer's catalog, so a model a manifest names is
+  // both recognised and priced under the same catalog (compiled by default).
+  const recognition = (price.catalog ?? COMPILED_LOCAL_CATALOG_CONTEXT).recognition;
+  const model = recognition.safeCodexModel(event.model);
   const combinedOnly = components.output_combined_tokens > 0;
   const pricingComponents = { ...event.components };
   const pricingAvailability = { ...event.componentAvailability };
@@ -1473,7 +1581,7 @@ function eventProjection(event, price) {
     };
   }
   const cost = Number(priced.totalUsd);
-  const allowanceTrack = codexUsageAllowanceTrack(event.model, {
+  const allowanceTrack = recognition.codexUsageAllowanceTrack(event.model, {
     observedAt: event.timestamp,
     threadSource: event.surfaceClassification?.threadSource,
   });
@@ -1484,11 +1592,11 @@ function eventProjection(event, price) {
       eventTime: event.timestamp,
       standardPriceCardIds: priced.selectedPriceCardIds ?? [],
     }),
-    modelPricingStatus: codexModelPricingStatus(event.model),
+    modelPricingStatus: recognition.codexModelPricingStatus(event.model),
     modelAllowanceTrack: allowanceTrack,
     modelApiPriceEquivalentApplicable:
       allowanceTrack === "primary"
-        && codexModelApiPriceEquivalentApplicable(event.model),
+        && recognition.codexModelApiPriceEquivalentApplicable(event.model),
     isSeparateAllowance: allowanceTrack !== "primary",
     isSpark: model === SPARK_MODEL,
     components,
@@ -2298,7 +2406,7 @@ function addEvent(period, event) {
   addComponents(period.components, event.components);
   addComponentCosts(period.componentCosts, event.components, event.priced);
   for (const id of event.priced?.selectedPriceCardIds ?? []) {
-    if (!period.priceCardIds.includes(id)) period.priceCardIds.push(id);
+    period.priceCardIds.add(id);
   }
   for (const item of event.priced?.priceCardBreakdown ?? []) {
     const row = period.priceCardBreakdown[item.priceCardId] ?? {
@@ -2435,7 +2543,7 @@ function finalizePeriod(period) {
     ),
     priceCardIds: [...period.priceCardIds].sort(),
     priceCardBreakdown: Object.values(period.priceCardBreakdown).sort(
-      (left, right) => left.priceCardId.localeCompare(right.priceCardId),
+      (left, right) => left.priceCardId < right.priceCardId ? -1 : left.priceCardId > right.priceCardId ? 1 : 0,
     ),
     pricedEventFraction: period.events === 0
       ? null
@@ -2493,6 +2601,10 @@ export async function buildReplaySafeAccountingPeriod({
   // rebuild names its own and is unaffected. Inheriting the rebuild's number
   // here is exactly the defect MAX_ARCHIVE_ACCOUNTING_RSS_BYTES documents.
   maximumRssBytes = null,
+  // The local catalog the period is priced and recognised under, and whose
+  // registry identity it is stamped with (this binary's compiled catalog
+  // unless a refresh run names another).
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
 } = {}) {
   const canonicalStart = canonicalInstant(startAt);
   const canonicalEnd = canonicalInstant(endAt);
@@ -2508,7 +2620,8 @@ export async function buildReplaySafeAccountingPeriod({
       || !validAbortSignal(signal)
       || typeof rss !== "function"
       || (maximumRssBytes !== null
-        && (!Number.isSafeInteger(maximumRssBytes) || maximumRssBytes < 1))) {
+        && (!Number.isSafeInteger(maximumRssBytes) || maximumRssBytes < 1))
+      || !validCatalogContextOption(catalogContext)) {
     throw new TypeError("Replay-safe accounting period options are invalid");
   }
   const baselines = Array.isArray(declaredSpeedBaselines)
@@ -2517,7 +2630,7 @@ export async function buildReplaySafeAccountingPeriod({
   const startMs = Date.parse(canonicalStart);
   const endMs = Date.parse(canonicalEnd);
   const period = newPeriod(id, label);
-  const price = createAccountingPricer();
+  const price = createAccountingPricer({ catalog: catalogContext });
   let acceptedEvents = 0;
   // A named ceiling is taken verbatim and costs no extra reading, so the
   // rebuild's sub-build samples rss() exactly as often as it always has.
@@ -2577,8 +2690,7 @@ export async function buildReplaySafeAccountingPeriod({
       endAt: canonicalEnd,
     },
     priceEpochBasis: HISTORICAL_PRICE_EPOCH_BASIS,
-    priceRegistryVersion: APP_PRICE_REGISTRY_MANIFEST.version,
-    priceRegistryObservedAt: APP_PRICE_REGISTRY_MANIFEST.observedAt,
+    ...catalogRegistryStamp(catalogContext),
     period: finalizePeriod(period),
   };
 }
@@ -3687,6 +3799,7 @@ async function openUnifiedIndexCalibrationCorpus({
   checkRuntimeMemory,
   expectedGeneration = null,
   allowLegacyUnpublished = false,
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
 }) {
   let metadata;
   try {
@@ -3821,7 +3934,8 @@ async function openUnifiedIndexCalibrationCorpus({
     return result;
   };
   const planEvidence = calibrationPlanEvidence({ ordered: true, maximum: limits.weeklySnapshots });
-  const price = createAccountingPricer();
+  const price = createAccountingPricer({ catalog: catalogContext });
+  const recognition = catalogContext.recognition;
   // Shared row-count cadence across every read this source performs (the open
   // pass and the later re-read streams continue one counter), matching the
   // one-shot reader's single `processed` counter.
@@ -3854,7 +3968,7 @@ async function openUnifiedIndexCalibrationCorpus({
       || tokenValue(row.tokens_out_text) > 0
       || tokenValue(row.tokens_out_reasoning) > 0
       || tokenValue(row.tokens_out_combined) > 0;
-    return anyTokens && codexUsageAllowanceTrack(row.model_id, {
+    return anyTokens && recognition.codexUsageAllowanceTrack(row.model_evidence, {
       observedAt: Number(row.observed_at_ms),
       threadSource: row.thread_source,
     }) === "primary";
@@ -3873,7 +3987,7 @@ async function openUnifiedIndexCalibrationCorpus({
     const rawEvent = {
       timestamp: new Date(observedMs).toISOString(),
       ...attributionAt(row, position),
-      model: row.model_id,
+      model: row.model_evidence,
       // NULL means "the record did not report a total"; it must stay
       // absent so the pricer can infer from complete observed inputs, or
       // withhold conditional prices when those inputs are unavailable.
@@ -3903,6 +4017,9 @@ async function openUnifiedIndexCalibrationCorpus({
       : "unknown";
     return transitionUsageProjection(rawEvent, event);
   };
+  // Recognition and pricing read the KC-3 model evidence (the guarded token
+  // of an unrecognised in-grammar declaration, otherwise the stored id).
+  const evidence = unifiedModelEvidenceColumns(database);
   const USAGE_COLUMNS = `
       SELECT u.rowid AS row_id,
              u.source_local AS source_local,
@@ -3911,6 +4028,7 @@ async function openUnifiedIndexCalibrationCorpus({
              u.session_local AS session_local,
              u.observed_at_ms AS observed_at_ms,
              m.model_id AS model_id,
+             ${evidence.select},
              t.codex_speed_mode AS codex_speed_mode,
              t.api_service_tier AS api_service_tier,
              s.thread_source AS thread_source,
@@ -3924,7 +4042,8 @@ async function openUnifiedIndexCalibrationCorpus({
       FROM usage_event u
       JOIN model m ON m.id = u.model_id
       JOIN tier_semantics t ON t.id = u.tier_id
-      JOIN surface_class s ON s.id = u.surface_id`;
+      JOIN surface_class s ON s.id = u.surface_id
+      ${evidence.join}`;
   try {
     verifyGeneration();
     if (generationId !== null) {
@@ -4364,6 +4483,10 @@ export async function buildReplaySafeAccountingCache({
   // once the corpus has been fully consumed. Functions cannot cross the
   // rebuild child's boundary, so a caller that sets this stays in process.
   onCalibrationCorpusMetrics = null,
+  // The local catalog every event is recognised and priced under, and whose
+  // identity the cache is stamped with. This binary's compiled catalog unless
+  // a refresh run builds under a staged catalog manifest.
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
 } = {}) {
   if (scan === null && (sourceMode === null || sourceMode === undefined)) {
     throw fixedError("accounting_source_required");
@@ -4371,6 +4494,9 @@ export async function buildReplaySafeAccountingCache({
   if (onCalibrationCorpusMetrics !== null
       && typeof onCalibrationCorpusMetrics !== "function") {
     throw new TypeError("onCalibrationCorpusMetrics must be a function or null");
+  }
+  if (!validCatalogContextOption(catalogContext)) {
+    throw new TypeError("catalogContext must be a local catalog context");
   }
   const selectedSourceMode = normalizeAccountingSourceMode(sourceMode);
   const selectedContextBehavior = normalizeContextBehavior(contextBehavior);
@@ -4511,7 +4637,7 @@ export async function buildReplaySafeAccountingCache({
   const windowedPlanEvidence = calibrationPlanEvidence({ maximum: limits.weeklySnapshots });
   let retainedSeparateAllowanceUsageEvents = 0;
   let retainedSparkSnapshotInputs = 0;
-  const price = createAccountingPricer();
+  const price = createAccountingPricer({ catalog: catalogContext });
   let retainedTransitionBytes = 0;
   let retainedTransitionInputs = 0;
   // When the unified index supplies the calibration corpus, the scan retains
@@ -4769,8 +4895,7 @@ export async function buildReplaySafeAccountingCache({
             endAt: unifiedCoverage.coveredAt.endAt,
           },
           priceEpochBasis: HISTORICAL_PRICE_EPOCH_BASIS,
-          priceRegistryVersion: APP_PRICE_REGISTRY_MANIFEST.version,
-          priceRegistryObservedAt: APP_PRICE_REGISTRY_MANIFEST.observedAt,
+          ...catalogRegistryStamp(catalogContext),
           period: finalizePeriod(historyPeriod),
         };
       } else {
@@ -4784,6 +4909,7 @@ export async function buildReplaySafeAccountingCache({
           declaredSpeedBaselines: baselines,
           rss,
           maximumRssBytes: effectiveMaximumRssBytes,
+          catalogContext,
         });
       }
       const historyCoverage = normalizeUnifiedCoverage(
@@ -4836,6 +4962,7 @@ export async function buildReplaySafeAccountingCache({
       declaredSpeedBaselines: baselines,
       signal,
       checkRuntimeMemory,
+      catalogContext,
       allowLegacyUnpublished: selectedSourceMode === "legacy",
       ...(selectedSourceMode === "unified"
         ? { expectedGeneration: unifiedCoverage?.generation ?? null }
@@ -5066,8 +5193,7 @@ export async function buildReplaySafeAccountingCache({
       "lineage_aware_cumulative_snapshot_replay_exclusion",
     priceBasis: "official_api_price_equivalent_not_subscription_allowance",
     priceEpochBasis: HISTORICAL_PRICE_EPOCH_BASIS,
-    priceRegistryVersion: APP_PRICE_REGISTRY_MANIFEST.version,
-    priceRegistryObservedAt: APP_PRICE_REGISTRY_MANIFEST.observedAt,
+    ...catalogRegistryStamp(catalogContext),
     sourceDescriptor: sourceDescriptor({
       mode: selectedSourceMode,
       contextBehavior: selectedContextBehavior,
@@ -5401,10 +5527,28 @@ export async function refreshReplaySafeAccountingCache({
   // substitute a misbehaving child). Production always uses the reviewed
   // sibling module.
   rebuildSubprocessEntry = null,
+  // The local catalog this rebuild recognises, prices and stamps under (a
+  // refresh run's staged candidate, or the read catalog), and the catalog
+  // the reads are currently served under: a deferred rebuild re-reads the
+  // retained cache under the latter, so a deferral never withholds it.
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
+  retainedCatalogContext = catalogContext,
+  // Called synchronously, right after the durable cache write and before this
+  // function returns, with the written cache's catalog identity
+  // (`cacheStampIdentity`). Its errors are swallowed: it can never change the
+  // refresh outcome. Never called for a deferral, a failure or an abort.
+  onCacheWritten = null,
   ...options
 } = {}) {
   if (cacheFile !== undefined) {
     throw new TypeError("cacheFile was retired; use stateFile");
+  }
+  if (!validCatalogContextOption(catalogContext)
+      || !validCatalogContextOption(retainedCatalogContext)) {
+    throw new TypeError("catalogContext must be a local catalog context");
+  }
+  if (onCacheWritten !== null && typeof onCacheWritten !== "function") {
+    throw new TypeError("onCacheWritten must be a function or null");
   }
   if (onAccountingRebuildDeferred !== null
       && typeof onAccountingRebuildDeferred !== "function") {
@@ -5556,6 +5700,12 @@ export async function refreshReplaySafeAccountingCache({
         : [],
       transitionResourceLimits: options.transitionResourceLimits ?? null,
       maximumRssBytes: selectedMaximumRssBytes,
+      // A compiled-identity catalog crosses as nothing at all, so the
+      // compiled request is byte-identical to the request before catalogs;
+      // any other catalog crosses as its transport and the child rebuilds it.
+      ...(catalogContext.transport === null
+        ? {}
+        : { catalog: catalogContext.transport }),
     };
   }
   // Converge legacy state before spending a potentially substantial raw-log
@@ -5581,6 +5731,7 @@ export async function refreshReplaySafeAccountingCache({
         unifiedIndexFile: selectedSourceMode === "unified"
           ? selectedUnifiedIndexFile
           : unifiedIndexFile,
+        catalogContext,
       });
   } catch (error) {
     // A child that died without a typed refusal joins the memory-budget
@@ -5605,6 +5756,7 @@ export async function refreshReplaySafeAccountingCache({
     try {
       const stored = await readReplaySafeAccountingCache({
         stateFile: selectedStateFile,
+        catalogContext: retainedCatalogContext,
       });
       if (stored.status === "available") retainedCache = stored.cache;
     } catch {
@@ -5642,7 +5794,8 @@ export async function refreshReplaySafeAccountingCache({
   // Validate the complete derived artifact before publication. The write is
   // atomic, but atomicity alone would preserve a newly-created invalid cache;
   // fail closed here so a bad build leaves the prior valid state untouched.
-  assertReplaySafeAccountingCache(cache);
+  // The run's own catalog is the identity the artifact must carry.
+  assertReplaySafeAccountingCache(cache, catalogContext);
   if (Buffer.byteLength(serializeLocalCollectorAccountingCache(cache)) > MAX_CACHE_BYTES) {
     throw fixedError("cache_invalid_size");
   }
@@ -5656,6 +5809,17 @@ export async function refreshReplaySafeAccountingCache({
     cache,
     signal: options.signal ?? null,
   });
+  // The cache on disk now carries this identity. A catalog feed confirms its
+  // staged candidate here, synchronously, so reads move to that catalog
+  // exactly when a cache built under it exists (and never before).
+  if (onCacheWritten !== null) {
+    try {
+      const settled = onCacheWritten(cacheStampIdentity(cache));
+      if (typeof settled?.then === "function") settled.then(undefined, () => {});
+    } catch {
+      // The hook is advisory to this function: the durable write stands.
+    }
+  }
   return cache;
 }
 
@@ -5834,18 +5998,19 @@ function validWeeklyPaceContainer(value) {
 
 function validPriceCardProvenance(row) {
   if (!Array.isArray(row?.priceCardIds)
-      || row.priceCardIds.length > 32
+      || row.priceCardIds.length > LOCAL_CATALOG_MAX_PRICE_CARDS
       || !row.priceCardIds.every((id) => (
-        typeof id === "string" && id.length > 0 && id.length <= 128
+        typeof id === "string" && id.length > 0 && id.length <= LOCAL_CATALOG_MAX_PRICE_CARD_ID_LENGTH
       ))
       || !Array.isArray(row?.priceCardBreakdown)
-      || row.priceCardBreakdown.length > 32) return false;
+      || row.priceCardBreakdown.length > LOCAL_CATALOG_MAX_PRICE_CARDS) return false;
   if (typeof row.apiPriceEquivalentUsdExact !== "string"
       || !/^\d+(?:\.\d+)?$/u.test(row.apiPriceEquivalentUsdExact)) {
     return false;
   }
   const ids = row.priceCardIds;
-  if (new Set(ids).size !== ids.length || [...ids].sort().some((id, index) => id !== ids[index])) {
+  const idSet = new Set(ids);
+  if (idSet.size !== ids.length || [...ids].sort().some((id, index) => id !== ids[index])) {
     return false;
   }
   let priorId = null;
@@ -5854,7 +6019,7 @@ function validPriceCardProvenance(row) {
   for (const item of row.priceCardBreakdown) {
     if (!item || typeof item !== "object" || Array.isArray(item)
         || typeof item.priceCardId !== "string"
-        || !ids.includes(item.priceCardId)
+        || !idSet.has(item.priceCardId)
         || (priorId !== null && item.priceCardId <= priorId)
         || !Number.isSafeInteger(item.events)
         || item.events < 0
@@ -6420,7 +6585,17 @@ function validWeeklyCalibrationCompositionStatus(value, composition) {
     && (composition === null || composition === undefined);
 }
 
-function validCache(value) {
+// A replay-safe total is meaningful only under the exact price registry (and
+// catalog manifest) that produced it. Never let an older, higher price card
+// silently survive a registry correction just because its JSON shape is
+// valid. A manifest stamp, when present, is never null.
+function cacheMatchesCatalog(value, catalogContext) {
+  return (!Object.hasOwn(value, "priceCatalogManifest")
+      || value.priceCatalogManifest !== null)
+    && cacheMatchesCatalogContext(cacheStampIdentity(value), catalogContext);
+}
+
+function validCache(value, catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT) {
   if (!value || typeof value !== "object" || Array.isArray(value)
       || value.schemaVersion !== REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
       || canonicalInstant(value.generatedAt) === null
@@ -6429,11 +6604,7 @@ function validCache(value) {
       || value.accountingMethod
         !== "lineage_aware_cumulative_snapshot_replay_exclusion"
       || value.priceEpochBasis !== HISTORICAL_PRICE_EPOCH_BASIS
-      // A replay-safe total is meaningful only under the exact price registry
-      // that produced it. Never let an older, higher price card silently
-      // survive a registry correction just because its JSON shape is valid.
-      || value.priceRegistryVersion !== APP_PRICE_REGISTRY_MANIFEST.version
-      || value.priceRegistryObservedAt !== APP_PRICE_REGISTRY_MANIFEST.observedAt
+      || !cacheMatchesCatalog(value, catalogContext)
       || !validSourceDescriptor(value.sourceDescriptor)
       || !validHistory(value.history)
       || value.history.generation !== value.sourceDescriptor.generation
@@ -6528,6 +6699,14 @@ function validCache(value) {
     ));
 }
 
+function validPriorCardBoundsCache(value, catalogContext) {
+  try {
+    return validCache({ ...value, schemaVersion: REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION }, catalogContext);
+  } catch {
+    return false;
+  }
+}
+
 export async function readReplaySafeAccountingCache({
   stateFile = null,
   cacheFile = undefined,
@@ -6536,6 +6715,10 @@ export async function readReplaySafeAccountingCache({
   sourceMode = null,
   expectedGeneration = null,
   contextBehavior = null,
+  // The catalog the reader serves under: a cache is current only when it was
+  // built under this catalog's identity (or, for a compiled-identity catalog,
+  // under a manifest that is compiled-equivalent on this binary).
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
 } = {}) {
   if (cacheFile !== undefined) {
     throw new TypeError("cacheFile was retired; use stateFile");
@@ -6543,6 +6726,9 @@ export async function readReplaySafeAccountingCache({
   const selectedStateFile = stateFile ?? defaultReplaySafeAccountingCachePath();
   if (typeof selectedStateFile !== "string" || selectedStateFile.length < 1) {
     throw new TypeError("Replay-safe SQLite state path is invalid");
+  }
+  if (!validCatalogContextOption(catalogContext)) {
+    throw new TypeError("catalogContext must be a local catalog context");
   }
   if (now !== null && typeof now !== "function") {
     throw new TypeError("now must be a function or null");
@@ -6582,21 +6768,28 @@ export async function readReplaySafeAccountingCache({
       : "cache_unavailable";
   }
   let staleCache = null;
-  if (parsed !== null && !validCache(parsed)) {
+  if (parsed !== null && !validCache(parsed, catalogContext)) {
+    // Outdated means the cache carries a registry stamp whose catalog identity
+    // is not the reader's catalog.
     const registryOutdated = (
       parsed?.priceRegistryVersion !== undefined
       || parsed?.priceRegistryObservedAt !== undefined
-    ) && (
-      parsed?.priceRegistryVersion !== APP_PRICE_REGISTRY_MANIFEST.version
-      || parsed?.priceRegistryObservedAt
-        !== APP_PRICE_REGISTRY_MANIFEST.observedAt
-    );
+    ) && !cacheMatchesCatalogContext(cacheStampIdentity(parsed), catalogContext);
     unavailableErrorCode = registryOutdated
       ? "cache_price_registry_outdated"
       : parsed?.schemaVersion !== REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
         || parsed?.priceEpochBasis !== HISTORICAL_PRICE_EPOCH_BASIS
         ? "cache_accounting_semantics_outdated"
         : "cache_invalid";
+    // v0.19 has the same data shape. Before serving it on the explicitly
+    // stale channel, validate it against the current structural invariants
+    // without changing the stored or reported version. An invalid prior
+    // artifact cannot become a trusted stale serve through a version bump.
+    if (parsed.schemaVersion === "local-replay-safe-accounting-v0.19"
+        && !registryOutdated
+        && !validPriorCardBoundsCache(parsed, catalogContext)) {
+      unavailableErrorCode = "cache_invalid";
+    }
     // The one refusal every updater walks through: prices are current but the
     // accounting semantics version changed, so the artifact fails the CURRENT
     // validator by design. Withholding it entirely is what put every
@@ -6700,7 +6893,13 @@ export async function readReplaySafeAccountingCache({
   return { status: "available", errorCode: null, cache: parsed };
 }
 
-export function assertReplaySafeAccountingCache(value) {
-  if (!validCache(value)) throw fixedError("cache_invalid");
+export function assertReplaySafeAccountingCache(
+  value,
+  catalogContext = COMPILED_LOCAL_CATALOG_CONTEXT,
+) {
+  if (!validCatalogContextOption(catalogContext)) {
+    throw new TypeError("catalogContext must be a local catalog context");
+  }
+  if (!validCache(value, catalogContext)) throw fixedError("cache_invalid");
   return value;
 }

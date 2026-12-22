@@ -149,6 +149,11 @@ function stripCanonicalImports(source, {
   privateExports = [],
   stripAllExports = false,
 }) {
+  assert.doesNotMatch(
+    source,
+    /[\r\u2028\u2029]/u,
+    `${basename} contains a raw CR, U+2028 or U+2029`,
+  );
   let body = source;
   const imports = [];
   while (body.startsWith("import ")) {

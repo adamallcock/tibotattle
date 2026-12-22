@@ -30,12 +30,24 @@ function safeErrorCode(error) {
   return PROPAGATED_ERROR_CODES.has(error?.code) ? error.code : WORKER_ERROR;
 }
 
+// The catalog transport is the one optional key: present only for a read
+// catalog that is not compiled-identity, and then exactly
+// `{ payloadText, digest }` (the reader re-validates and restores it).
+function validCatalogTransport(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).sort().join("\0") === "digest\0payloadText"
+    && typeof value.payloadText === "string"
+    && typeof value.digest === "string";
+}
+
 function validWorkerOptions(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
-  if (Object.keys(value).sort().join("\0")
-      !== "declaredSpeedBaselines\0nowMs\0stateFile\0summarizeUsageEvents") {
+  const keys = Object.keys(value).sort().join("\0");
+  if (keys !== "declaredSpeedBaselines\0nowMs\0stateFile\0summarizeUsageEvents"
+      && !(keys === "catalog\0declaredSpeedBaselines\0nowMs\0stateFile\0summarizeUsageEvents"
+        && validCatalogTransport(value.catalog))) {
     return false;
   }
   return typeof value.stateFile === "string"
@@ -70,6 +82,7 @@ export async function runLocalCollectorProjectionWorkerThread({
       {
         summarizeUsageEvents: options.summarizeUsageEvents,
         declaredSpeedBaselines: options.declaredSpeedBaselines,
+        catalog: options.catalog ?? null,
       },
     );
     port.postMessage({ type: "result", result });

@@ -103,6 +103,8 @@ test("release provenance binds both executable R7 worker scripts", () => {
   );
   assert.deepEqual(telemetryPaths, [
     "packages/telemetry-contract/src/admin-model-history.js",
+    "packages/telemetry-contract/src/catalog-manifest-keys.js",
+    "packages/telemetry-contract/src/catalog-manifest.js",
     "packages/telemetry-contract/src/constants.js",
     "packages/telemetry-contract/src/envelope.js",
     "packages/telemetry-contract/src/errors.js",

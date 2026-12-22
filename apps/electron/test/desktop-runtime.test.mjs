@@ -489,12 +489,14 @@ test("normal desktop cannot enable accountless uploads through environment varia
   const fixture = await launchFixture({ load: async () => null, environment: {
     HOME: "/Users/adam", USAGE_MONITOR_CENTRAL_ORIGIN: "https://tibotattle.com",
     USAGE_MONITOR_ACCOUNTLESS_ORIGIN: "https://tibotattle.com",
+    USAGE_MONITOR_CATALOG_FEED: "production-v1",
   }, loadProductionUpdater: async () => {
     productionUpdaterLoads += 1;
     return { autoUpdater: null };
   } });
   assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_CENTRAL_ORIGIN, undefined);
   assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_ACCOUNTLESS_ORIGIN, undefined);
+  assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_CATALOG_FEED, undefined);
   assert.deepEqual(fixture.spawnCalls[0].options.stdio, ["ignore", "pipe", "pipe"]);
   assert.equal(productionUpdaterLoads, 0, "ordinary desktop startup never loads the production updater");
   await fixture.desktop.lifecycle.requestQuit();
@@ -528,6 +530,7 @@ test("compiled hosted rehearsal owns every history, state and private scheduler 
       USAGE_MONITOR_ACCOUNTING_SOURCE_MODE: "legacy",
       USAGE_MONITOR_ACCOUNTLESS_MODE: "production-v1",
       USAGE_MONITOR_ACCOUNTLESS_ORIGIN: "https://unreviewed.example",
+      USAGE_MONITOR_CATALOG_FEED: "production-v1",
       USAGE_MONITOR_CENTRAL_ORIGIN: "https://unreviewed.example",
       USAGE_MONITOR_CONTRIBUTION_QUEUE_FILE: "/ambient/queue",
       USAGE_MONITOR_DEVELOPMENT_EXPORT_SECRET_FILE: "/ambient/export-secret",
@@ -545,6 +548,7 @@ test("compiled hosted rehearsal owns every history, state and private scheduler 
     },
   });
   const environment = fixture.spawnCalls[0].options.env;
+  assert.equal(environment.USAGE_MONITOR_CATALOG_FEED, undefined);
   const root = join(profile, "accountless-hosted-rehearsal-v1");
   const syntheticHome = join(root, "synthetic-home");
   assert.deepEqual(fixture.spawnCalls[0].options.stdio, ["ignore", "pipe", "pipe", "ipc"]);
@@ -830,7 +834,11 @@ test("macOS production runtime connects updater controls to protected preference
     assert.equal(handoverCompleted, true);
     return null;
   },
-    environment: { HOME: profile, USAGE_MONITOR_DEVELOPMENT_ACCOUNT_SECRET_FILE: "/ambient/account-secret" },
+    environment: {
+      HOME: profile,
+      USAGE_MONITOR_DEVELOPMENT_ACCOUNT_SECRET_FILE: "/ambient/account-secret",
+      USAGE_MONITOR_CATALOG_FEED: "untrusted",
+    },
     runtimeOverrides: { autoUpdater: nativeAutoUpdater, dialog: {
       showMessageBox: async (options) => { firstRunDisclosures.push(options); return { response: 0 }; },
       showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
@@ -847,6 +855,7 @@ test("macOS production runtime connects updater controls to protected preference
     },
   });
   assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_DEVELOPMENT_ACCOUNT_SECRET_FILE, undefined);
+  assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_CATALOG_FEED, "production-v1");
   assert.equal(firstRunDisclosures[0].title, "Welcome to TiboTattle");
   assert.doesNotMatch(firstRunDisclosures[0].detail, /Uploads are not available|development build/u);
   assert.equal(autoUpdater.autoInstallOnAppQuit, false);
@@ -1106,7 +1115,7 @@ test("handover rehearsal keeps the packaged updater but omits the FD3 accountles
   fixture = await launchFixture({
     app,
     load: async () => null,
-    environment: { HOME: profile },
+    environment: { HOME: profile, USAGE_MONITOR_CATALOG_FEED: "production-v1" },
     runtimeOverrides: {
       autoUpdater: nativeAutoUpdater,
       dialog: {
@@ -1130,6 +1139,7 @@ test("handover rehearsal keeps the packaged updater but omits the FD3 accountles
   assert.deepEqual(fixture.spawnCalls[0].options.stdio, ["ignore", "pipe", "pipe"]);
   assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_ACCOUNTLESS_ORIGIN, undefined);
   assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_ACCOUNTLESS_MODE, undefined);
+  assert.equal(fixture.spawnCalls[0].options.env.USAGE_MONITOR_CATALOG_FEED, undefined);
 });
 
 test("handover rehearsal refuses accountless production composition before native credentials are created", async () => {

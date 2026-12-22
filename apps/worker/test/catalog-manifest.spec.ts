@@ -11,14 +11,18 @@ import {
 } from "@app-usagemonitor/accounting";
 import * as vendoredRegistry from "../vendor/analytics-d43c8f92/packages/accounting/index.js";
 import committedBaseline from "../catalog/manifest-0001.json";
+import pinnedAnchor from "../../../config/catalog/published/manifest-0003.payload.json";
 import {
   CATALOG_BASELINE_DIGEST,
   CATALOG_BASELINE_RELEASE,
   CATALOG_COMPILED_SPEEDS,
+  CATALOG_RELEASE_ANCHOR,
   CatalogManifestError,
   activeCatalogPriceCards,
   assertCatalogCompiledAssertions,
   assertCatalogManifestSuccessor,
+  assertCatalogRuntimeCompatibility,
+  assertHostedCatalogAnchor,
   canonicalCatalogPayloadText,
   guardCatalogToken,
   isCatalogToken,
@@ -91,6 +95,21 @@ function syntheticCard(model = "synthetic-unseen-model-km1"): PriceCard {
   card.effective = { from: "2026-10-01" };
   return card as unknown as PriceCard;
 }
+
+describe("the reviewed signed anchor", () => {
+  it("covers the hosted compiled inputs and verifies the exact pinned payload", async () => {
+    const manifest = await validateCatalogManifest(pinnedAnchor, webCryptoSha256Hex);
+    const digest = await webCryptoSha256Hex(canonicalCatalogPayloadText(manifest));
+    expect(digest).toBe(CATALOG_RELEASE_ANCHOR.digest);
+    expect(() => assertHostedCatalogAnchor({ version: manifest.version, digest })).not.toThrow();
+    expect(() => assertCatalogRuntimeCompatibility(manifest, COMPILED_CATALOG_INPUTS)).not.toThrow();
+    expect(() => assertHostedCatalogAnchor({ version: manifest.version, digest: "a".repeat(64) }))
+      .toThrow(CatalogManifestError);
+    const signer = await syntheticSigner();
+    const signed = await signer.sign(manifest);
+    expect((await verifyCatalogEnvelope(signed.envelopeText, { trustedKeys: signer.trustedKeys })).digest).toBe(digest);
+  });
+});
 
 describe("baseline projection (manifest version 1)", () => {
   it("preserves the immutable cutover file and exact current Worker and vendored cards", async () => {

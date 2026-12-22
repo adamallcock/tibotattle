@@ -159,7 +159,34 @@ export type AnalyticsV2StoreErrorCode =
   | "ANALYTICS_V2_PRICE_TRANSITION_STALE"
   | "ANALYTICS_V2_PRICE_STATE_INVALID"
   // E-OWNERSET (store-owner-sets.ts).
-  | "ANALYTICS_V2_OWNER_SET_CHANGED";
+  | "ANALYTICS_V2_OWNER_SET_CHANGED"
+  // S-PRICE write identity (store-price.ts assertAnalyticsV2WriteIdentity,
+  // registerAnalyticsV2PriceIdentity); ANALYTICS_V2_WRITE_IDENTITY_CODES.
+  | "ANALYTICS_V2_PRICE_IDENTITY_MISMATCH"
+  | "ANALYTICS_V2_MANIFEST_PRICES_CONFLICT"
+  | "ANALYTICS_V2_PRICE_IDENTITY_SCHEMA_UNAVAILABLE"
+  | "ANALYTICS_V2_CATALOG_PIN_MOVED"
+  | "ANALYTICS_V2_CATALOG_STORE_TAMPERED"
+  | "ANALYTICS_V2_CATALOG_STORE_UNAVAILABLE"
+  | "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE"
+  | "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_CHANGED";
+
+/**
+ * The closed codes of the write-identity check every analytics write runs
+ * (S-PRICE section 5.4): the identity the run writes under is not the
+ * process's, a stored manifest identity disagrees, the schema predates the
+ * identity tables (G1), or the catalog write guard refused (the pin moved,
+ * the stored manifest was tampered with, or the guard could not run). The
+ * reprice lane passes exactly these through (reprice-store.ts).
+ */
+export const ANALYTICS_V2_WRITE_IDENTITY_CODES = Object.freeze([
+  "ANALYTICS_V2_PRICE_IDENTITY_MISMATCH",
+  "ANALYTICS_V2_MANIFEST_PRICES_CONFLICT",
+  "ANALYTICS_V2_PRICE_IDENTITY_SCHEMA_UNAVAILABLE",
+  "ANALYTICS_V2_CATALOG_PIN_MOVED",
+  "ANALYTICS_V2_CATALOG_STORE_TAMPERED",
+  "ANALYTICS_V2_CATALOG_STORE_UNAVAILABLE",
+] as const satisfies readonly AnalyticsV2StoreErrorCode[]);
 
 /** Safe store failure: a closed code, an optional field path and SQLSTATE. */
 export class AnalyticsV2StoreError extends Error {
@@ -808,6 +835,10 @@ function validOwnerSetSummary(value: unknown, blocked: ReadonlySet<string>): Ana
 
 /** Options for one run's write. The client must not be inside a transaction. */
 export interface WriteAnalyticsV2RunOptions {
+  /** Reviewed source-replay queue entries attempted by this run. */
+  readonly catalogRecomputeDays?: { readonly eventNo: string; readonly days: readonly string[] };
+  /** Snapshot identity of the retained evidence for a nonempty catalog replay. */
+  readonly catalogReplaySourceSha256?: string;
   /** The runtime (primary) schema holding the analytics_v2 tables. */
   readonly schema: string;
   /** Lowercase UUID naming this run (analytics_v2_runs.run_id). */
@@ -835,29 +866,90 @@ export interface WriteAnalyticsV2RunOptions {
    */
   readonly exclusionsSha256: string;
   /**
-   * K-PERCARD: the transitions to the run's kernel, proven over the stored
-   * price inputs in the Job's read snapshot (store-price.ts
-   * proveAnalyticsV2PriceTransitions). When absent the store proves them
-   * inside the write transaction. Either way the store re-reads the pending
-   * transitions and refuses a proof that no longer matches them.
+   * K-PERCARD and S-PRICE: the transitions to the run's price identity,
+   * proven over the stored price inputs in the Job's read snapshot
+   * (store-price.ts proveAnalyticsV2PriceTransitions, scope "uncovered").
+   * When absent the store proves them inside the write transaction. Either way
+   * the store re-reads the pending transitions and refuses a proof that no
+   * longer matches them, or whose cards are not the registered identity's.
    */
   readonly priceTransitions?: AnalyticsV2PriceTransitions;
+  /**
+   * S-PRICE: the catalog this process bound (S-BIND's catalogGuard), which the
+   * write guard re-proves at commit (store-price.ts
+   * assertAnalyticsV2WriteIdentity). Required when stamp.manifestVersion >= 2;
+   * absent means { manifestVersion: 1, manifestDigest: null }. Its
+   * manifestVersion must equal the stamp's, and manifestDigest is null iff the
+   * version is 1 (ANALYTICS_V2_RUN_INVALID, field catalogGuard, otherwise).
+   */
+  readonly catalogGuard?: AnalyticsV2CatalogGuard;
 }
 
-/** K-PERCARD: the proven transitions from every older stored kernel to the run's kernel (store-price.ts). */
+/** The catalog a writer bound: its D2 version and, for >= 2, the stored manifest's digest (closed). */
+export interface AnalyticsV2CatalogGuard {
+  readonly manifestVersion: number;
+  /** null iff manifestVersion === 1. */
+  readonly manifestDigest: string | null;
+}
+
+/**
+ * The write's catalog guard (see WriteAnalyticsV2RunOptions.catalogGuard):
+ * exactly the two keys, the stamp's manifest version, and a lowercase digest
+ * iff that version is 2 or above. An absent guard is version 1, which a stamp
+ * of version 2 or above refuses: a manifest write always names its digest.
+ */
+export function validCatalogGuard(value: unknown, stamp: AnalyticsV2RunStamp): AnalyticsV2CatalogGuard {
+  if (value === undefined) {
+    if (stamp.manifestVersion !== 1) fail("ANALYTICS_V2_RUN_INVALID", "catalogGuard");
+    return Object.freeze({ manifestVersion: 1, manifestDigest: null });
+  }
+  if (!plainObject(value) || Object.keys(value).sort().join(",") !== "manifestDigest,manifestVersion"
+      || value.manifestVersion !== stamp.manifestVersion
+      || (stamp.manifestVersion === 1 ? value.manifestDigest !== null
+        : typeof value.manifestDigest !== "string" || !ANALYTICS_V2_SHA256_PATTERN.test(value.manifestDigest))) {
+    fail("ANALYTICS_V2_RUN_INVALID", "catalogGuard");
+  }
+  return Object.freeze({ manifestVersion: stamp.manifestVersion, manifestDigest: value.manifestDigest as string | null });
+}
+
+/** S-PRICE: one proven identity transition with how its proof was established (store-price.ts). */
+export type AnalyticsV2EstablishedPriceTransitionProof = AnalyticsV2PriceTransitionProof & {
+  readonly establishment?: {
+    readonly method: 1 | 2;
+    readonly pricingClassId: number | null;
+    readonly sampleDivisor: number | null;
+    readonly repricedOwnerDays: number;
+    readonly repricedEvents: number;
+  };
+};
+
+/**
+ * S-PRICE: the proven transitions to the run's price identity (store-price.ts
+ * proveAnalyticsV2PriceTransitions), from every other stored identity whose
+ * runs no transition to it covers yet (scope "uncovered"), or from every
+ * stored identity (scope "all", the shadow's proof, which the writer refuses).
+ * `toCardsSha256` names the cards the proof priced with; the writer requires
+ * them to be the registered identity's.
+ */
 export interface AnalyticsV2PriceTransitions {
   readonly toKernel: number;
-  readonly transitions: readonly AnalyticsV2PriceTransitionProof[];
+  readonly toManifest: number;
+  readonly toCardsSha256: string;
+  readonly scope: "uncovered" | "all";
+  readonly transitions: readonly AnalyticsV2EstablishedPriceTransitionProof[];
 }
 
-/** K-PERCARD: what the price writes did, for the receipt (content-free counts). */
+/** K-PERCARD and S-PRICE: what the price writes did, for the receipt (content-free counts). */
 export interface AnalyticsV2PriceWriteSummary {
   readonly kernelCards: number;
   readonly cardsRegistered: number;
   readonly basesRegistered: number;
   readonly ownerDays: number;
+  /** Cards linked to a manifest identity by this run (0 under manifest version 1). */
+  readonly manifestCards: number;
   readonly transitions: readonly {
-    readonly fromKernel: number; readonly toKernel: number; readonly compatible: boolean;
+    readonly fromKernel: number; readonly fromManifest: number; readonly toKernel: number;
+    readonly toManifest: number; readonly compatible: boolean;
     readonly ownerDays: number; readonly staleOwnerDays: number;
   }[];
 }

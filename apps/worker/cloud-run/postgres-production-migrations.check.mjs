@@ -18,6 +18,7 @@ import { readPostgresMigrations } from "./postgres-migrations.mjs";
 import {
   assertExpandCompatible,
   classifyContractOperations,
+  CATALOG_CONTRACT_MIGRATIONS,
   compareHistoryToManifest,
   CONTRACT_MIGRATIONS,
   isTestTargetValue,
@@ -37,6 +38,7 @@ import {
   verifyProductionMigrationReceipt,
 } from "./postgres-production-migrations.mjs";
 import {
+  CATALOG_RUNTIME_LOCK_TABLES,
   functionSignature,
   OPERATOR_ONLY_PRIMARY_FUNCTIONS,
   RUNTIME_PRIMARY_FUNCTIONS,
@@ -60,6 +62,7 @@ const SCRATCH_INSTANCE = `${PROJECT}:us-east1:w2-opsdb-primary-rehearsal-0a1b2c3
 const SCHEMA = "w2_opsdb_primary";
 const EMPTY = Object.freeze({ rows: [], rowCount: 0 });
 const primary = await readPostgresMigrations({ role: "primary" });
+const catalog = await readPostgresMigrations({ role: "primary", series: "catalog" });
 // The real manifest carries LEAD-SIMP's residue (its final name, OD-1),
 // followed by additive migrations, K-CORE-A's reviewed run stamps (0069),
 // KM-CORE's additive catalog store (0070), REV-SEED's additive revision
@@ -156,12 +159,14 @@ function harness({
         granted.add(`${grant[1]}(${grant[2]})`);
         return EMPTY;
       }
+      if (sql.includes("seq.relname AS sequence_name")) return { rows: [], rowCount: 0 };
+      if (sql === "SELECT to_regclass($1)::text AS history") return { rows: [{ history: null }], rowCount: 1 };
       if (/^(?:GRANT|REVOKE|ALTER DEFAULT PRIVILEGES)/u.test(sql)) return EMPTY;
       if (sql.includes("has_schema_privilege($1, $2, 'USAGE')")) {
         assert.deepEqual(params.slice(0, 2), [RUNTIME, SCHEMA]);
         return { rows: [{
           schema_usage: true, schema_create: false, application_tables_dml: true, sequences_access: true,
-          history_select: true, history_insert: false, history_update: false, history_delete: false,
+          history_select: true, history_insert: false, history_update: false, history_delete: false, catalog_history_readonly: true, catalog_controls_readonly: true, catalog_sequences_closed: true,
           default_tables_dml: true, default_sequences_access: true,
           no_global_table_defaults: true, no_global_sequence_defaults: true,
           restricted_functions: [...RUNTIME_PRIMARY_FUNCTIONS, ...OPERATOR_ONLY_PRIMARY_FUNCTIONS].map(functionSignature)
@@ -169,7 +174,7 @@ function harness({
         }], rowCount: 1 };
       }
       if (sql.includes("FROM pg_roles r")) {
-        assert.deepEqual(params, [RUNTIME, MIGRATOR, SCHEMA]);
+        assert.deepEqual(params, [RUNTIME, MIGRATOR, SCHEMA, CATALOG_RUNTIME_LOCK_TABLES]);
         return { rows: [{
           rolsuper: false, rolcreaterole: false, rolcreatedb: false, rolreplication: false, rolbypassrls: false,
           member_of_migrator: false, database_create: false, owns_schema: false, extra_table_privileges: 0,
@@ -191,6 +196,9 @@ function harness({
       assert.equal(role, "primary", "the ledger directory is never read");
       return migrations;
     },
+    async readCatalogMigrations() { return catalog; },
+    async readCatalogHistory() { return []; },
+    async applyCatalogMigrations({ role, schema }) { return { role, schema, applied: catalog.length, migrations: catalog }; },
     createConnector: () => ({ fake: true }),
     async createPool(options) {
       counts.pools += 1;
@@ -578,6 +586,40 @@ test("history versus manifest: behind and current proceed; ahead and non-prefix 
   }
 });
 
+test("the catalog correction method widening is pinned and classified exactly", () => {
+  const name = "0006_classification_correction_v2.sql";
+  const migration = catalog.find((entry) => entry.name === name);
+  assert.equal(catalog.at(-1)?.name, name);
+  assert.ok(migration);
+  assert.deepEqual([...classifyContractOperations(migration.sql)], ["drop", "add-constraint"]);
+  assert.equal(CATALOG_CONTRACT_MIGRATIONS[name].sha256, migration.sha256);
+  assert.equal(assertExpandCompatible(catalog, CATALOG_CONTRACT_MIGRATIONS),
+    Object.keys(CATALOG_CONTRACT_MIGRATIONS).length);
+  const changed = catalog.map((entry) => entry.name === name
+    ? { ...entry, sha256: "0".repeat(64) } : entry);
+  assert.throws(() => assertExpandCompatible(changed, CATALOG_CONTRACT_MIGRATIONS),
+    isCode("PRODUCTION_MIGRATION_CONTRACT_UNREVIEWED"));
+  const unreviewed = { ...CATALOG_CONTRACT_MIGRATIONS };
+  delete unreviewed[name];
+  assert.throws(() => assertExpandCompatible(catalog, unreviewed),
+    isCode("PRODUCTION_MIGRATION_CONTRACT_UNREVIEWED"));
+});
+
+test("a diverged or newer catalog history refuses before any writes", async () => {
+  for (const history of [
+    [{ version: 1, name: "0001_wrong.sql", checksum_sha256: "a".repeat(64) }],
+    [...catalog.map(({ version, name, sha256 }) => ({ version, name, checksum_sha256: sha256 })),
+      { version: catalog.length + 1, name: "0005_future.sql", checksum_sha256: "a".repeat(64) }],
+  ]) {
+    const run = harness();
+    run.dependencies.readCatalogHistory = async () => history;
+    await assert.rejects(runProductionMigrations({ env: validEnv(), dependencies: run.dependencies }),
+      (error) => ["MIGRATION_HISTORY_DIVERGED", "MIGRATION_STATE_NEWER_THAN_IMAGE"].includes(error?.code));
+    assert.equal(run.events.filter((event) => WRITE.test(event)).length, 0);
+    assert.equal(run.counts.apply, 0);
+  }
+});
+
 test("a fresh scratch target: read-only history first, then schema, forward runner, grants, read-back, posture", async () => {
   const run = harness();
   const receipt = await runProductionMigrations({ env: validEnv(), dependencies: run.dependencies });
@@ -698,7 +740,7 @@ test("the image builds dist/production-migrations.mjs without the test migrator'
     external: ["@google-cloud/cloud-sql-connector", "google-auth-library", "jsonc-parser", "pg"],
   });
   const bundle = result.outputFiles[0].text;
-  assert.match(bundle, /tibotattle-gcp-migration-v1/u);
+  assert.match(bundle, /tibotattle-gcp-migration-v2/u);
   assert.doesNotMatch(bundle, /CLOUD_RUN_TEST_MIGRATIONS_ARGUMENTS_INVALID|tibotattle-test-migrator@/u,
     "the test migrator (and its entry-point main) never enters the production job bundle");
 });

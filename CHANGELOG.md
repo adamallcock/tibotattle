@@ -37,6 +37,20 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+## [0.1.34](./release-notes/0.1.34.md) - 2026-12-22
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.34) ·
+[changes since 0.1.33](https://github.com/adamallcock/tibotattle/compare/v0.1.33...v0.1.34)
+
+- Recognize new Codex models and update API price estimates through a
+  signed catalog. Corrections can change earlier estimates where TiboTattle
+  retains the model name. Token counts stay the same.
+- See usage even when the price is unknown. Offline, the app uses the last
+  catalog it verified or the one that came with the app.
+- Stable builds check for catalog updates even with sharing off. Checks
+  send no usage records, account details or device identifiers.
+
 ## [0.1.33](./release-notes/0.1.33.md) - 2026-12-20
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33) ·

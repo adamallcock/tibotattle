@@ -15,6 +15,28 @@ const LABELS = new Map([
   ['gpt-5.4-mini', 'GPT-5.4 mini'], ['gpt-5.3-codex', 'GPT-5.3 Codex'],
   ['gpt-5.3-codex-spark', 'Spark'], ['gpt-5.2-codex', 'GPT-5.2 Codex'], ['gpt-5.2', 'GPT-5.2'],
 ]);
+
+/**
+ * The default labels preserve the existing local timing vocabulary. Additional
+ * labels must come from the verified local catalog context at composition.
+ */
+export function modelPerformanceLabels(catalogModels = null) {
+  const labels = new Map(LABELS);
+  if (catalogModels === null) return labels;
+  if (!Array.isArray(catalogModels) || catalogModels.length > 512)
+    throw new TypeError('invalid_performance_catalog');
+  const seen = new Set();
+  for (const model of catalogModels) {
+    if (!model || model.provider !== 'openai_codex' || typeof model.id !== 'string'
+        || !/^[a-z0-9._:-]{1,64}$/u.test(model.id) || seen.has(model.id)
+        || typeof model.label !== 'string' || model.label.length < 1 || model.label.length > 160
+        || [...model.label].length > 80
+        || /\p{C}/u.test(model.label)) throw new TypeError('invalid_performance_catalog');
+    seen.add(model.id);
+    labels.set(model.id, model.label);
+  }
+  return labels;
+}
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const positive = n => count(n) && n > 0;
 const progress = value => value === null || value !== null && typeof value === 'object'
@@ -90,12 +112,13 @@ function calendar(timeZone) {
   };
 }
 
-export function modelPerformanceProjection(rows, { period = 'all', speedMode = 'standard', timeZone = 'UTC', now = Date.now(), historyProgress = null, rolling = false } = {}) {
+export function modelPerformanceProjection(rows, { period = 'all', speedMode = 'standard', timeZone = 'UTC', now = Date.now(), historyProgress = null, rolling = false, catalogModels = null } = {}) {
   if (!['1', '7', '30', 'all'].includes(period) || !SPEED_MODES.includes(speedMode) || !count(now) || !Array.isArray(rows) || rows.length > 100000
       || !progress(historyProgress) || typeof rolling !== 'boolean' || !validModelPerformanceTimeZone(timeZone))
     throw new Error('invalid_timing_projection');
   const dates = calendar(timeZone);
-  const known = rows.filter(r => r && LABELS.has(r.model) && count(r.at) && r.at <= now);
+  const labels = modelPerformanceLabels(catalogModels);
+  const known = rows.filter(r => r && labels.has(r.model) && count(r.at) && r.at <= now);
   const selected = known.filter(r => r.speed_mode === speedMode);
   const windowStart = period === 'all' ? 0
     : rolling || period === '1' ? Math.max(0, now - Number(period) * DAY)
@@ -111,7 +134,7 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
   const groups = new Map();
   for (const r of selected) {
     if (r.at < start) continue;
-    if (!groups.has(r.model)) groups.set(r.model, { id: r.model, label: LABELS.get(r.model),
+    if (!groups.has(r.model)) groups.set(r.model, { id: r.model, label: labels.get(r.model),
       turns: 0, speedTurns: 0, ttftTurns: 0, timedResponses: 0, toolFreeTurns: 0,
       speed: new Map(), latency: new Map(), toolFree: new Map() });
     const m = groups.get(r.model), at = dates.binStart(r.at, interval);
@@ -121,10 +144,14 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
       && count(r.sample_total_responses) && r.sample_responses <= r.sample_total_responses) {
       m.speedTurns++; m.timedResponses += r.sample_responses;
       add(m.speed, at, r.sample_tokens * 1000 / r.sample_duration);
-    } else if (positive(r.tool_free_tokens) && positive(r.tool_free_duration)) {
+    } else if (positive(r.tool_free_tokens) && positive(r.tool_free_duration)
+        || r.sample_method === 'tool_free' && positive(r.sample_tokens) && positive(r.sample_duration)
+          && r.sample_responses === 1 && r.sample_total_responses === 1) {
       // Prefer response timing; use full-turn throughput only as a fallback.
       // Each turn contributes once, before computing the combined percentiles.
-      const value = r.tool_free_tokens * 1000 / r.tool_free_duration;
+      const value = r.sample_method === 'tool_free' && positive(r.sample_tokens) && positive(r.sample_duration)
+        && r.sample_responses === 1 && r.sample_total_responses === 1
+        ? r.sample_tokens * 1000 / r.sample_duration : r.tool_free_tokens * 1000 / r.tool_free_duration;
       m.speedTurns++; m.toolFreeTurns++;
       add(m.speed, at, value); add(m.toolFree, at, value);
     }
@@ -132,7 +159,7 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
   }
   return { schemaVersion: 6, method: 5, status: 'ready', collecting: false, stale: false,
     updatedAt: new Date(now).toISOString(), period, speedMode, timeZone, excludedUnknownTurns, interval, start, end, historyProgress,
-    models: [...LABELS.keys()].filter(id => groups.has(id)).map(id => {
+    models: [...labels.keys()].filter(id => groups.has(id)).map(id => {
       const { speed, latency, toolFree, ...m } = groups.get(id);
       return { ...m, speed: [{ method: 'speed', points: points(speed) }],
         ttft: points(latency), toolFree: points(toolFree) };
