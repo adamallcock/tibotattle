@@ -97,6 +97,7 @@ export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
   let events = 0;
   let mainEvents = 0;
   let unpricedEvents = 0;
+  let partiallyPricedEvents = 0;
   let costUsd = 0;
   let tokens = 0;
   let fastCostUsd = 0;
@@ -119,10 +120,12 @@ export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
     mainEvents += 1;
     const cost = projection.apiPriceEquivalentUsd;
     const unpriced = projection.pricingCoverageStatus === "unpriced";
+    const partial = projection.pricingCoverageStatus === "partially_priced";
     const speed = speedBucket(record.tierSemantics.codexSpeedMode);
     costUsd += cost;
     tokens += projection.totalTokens;
     if (unpriced) unpricedEvents += 1;
+    if (partial) partiallyPricedEvents += 1;
     if (speed === "fast") {
       fastCostUsd += cost;
       fastEvents += 1;
@@ -140,6 +143,7 @@ export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
       tokens: 0,
       events: 0,
       unpricedEvents: 0,
+      partiallyPricedEvents: 0,
       fastModeFamily,
       fastModeMultiplier: FAST_MODE_QUOTA_MULTIPLIERS[fastModeFamily] ?? null,
     };
@@ -153,6 +157,7 @@ export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
     modelRow.tokens += projection.totalTokens;
     modelRow.events += 1;
     if (unpriced) modelRow.unpricedEvents += 1;
+    if (partial) modelRow.partiallyPricedEvents += 1;
     byModel.set(model, modelRow);
 
     const speedRow = bySpeed.get(speed) ?? {
@@ -161,40 +166,41 @@ export function summarizeWindowBreakdownRows(rows, { pricer = null } = {}) {
       tokens: 0,
       events: 0,
       unpricedEvents: 0,
+      partiallyPricedEvents: 0,
     };
     speedRow.costUsd += cost;
     speedRow.tokens += projection.totalTokens;
     speedRow.events += 1;
     if (unpriced) speedRow.unpricedEvents += 1;
+    if (partial) speedRow.partiallyPricedEvents += 1;
     bySpeed.set(speed, speedRow);
   }
 
-  const finalizeModel = (rowValue) => ({
-    model: rowValue.model,
+  const finalizeUsage = (rowValue) => ({
     costUsd: roundUsd(rowValue.costUsd),
     tokens: rowValue.tokens,
     events: rowValue.events,
     unpricedEvents: rowValue.unpricedEvents,
+    partiallyPricedEvents: rowValue.partiallyPricedEvents,
     unpricedShare: rowValue.events > 0
       ? Number((rowValue.unpricedEvents / rowValue.events).toFixed(6))
       : 0,
+  });
+  const finalizeModel = (rowValue) => ({
+    model: rowValue.model,
+    ...finalizeUsage(rowValue),
     fastModeFamily: rowValue.fastModeFamily,
     fastModeMultiplier: rowValue.fastModeMultiplier,
   });
   const finalizeSpeed = (rowValue) => ({
     speed: rowValue.speed,
-    costUsd: roundUsd(rowValue.costUsd),
-    tokens: rowValue.tokens,
-    events: rowValue.events,
-    unpricedEvents: rowValue.unpricedEvents,
-    unpricedShare: rowValue.events > 0
-      ? Number((rowValue.unpricedEvents / rowValue.events).toFixed(6))
-      : 0,
+    ...finalizeUsage(rowValue),
   });
 
   return {
     events: mainEvents,
     unpricedEvents,
+    partiallyPricedEvents,
     unpricedShare: mainEvents > 0
       ? Number((unpricedEvents / mainEvents).toFixed(6))
       : 0,

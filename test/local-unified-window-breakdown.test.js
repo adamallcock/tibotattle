@@ -132,6 +132,30 @@ test("window repricing preserves missing inputs and uses observed context for ou
       assert.equal(result.costUsd, expectedCost);
       assert.equal(result.unpricedEvents, unpriced);
       assert.equal(result.byModel[0].costUsd, expectedCost);
+      for (const summary of [result, result.byModel[0], result.bySpeed.standard]) {
+        assert.equal(summary.partiallyPricedEvents, inputs === null && context !== null ? 1 : 0);
+      }
+    }
+  }
+});
+
+test("an event with a missing component stays partial next to full and unpriced usage", () => {
+  const astra = { model: "gpt-6.3-astra", observedAt: "2026-12-11T00:00:00.000Z" };
+  const rows = [
+    usageRow({ ...astra, observedAt: "2026-12-10T23:59:59.999Z", inputUncached: 100_000 }),
+    usageRow({ ...astra, inputUncached: 100_000 }),
+    usageRow({ ...astra, inputUncached: null, cacheRead: null, cacheWrite: null,
+      totalInputContext: 0, outputText: 20, outputCombined: null }),
+  ];
+  for (const pricer of [null, createAccountingPricer()]) {
+    const window = summarizeWindowBreakdownRows(rows, { pricer });
+    for (const group of [window, window.byModel[0], window.bySpeed.standard]) {
+      assert.equal(group.events, 3);
+      assert.equal(group.unpricedEvents, 1);
+      assert.equal(group.unpricedShare, .333333);
+      assert.equal(group.partiallyPricedEvents, 1);
+      assert.equal(group.tokens, 200_020);
+      assert.ok(group.costUsd > .80);
     }
   }
 });
