@@ -9,6 +9,7 @@ import { encodeBase64Url, sha256, sha256Hex } from "./crypto";
 import { ApiError } from "./errors";
 import { beginPostgresAdminOperation, finishPostgresAdminOperation,
   finishPostgresAdminOperationBestEffort } from "./postgres-admin-audit";
+import type { PostgresClassificationCatalog } from "./postgres-classification-activation";
 import { assertPostgresCollectionControl } from "./postgres-collection-controls";
 import { quotePostgresIdentifier, withPostgresRead, type PostgresClient, type PostgresPool,
   type PostgresSchemaConfig } from "./postgres-client";
@@ -70,6 +71,7 @@ async function cursorCodec(secret: string, identityKey: string, schema: string, 
 
 export function createPostgresV11EvidenceAdoption(deps: {
   pool: PostgresPool; schema: PostgresSchemaConfig; cursorSecret: string;
+  classificationCatalog?: PostgresClassificationCatalog;
   clock?: () => number;
   observeActivation?: (invoke: () => Promise<unknown>) => Promise<unknown>;
 }) {
@@ -77,7 +79,7 @@ export function createPostgresV11EvidenceAdoption(deps: {
   const s = quotePostgresIdentifier(schema.primarySchema);
   const t = (name: string) => `${s}.${quotePostgresIdentifier(name)}`;
   const clock = deps.clock ?? Date.now;
-  const domain = createPostgresTelemetryV11Domain(pool, { schema });
+  const domain = createPostgresTelemetryV11Domain(pool, { schema, classificationCatalog: deps.classificationCatalog });
   const read = <T>(invoke: (client: PostgresClient) => Promise<T>) => withPostgresRead(pool, invoke, {
     operation: "telemetry.v11.adoption.preview", statementTimeoutMilliseconds: 60_000,
     lockTimeoutMilliseconds: 1_000, preserveSafeError,

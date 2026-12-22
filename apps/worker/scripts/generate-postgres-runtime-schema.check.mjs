@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildPostgresMigrationManifest } from "./postgres-migrations.mjs";
+import { buildPostgresMigrationManifest, readPostgresMigrations } from "./postgres-migrations.mjs";
 import {
   generatePostgresRuntimeSchema,
   renderPostgresRuntimeSchema,
@@ -215,4 +215,15 @@ test("the renderer refuses a v1 or dual-role manifest", async () => {
   ]) {
     assert.throws(() => renderPostgresRuntimeSchema(stale), /invalid PostgreSQL migration manifest/u);
   }
+});
+
+
+test("the catalog receipt includes the final classification correction migration", async () => {
+  const manifest = await buildPostgresMigrationManifest();
+  const catalog = await readPostgresMigrations({ role: "primary", series: "catalog" });
+  const latest = catalog.at(-1);
+  assert.equal(latest.name, "0007_classification_correction_v2.sql");
+  const rendered = renderPostgresRuntimeSchema(manifest, catalog);
+  assert.ok(rendered.includes(`"${latest.name}"`));
+  assert.ok(rendered.includes(`"${latest.sha256}"`));
 });

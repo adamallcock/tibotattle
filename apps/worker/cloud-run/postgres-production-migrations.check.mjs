@@ -18,6 +18,7 @@ import { readPostgresMigrations } from "./postgres-migrations.mjs";
 import {
   assertExpandCompatible,
   classifyContractOperations,
+  CATALOG_CONTRACT_MIGRATIONS,
   compareHistoryToManifest,
   CONTRACT_MIGRATIONS,
   isTestTargetValue,
@@ -589,6 +590,25 @@ test("history versus manifest: behind and current proceed; ahead and non-prefix 
   for (const history of diverged) {
     assert.throws(() => compareHistoryToManifest(history, primary), isCode("MIGRATION_HISTORY_DIVERGED"));
   }
+});
+
+test("the catalog correction method widening is pinned and classified exactly", () => {
+  const name = "0007_classification_correction_v2.sql";
+  const migration = catalog.find((entry) => entry.name === name);
+  assert.equal(catalog.at(-1)?.name, name);
+  assert.ok(migration);
+  assert.deepEqual([...classifyContractOperations(migration.sql)], ["drop", "add-constraint"]);
+  assert.equal(CATALOG_CONTRACT_MIGRATIONS[name].sha256, migration.sha256);
+  assert.equal(assertExpandCompatible(catalog, CATALOG_CONTRACT_MIGRATIONS),
+    Object.keys(CATALOG_CONTRACT_MIGRATIONS).length);
+  const changed = catalog.map((entry) => entry.name === name
+    ? { ...entry, sha256: "0".repeat(64) } : entry);
+  assert.throws(() => assertExpandCompatible(changed, CATALOG_CONTRACT_MIGRATIONS),
+    isCode("PRODUCTION_MIGRATION_CONTRACT_UNREVIEWED"));
+  const unreviewed = { ...CATALOG_CONTRACT_MIGRATIONS };
+  delete unreviewed[name];
+  assert.throws(() => assertExpandCompatible(catalog, unreviewed),
+    isCode("PRODUCTION_MIGRATION_CONTRACT_UNREVIEWED"));
 });
 
 test("a diverged or newer catalog history refuses before any writes", async () => {

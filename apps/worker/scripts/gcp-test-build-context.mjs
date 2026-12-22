@@ -35,8 +35,8 @@ const SECRET_PATH_PARTS = new Set([
 // The frozen ledger and staged fragments never enter the qualification image.
 const EXPECTED_PRIMARY_MIGRATION_COUNT = 80;
 const EXPECTED_PRIMARY_MIGRATION_TAIL = "0080_analytics_v2_current_correction.sql";
-const EXPECTED_CATALOG_MIGRATION_COUNT = 6;
-const EXPECTED_CATALOG_MIGRATION_TAIL = "0006_performance_catalog_stamp.sql";
+const EXPECTED_CATALOG_MIGRATION_COUNT = 7;
+const EXPECTED_CATALOG_MIGRATION_TAIL = "0007_classification_correction_v2.sql";
 
 const ALLOWLIST = Object.freeze([
   Object.freeze({ source: "gcp-test/package.json", destination: "apps/worker/gcp-test/package.json" }),

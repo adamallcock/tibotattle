@@ -820,6 +820,47 @@ test("HOST_MODE production composes from CR-3: three primary pools, the producti
   }
 });
 
+for (const [source, task] of [
+  ["../src/postgres-v11-evidence-adoption.ts", "createPostgresV11EvidenceAdoption"],
+  ["../src/postgres-v12-owner-recovery.ts", "createPostgresV12OwnerRecovery"],
+]) {
+  test(`${task} receives the origin's live classification binding, including rollback`, async () => {
+    const { server, cacheDir, drifted, loadSubstitute } = await hostWithSubstitute(source, `
+      export let catalog;
+      export function ${task}({ classificationCatalog }) {
+        catalog = classificationCatalog;
+        return async () => { throw new Error("unexpected maintenance execution"); };
+      }
+    `);
+    let runtime;
+    try {
+      const seams = dependencies();
+      let current = compiledCatalogSnapshot;
+      seams.dependencies.createOriginCatalogBinding = () => ({
+        async start() {}, snapshot: () => current, requestRefresh() {}, close() {},
+      });
+      runtime = await drifted.createPostgresProductionRuntime({
+        processEnv: productionEnv(), hostMode: "production", dependencies: seams.dependencies,
+      });
+      const { catalog } = await loadSubstitute();
+      const ids = () => [...catalog.catalogedCodexModelIds()];
+      assert.deepEqual(ids(), [], "compiled intake remains v1");
+      const signed = { codexModelIds: new Set(["gpt-synthetic-signed"]) };
+      current = { status: "bound", current: signed };
+      assert.deepEqual(ids(), ["gpt-synthetic-signed"], "a later pin takes effect without restart");
+      current = { status: "compiled_fault", current: signed };
+      assert.deepEqual(ids(), [], "faults cannot reuse a signed name");
+      current = compiledCatalogSnapshot;
+      assert.deepEqual(ids(), [], "rollback restores compiled intake");
+    } finally {
+      runtime?.catalogBinding.close();
+      for (const pool of runtime?.pools ?? []) await pool.end();
+      await server.close();
+      await rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("catalog binding starts on the data pool and closes when startup is refused", async () => {
   const seams = dependencies();
   const events = [];
@@ -1601,7 +1642,8 @@ async function hostWithSubstitute(source, code) {
     }],
   });
   try {
-    return { server, cacheDir, drifted: await server.ssrLoadModule("/cloud-run/postgres-production-host.mjs") };
+    return { server, cacheDir, drifted: await server.ssrLoadModule("/cloud-run/postgres-production-host.mjs"),
+      loadSubstitute: () => server.ssrLoadModule(substituteId) };
   } catch (error) {
     await server.close();
     await rm(cacheDir, { recursive: true, force: true });

@@ -549,14 +549,14 @@ export const PERFORMANCE_TELEMETRY_REPORTS = Object.freeze({
  * history digest of POSTGRES_RUNTIME_MIGRATIONS.primary; without a source
  * commit every activation answers 503 TELEMETRY_RUNTIME_ACTIVATION_UNAVAILABLE. */
 export function createPostgresOwnerMaintenance({ pool, objectStore, primarySchema,
-  cursorSecret, clock = Date.now, observeActivation, observeV12Activation,
+  classificationCatalog, cursorSecret, clock = Date.now, observeActivation, observeV12Activation,
   distributionEnabled = false, fetcher = fetch, sourceCommit = null } = {}) {
   return Object.freeze({
     ...createLifecyclePassMaintenance({ pool, objectStore, primarySchema, distributionEnabled, fetcher, clock }),
     v11EvidenceAdoption: createPostgresV11EvidenceAdoption({ pool, schema: { primarySchema },
-      cursorSecret, clock, observeActivation }),
+      cursorSecret, clock, classificationCatalog, observeActivation }),
     v12DomainRecovery: createPostgresV12OwnerRecovery({ pool, schema: { primarySchema },
-      cursorSecret, clock, observeActivation: observeV12Activation }),
+      cursorSecret, clock, classificationCatalog, observeActivation: observeV12Activation }),
     telemetryRuntimeActivation: createPostgresTelemetryRuntimeActivationTask({
       pool,
       schema: primarySchema,
@@ -1129,6 +1129,9 @@ export async function createPostgresProductionRuntime({
         clock,
       }),
     });
+    // Share the live binding. Both paths consult the current snapshot on
+    // activation and require duplicate checks before accepting a correction.
+    const classificationCatalog = originClassificationCatalog(catalogBinding);
     const adminHandlers = adminOpen
       ? createAdminConsoleHandlers({
         requestContext,
@@ -1139,7 +1142,7 @@ export async function createPostgresProductionRuntime({
         catalogBinding,
         // Origin-only secrets are deliberately absent from the Worker env.
         maintenance: createPostgresOwnerMaintenance({ pool: dataPool, objectStore, primarySchema,
-          cursorSecret: keyHashSecret, clock,
+          classificationCatalog, cursorSecret: keyHashSecret, clock,
           observeActivation: (invoke) => observeActivation("v1.1", invoke),
           observeV12Activation: (invoke) => observeActivation("v1.2", invoke),
           distributionEnabled: configuration.plane === "production",
@@ -1165,8 +1168,7 @@ export async function createPostgresProductionRuntime({
         factory: createAnalyticsRoute, pool: dataPool, primarySchema, admissionEnv: env, catalogBinding,
         catalogKeyChannel: PRODUCTION_HOST_MODES[hostMode],
       })],
-      // Correction-v2 intake reads the same binding: the pinned Codex ids when bound.
-      classificationCatalog: originClassificationCatalog(catalogBinding),
+      classificationCatalog,
       catalogChannel: PRODUCTION_HOST_MODES[hostMode],
       routeModuleContext: (request) => Object.freeze({
         origin: configuration.origins.public,

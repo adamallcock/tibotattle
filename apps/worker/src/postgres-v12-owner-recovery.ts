@@ -18,6 +18,7 @@ import {
   finishPostgresAdminOperation,
   finishPostgresAdminOperationBestEffort,
 } from "./postgres-admin-audit";
+import type { PostgresClassificationCatalog } from "./postgres-classification-activation";
 import { assertPostgresCollectionControl } from "./postgres-collection-controls";
 import {
   quotePostgresIdentifier,
@@ -223,6 +224,7 @@ export interface PostgresV12OwnerRecoveryOptions {
   readonly pool: PostgresPool;
   readonly schema: PostgresSchemaConfig;
   readonly cursorSecret: string;
+  readonly classificationCatalog?: PostgresClassificationCatalog;
   readonly clock?: () => number;
   readonly observeActivation?: (invoke: () => Promise<unknown>) => Promise<unknown>;
 }
@@ -233,7 +235,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
   const quotedSchema = quotePostgresIdentifier(schema.primarySchema);
   const table = (name: string) => `${quotedSchema}.${quotePostgresIdentifier(name)}`;
   const clock = deps.clock ?? Date.now;
-  const domain = createPostgresTypedV12Domain(pool, { schema });
+  const domain = createPostgresTypedV12Domain(pool, { schema, classificationCatalog: deps.classificationCatalog });
   const read = <T>(operation: (client: PostgresClient) => Promise<T>) => withPostgresRead(pool, operation, {
     operation: "telemetry.v12.owner_recovery.preview",
     statementTimeoutMilliseconds: PREFLIGHT_TIMEOUT_MS,

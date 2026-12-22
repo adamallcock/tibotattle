@@ -156,6 +156,11 @@ export const CONTRACT_OPERATION_KINDS = Object.freeze([
 // Independent catalog series. Its contract operations are reviewed separately
 // from the primary history so both serving lineages can retain their receipts.
 export const CATALOG_CONTRACT_MIGRATIONS = Object.freeze({
+  "0007_classification_correction_v2.sql": Object.freeze({
+    sha256: "e3e1f83ae9d49357c67332a35c397d2e896dd27d530a23d7a42418fcd137b681",
+    operations: Object.freeze(["drop", "add-constraint"]),
+    reason: "Widens the classification correction method check to v1 and v2 while retaining existing links",
+  }),
   "0002_analytics_v2_catalog_delta.sql": Object.freeze({
     sha256: "eb74b728cb65f410c808edd2b14b8c7d60198ddb47d44ae491bb0876ffaaa1cc",
     operations: Object.freeze(["drop", "add-constraint"]),

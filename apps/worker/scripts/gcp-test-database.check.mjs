@@ -53,14 +53,14 @@ test("the GCP qualification context checks both migration series and refuses sta
       assert.deepEqual(await readFile(join(migrationRoot, "primary", name)),
         await readFile(join(sourceMigrations, name)), `${name} is copied without modification`);
     }
-    assert.equal(receipt.catalogMigrations, 6);
+    assert.equal(receipt.catalogMigrations, 7);
     const catalogRoot = join(output, "apps/worker/postgres/catalog-migrations");
     const sourceCatalog = join(SCRIPTS_ROOT, "../postgres/catalog-migrations/primary");
     const catalogNames = (await readdir(sourceCatalog)).sort();
     assert.deepEqual((await readdir(join(output, "apps/worker/postgres"))).sort(), ["catalog-migrations", "migrations"]);
     assert.deepEqual(await readdir(catalogRoot), ["primary"]);
-    assert.equal(catalogNames.length, 6);
-    assert.equal(catalogNames.at(-1), "0006_performance_catalog_stamp.sql");
+    assert.equal(catalogNames.length, 7);
+    assert.equal(catalogNames.at(-1), "0007_classification_correction_v2.sql");
     assert.deepEqual((await readdir(join(catalogRoot, "primary"))).sort(), catalogNames);
     for (const name of catalogNames) {
       assert.deepEqual(await readFile(join(catalogRoot, "primary", name)), await readFile(join(sourceCatalog, name)));
@@ -85,9 +85,9 @@ test("the GCP qualification context checks both migration series and refuses sta
       if (variant === "catalog-prefix") {
         await rm(join(catalog, catalogNames.at(-1)));
       } else if (variant === "catalog-tail") {
-        await rename(join(catalog, catalogNames.at(-1)), join(catalog, "0006_unexpected.sql"));
+        await rename(join(catalog, catalogNames.at(-1)), join(catalog, "0007_unexpected.sql"));
       } else if (variant === "catalog-future") {
-        await writeFile(join(catalog, "0007_unexpected.sql"), "SELECT 1;\n", { flag: "wx" });
+        await writeFile(join(catalog, "0008_unexpected.sql"), "SELECT 1;\n", { flag: "wx" });
       } else if (variant.startsWith("prefix")) {
         for (const name of names.slice(Number(variant.slice("prefix".length)))) {
           await rm(join(primary, name));

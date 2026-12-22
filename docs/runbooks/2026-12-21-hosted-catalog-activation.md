@@ -21,10 +21,39 @@ digests before planning any change. Match them to the reviewed sources.
 | Surface | Integration base | What to check before the first update |
 | --- | --- | --- |
 | Desktop and main | `cec142203` | Ship a compatible app with the pinned v3 digest. Released 0.1.33 retains eligible names and does not poll. |
-| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus six catalog migrations. |
+| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus seven catalog migrations. |
 | Website and edge | `3358cc6fb` | Use the edge integration, including the typed GCP proxy, new comparison readers and monotonic feed checks. Preserve the coordinated installer descriptor. |
 
-The main-only rehearsal uses kernel 36, 78 primary migrations and five
+### Catalog first, then the optional refresh change
+
+1. Keep the history correction from [PR 343](https://github.com/adamallcock/tibotattle/pull/343).
+   Reconcile duplicate occurrences before looking up a reviewed model.
+   A name or a new price cannot fill in missing effort or add an event.
+2. Compare every stored kernel and digest with the serving registry before
+   rollout. The catalog API preserves the released entries through 34,
+   includes the desktop entries 35 and 36 and uses 37 for the service.
+   Apply the matching migrations and grants. Qualify the origin, jobs and
+   public readers together. Complete the baseline replay below before
+   promoting a price change.
+3. Integrate any scoped historical recovery after the catalog service.
+   The rehearsal with `e69af3dc2` needs the same database history and
+   kernel 37. Keep the owner's existing preview, confirmation and retry
+   checks. Regenerate the preview under the active catalog and verify the
+   exact affected days. A catalog rollout alone authorizes no recovery.
+4. Keep the refresh optimization separate until its performance and parity
+   checks pass on the chosen source. The catalog-first rehearsal retains
+   1 through 37 and assigns the combined calculation 38. It keeps both
+   migration histories. The original experiment at `fdc4287c2` and the
+   reverse-order rehearsal at `4ac10aabb` use different identities from
+   36 onward. Never mix those histories.
+
+If a source or stored digest differs, stop and rebuild on the actual
+history. Append any new identity and repeat the upgrade, replay and stale
+writer checks. Once a newer kernel has written a run, an older image may
+no longer write. Recover with compatible forward code. A catalog rollback
+selects earlier signed data or built-in pricing through the current code.
+
+The main-only rehearsal uses kernel 36, 78 primary migrations and six
 catalog migrations. The API's extra catalog migration covers performance
 stamps. The two database histories are distinct. The production migration
 job verifies and applies the primary series first, then the catalog series,
@@ -39,6 +68,26 @@ releases. The current serving lane is the typed `production:deploy` command
 with `--edge-mode gcp`, an edge plan, verified origin revision, verifier
 account and exact site pins. Follow the [web-only release runbook](2026-08-17-web-only-release.md)
 in the edge checkout. The legacy reconciler does not supply this contract.
+
+### Preserve existing corrections during the upgrade
+
+The last catalog migration, `0007_classification_correction_v2.sql` on
+the serving API and `0006_classification_correction_v2.sql` on main,
+extends the method check installed by primary migration 0076. It keeps
+existing v1 evidence and accepts v1 and v2 links. Check the backup, stop
+writers and rehearse on a populated copy first. The change takes an
+`ACCESS EXCLUSIVE` lock and checks the existing rows. Keep the migration
+runner's lock and statement timeouts. A missing or different v1 check
+fails with `P1005`. Investigate the history before retrying.
+
+Before activating any new name, verify that every reader can recheck
+both link methods. Confirm that ordinary intake and owner maintenance
+use the same bound catalog. A staged file alone must leave a correction
+to a new model blocked. Allow for each origin's refresh interval. After
+pinning, verify a matching correction and an idempotent retry. After a
+rollback, the old evidence must still verify, the withdrawn name must be
+hidden from public results and a new correction to it must be refused.
+Never revert the constraint or run a v1-only reader against v2 evidence.
 
 ## Rehearse locally
 
@@ -106,6 +155,48 @@ the manual `catalog-operator` job. The committed target renders its
 There must be no scheduler, trigger grant, job-level IAM binding or mounted
 secret. Never give this identity to the origin, a scheduled refresh, the
 probe or the migration job.
+
+### First deployment into an existing service
+
+Rollout preflight requires the job to exist. The infrastructure planner
+defers creating it until a bootstrap image is supplied. Use the **serving
+API checkout** for every command below. The desktop checkout has a
+different migration history.
+
+1. Run the backup audit and the read-only inventory from `apps/worker`.
+   For an otherwise current installation without the operator, expect
+   `readback --require-clean` to exit 2. Check each reason. The only new
+   resources should be the operator service account, its
+   `roles/cloudsql.client` and `roles/cloudsql.instanceUser` bindings,
+   its Cloud SQL IAM user and the deferred manual job. Investigate
+   unrelated changes before proceeding.
+2. Before any infrastructure change, obtain the authorized build of the
+   exact API commit, verify its provenance and confirm that it includes
+   `dist/catalog-manifest-ops.mjs`. The build step can run independently
+   of migration preflight. Never substitute an older service image or a
+   placeholder digest. Follow the rollout runbook for scheduling, draining
+   jobs and the maintenance window. Coordinate with other deployers since
+   infrastructure apply and rollout are separate operations.
+3. With the build's 64-digit hex digest and full source commit, review the
+   plan. The same five changes should now be executable on a first install.
+   If a previous attempt stopped part way, verify the completed resources
+   and review only the remainder. Paused triggers can have deferred resume
+   entries. Refuse unrelated changes, removals, blockers or findings.
+
+```sh
+node scripts/gcp-infra.mjs readback --require-clean --environment=production
+node scripts/gcp-infra.mjs plan --environment=production \
+  --bootstrap-image-digest="$IMAGE_DIGEST" --bootstrap-source-commit="$SOURCE_COMMIT"
+```
+
+4. Obtain approval for the reviewed plan before applying it. Recheck the
+   inventory, which must now be clean, and repeat rollout preflight before
+   migration. Older deployment tools may refuse the new job. Keep the job
+   idle until both migration histories, the grants below, the image and
+   service readback are verified. Do not undo a partial rollout by dropping
+   identities or rewriting migration history.
+
+### Verify privileges and grants
 
 Review project and inherited permissions as well as the job policy.
 Restrict [execution with overrides](https://docs.cloud.google.com/run/docs/execute/jobs)

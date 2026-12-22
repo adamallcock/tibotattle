@@ -521,6 +521,16 @@ clock. Nonclassification quantities and original typed rows stay immutable;
 effective readers validate the link and its activation receipt, and replay
 converges on the existing head. A differing quantity remains a conflict.
 
+The final catalog migration extends the method check from 0076 without
+replacing any existing evidence. Ordinary intake and owner maintenance
+both try v1 first. A correction to a newly cataloged Codex model can use
+`classification-correction-v2` only when the origin is bound to a signed
+catalog that recognizes it. Loading a manifest alone grants no permission.
+The same identity, duplicate, quantity and authorization checks still
+apply. Readers verify each stored link with its own method after rollback.
+Public views mask names that the selected catalog no longer recognizes.
+See [the migration and rollback checks](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md#preserve-existing-corrections-during-the-upgrade).
+
 For v1.2 usage only, a missing model and provider may be corrected to
 `gpt-6.3-astra` and `openai_codex` alongside the observed `persistent`
 effort when the original effort was `unknown` or `max`. The stored day
