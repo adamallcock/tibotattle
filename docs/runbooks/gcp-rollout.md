@@ -267,9 +267,18 @@ and print the argv; they run no `gcloud` and make no request.
    It runs preflight, requires quiescence, takes the pre-migration on-demand
    backup or backups (labelled with an expiry), reads the jobs again right
    before the DDL, moves the migration job to the digest and commit, executes
-   it, reads its `tibotattle-gcp-migration-v1` receipt back from the
-   execution's log, verifies it against the local manifest and writes the
-   migrate receipt to a new file. The outage window opens here. `built`.
+   it once and reads its `tibotattle-gcp-migration-v2` receipt from the
+   execution log. The receipt covers both primary and catalog migrations.
+   The outage window opens when the live history changes. The tool verifies
+   the receipt against the local manifest and writes a new receipt file.
+
+   An empty log query after success can mean the receipt is still being
+   indexed. The tool repeats only that exact execution's log query, up to
+   nine more times at ten-second intervals under the deployment lock. A
+   duplicate, malformed or unrelated entry stops verification immediately.
+   If no receipt is available, check the execution, both history digests and
+   the deployment lock before authorizing another migration. Never construct
+   a success receipt by hand.
 8. **Roll, immediately.** `--authorize=roll:<env>:<digest>`.
 
    ```bash

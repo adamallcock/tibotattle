@@ -1641,16 +1641,28 @@ function migrationDescription(context) {
   });
 }
 
-function readMigrationReceipt(context, target, execution) {
-  const stdout = runChecked(context, ROLLOUT_ARGV.migrationLog(target, target.migrationJob, execution),
-    "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  const entries = parseJson(stdout, "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  const receipts = Array.isArray(entries)
-    ? entries.filter((entry) => entry?.jsonPayload?.schema === PRODUCTION_MIGRATION_RECEIPT_SCHEMA
-      && entry?.labels?.["run.googleapis.com/execution_name"] === execution)
-    : [];
-  if (receipts.length !== 1) fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
-  return verifyProductionMigrationReceipt(receipts[0].jsonPayload);
+// Cloud Logging may ingest the successful job's receipt after the execution
+// completes. Only an empty result is retried. Every nonempty response must
+// contain exactly the expected execution's single valid receipt.
+async function readMigrationReceipt(context, target, execution, assertOwned) {
+  for (let attempt = 0; attempt <= 9; attempt += 1) {
+    if (attempt > 0) {
+      assertOwned();
+      await context.delay(10_000);
+      assertOwned();
+    }
+    const stdout = runChecked(context, ROLLOUT_ARGV.migrationLog(target, target.migrationJob, execution),
+      "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    const entries = parseJson(stdout, "ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    if (!Array.isArray(entries)) fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    if (entries.length === 0) continue;
+    if (entries.length !== 1 || entries[0]?.jsonPayload?.schema !== PRODUCTION_MIGRATION_RECEIPT_SCHEMA
+        || entries[0]?.labels?.["run.googleapis.com/execution_name"] !== execution) {
+      fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
+    }
+    return verifyProductionMigrationReceipt(entries[0].jsonPayload);
+  }
+  fail("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE");
 }
 
 async function migrate(context, args, target) {
@@ -1700,7 +1712,7 @@ async function migrate(context, args, target) {
         || execution?.status?.succeededCount !== 1 || (execution?.status?.failedCount ?? 0) !== 0) {
       fail("ROLLOUT_MIGRATION_FAILED");
     }
-    const receipt = readMigrationReceipt(context, target, executionName);
+    const receipt = await readMigrationReceipt(context, target, executionName, assertOwned);
     if (receipt.environment !== args.environment || receipt.sourceCommit !== args.commit
         || receipt.job !== target.migrationJob || receipt.target.kind !== "environment"
         || receipt.target.instanceConnectionName !== `${target.project}:${target.region}:${target.primaryInstance}`
@@ -1852,6 +1864,7 @@ export async function runRollout(argv, dependencies = {}) {
     run: dependencies.run ?? spawnRunner,
     lockFactory: dependencies.lockFactory ?? createEnvironmentDeploymentLock,
     now: dependencies.now ?? Date.now,
+    delay: dependencies.delay ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))),
     uuid: dependencies.uuid ?? randomUUID,
     tmpdir: dependencies.tmpdir ?? tmpdir,
     fetch: dependencies.fetch ?? ((...request) => globalThis.fetch(...request)),

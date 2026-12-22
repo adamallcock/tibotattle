@@ -828,6 +828,90 @@ test("an unreadable live service commit is refused, never replaced by --commit",
   }
 });
 
+test("migration receipt waits only for an empty log and never repeats a write", async (t) => {
+  const paths = await workspace(t);
+  const estate = fakeEstate();
+  const lock = fakeLock();
+  let reads = 0;
+  const delays = [];
+  const run = (argv) => {
+    const result = estate.run(argv);
+    if (argv.slice(0, 3).join(" ") === "gcloud logging read" && reads++ === 0) {
+      return { status: 0, stdout: "[]" };
+    }
+    return result;
+  };
+  await runRollout(executeMigrate(paths), dependencies(estate, lock, {
+    run, delay: async (ms) => { delays.push(ms); },
+  }));
+  assert.equal(reads, 2);
+  assert.deepEqual(delays, [10_000]);
+  assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud run jobs execute").length, 1);
+  assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud sql backups create").length, 1);
+  assert.deepEqual(lock.events.slice(-3), ["assert", "assert", "release"]);
+});
+
+test("migration receipt polling refuses invalid, foreign, duplicate and failed log responses", async (t) => {
+  const receipt = jobReceipt();
+  const entry = { jsonPayload: receipt, labels: { "run.googleapis.com/execution_name": `${TARGET.migrationJob}-x7k2p` } };
+  const foreign = { ...entry, labels: { "run.googleapis.com/execution_name": "other-x7k2p" } };
+  for (const response of [
+    { status: 0, stdout: JSON.stringify([entry, entry]) },
+    { status: 0, stdout: JSON.stringify([foreign]) },
+    { status: 0, stdout: JSON.stringify([entry, foreign]) },
+    { status: 0, stdout: "{}" },
+    { status: 0, stdout: "invalid" },
+    { status: 1, stdout: "[]" },
+    { status: 0, stdout: JSON.stringify([{ ...entry, jsonPayload: { ...receipt, digest: "0".repeat(64) } }]) },
+  ]) {
+    const paths = await workspace(t);
+    const estate = fakeEstate();
+    let reads = 0;
+    const run = (argv) => {
+      const result = estate.run(argv);
+      if (argv.slice(0, 3).join(" ") === "gcloud logging read") { reads += 1; return response; }
+      return result;
+    };
+    await assert.rejects(runRollout(executeMigrate(paths), dependencies(estate, fakeLock(), {
+      run, delay: async () => assert.fail("nonempty or invalid responses cannot be retried"),
+    })));
+    assert.equal(reads, 1);
+    await assert.rejects(stat(paths.migrateReceipt));
+  }
+});
+
+test("migration receipt polling expires and stops when the lock is lost", async (t) => {
+  for (const lost of [false, true]) {
+    const paths = await workspace(t);
+    const estate = fakeEstate();
+    const lock = fakeLock();
+    let reads = 0;
+    let delays = 0;
+    const run = (argv) => {
+      const result = estate.run(argv);
+      if (argv.slice(0, 3).join(" ") === "gcloud logging read") { reads += 1; return { status: 0, stdout: "[]" }; }
+      return result;
+    };
+    const factory = (options) => {
+      const instance = lock.factory(options);
+      const check = instance.assertOwned;
+      instance.assertOwned = (owner) => {
+        if (lost && delays > 0) throw new Error("lock lost");
+        check(owner);
+      };
+      return instance;
+    };
+    await assert.rejects(runRollout(executeMigrate(paths), dependencies(estate, lock, {
+      run, lockFactory: factory, delay: async () => { delays += 1; },
+    })), lost ? /lock lost/u : isCode("ROLLOUT_MIGRATION_RECEIPT_UNAVAILABLE"));
+    assert.equal(reads, lost ? 1 : 10);
+    assert.equal(delays, lost ? 1 : 9);
+    assert.equal(estate.calls.filter((a) => a.slice(0, 4).join(" ") === "gcloud run jobs execute").length, 1);
+    assert.equal(lock.events.at(-1), "release");
+    await assert.rejects(stat(paths.migrateReceipt));
+  }
+});
+
 test("migrate releases the lock on every failure after acquiring it, and runs nothing past the failure", async (t) => {
   const paths = await workspace(t);
   const enabled = [trigger(TARGET.jobNames[1], "ENABLED")];
