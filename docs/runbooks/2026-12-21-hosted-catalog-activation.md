@@ -66,8 +66,11 @@ job, probe, operator image and public readers all understand the contract.
 Deploy the feed guards with the website code before relying on data-only
 releases. The current serving lane is the typed `production:deploy` command
 with `--edge-mode gcp`, an edge plan, verified origin revision, verifier
-account and exact site pins. Follow the [web-only release runbook](2026-08-17-web-only-release.md)
-in the edge checkout. The legacy reconciler does not supply this contract.
+account and exact site pins. Follow the
+[signed catalog handoff](2026-08-17-web-only-release.md#signed-catalog-changes)
+to the serving edge checkout. Install the code with the retained website
+before deploying the accepted v3 envelope in its own web-only child.
+The legacy reconciler does not supply this contract.
 
 ### Preserve existing corrections during the upgrade
 

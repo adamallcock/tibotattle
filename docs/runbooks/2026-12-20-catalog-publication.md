@@ -163,13 +163,19 @@ production envelope together through the normal repository process. The
 signed web-only release candidate must include these files and the verified
 feed. Use the release lane’s existing provenance and deployment gates.
 
-When the website runs on a separate edge lineage, base the website candidate
-on that deployed revision. For the first step carry only changed reviewed
+For a first installation on the serving edge, follow the two deployments in
+the [signed catalog procedure](2026-08-17-web-only-release.md#signed-catalog-changes).
+Install the code while retaining the verified live website. Then add the
+accepted version 3 envelope in a web-only child of the installed Worker.
+The previous site's source and manifest still identify the bytes being
+replaced. Check these pins independently of the Worker and origin revisions.
+
+For later updates base the website candidate on the live Worker revision.
+For staging carry only changed reviewed
 `catalog.source.json`, `identities.json` and the new payload and envelope
 under `config/catalog/`. For promotion carry only the new promotion receipt.
 Keep prior immutable files, bundled modules, browser mirrors and the approved
-installer projection unchanged. Follow the “Signed catalog changes” section of
-`docs/runbooks/2026-08-17-web-only-release.md` in the serving edge checkout. Verify that its release manifest and the
+installer projection unchanged. Verify that the edge release manifest and the
 API's [hosted review](2026-12-21-hosted-catalog-activation.md) use the same
 version and digest as the authoring checkout.
 

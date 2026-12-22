@@ -7,6 +7,11 @@ status: maintained
 
 # Web-only production release lane
 
+This checkout contains the serving API. For a catalog update, start with
+[Signed catalog changes](#signed-catalog-changes) and use the website
+checkout for deployment. The site controls below describe the older
+release tooling in this tree.
+
 Use this lane for a generated public-site change that must not carry a macOS
 client, Worker-runtime, migration, dependency, or configuration change. It
 reuses the already-published signed installer and does not create a client
@@ -45,7 +50,7 @@ dependency update, or Wrangler configuration change.
   the release-lane runbooks.
 - The canonical message catalogue `packages/i18n/index.js`, paired with its
   regenerated browser mirror `apps/web/public/i18n.generated.js`.
-- The canonical model catalogue `packages/telemetry-contract/src/model-catalog.js`,
+- The generated model catalogue `packages/telemetry-contract/src/model-catalog.js`,
   paired with both mirrors regenerated from it:
   `apps/web/public/model-catalog.generated.js` and
   `apps/web/public/telemetry-shared.generated.js`.
@@ -89,69 +94,39 @@ to the production guard. A change to i18n runtime code, the package typings, or
 any other workspace package is not a web-only release; take it through the
 normal review and release path.
 
+### Signed catalog changes
+
+Use [catalog publication](2026-12-20-catalog-publication.md) to review the
+data in the main checkout. For the authoritative deployment commands, open
+“Signed catalog changes” in `docs/runbooks/2026-08-17-web-only-release.md`
+**in the serving edge checkout**. Confirm that it supports the typed GCP
+proxy and the retained-site and changed-site pins before proceeding.
+
+1. Install the reviewed Worker with the exact verified live site and its
+   original receipt. Verify the Worker revision and unchanged public manifest.
+   This code installation needs the full edge deployment procedure.
+2. Check the installed source against the reviewed catalog, identity ledger
+   and version 3 payload. The next web-only commit must be a child of the
+   installed Worker and add only
+   `config/catalog/published/manifest-0003.envelope.json`. Keep the previous
+   website source and manifest as independent replacement pins. Verify that
+   the immutable file and latest file match the approved envelope.
+3. Complete the [hosted baseline](2026-12-21-hosted-catalog-activation.md#stage-and-inspect)
+   before staging a later update. Each later promotion needs a separate
+   web-only release after review and replay.
+
 ### Model vocabulary changes
 
-Model names shown on the public site come from the reviewed identity
-vocabulary, so a change edits
-`packages/telemetry-contract/src/model-catalog.js` first and then regenerates
-the mirrors with `npm run telemetry:browser:generate`. Never hand-edit
-`apps/web/public/model-catalog.generated.js`.
+This checkout's legacy guard admits label changes only. It checks the
+generated model module and both regenerated mirrors together, requires
+unchanged identity and version on both sides, and excludes the app-only
+`telemetry-shared.generated.js` from the public site. It cannot publish the
+signed feed.
 
-That generator writes two mirrors from the same canonical module. Only
-`model-catalog.generated.js` is a public site asset;
-`telemetry-shared.generated.js` is app-only and is never published - the
-release-site build and the production staging guard both refuse it by name. The
-lane admits it anyway, because a candidate that regenerated only the public
-mirror would leave the shared one stale and fail `telemetry:browser:check`.
-Commit all three files in the same candidate.
-
-Admitting an app-only file into a web-only candidate is deliberate, not an
-oversight to tidy away. It is contained: the mirror is admitted only as a proven
-paired regeneration, it moves only alongside a canonical change that is itself
-restricted to literal reviewed rows, its bytes are checked by the generator, and
-it remains unpublishable by two independent guards. It therefore carries nothing
-the canonical module did not already carry. Removing it would not tighten the
-lane - it would only send model-name changes back outside it.
-
-The lane proves that pairing rather than trusting it. It refuses a candidate
-that:
-
-- changes the canonical module without either regenerated mirror, or changes a
-  mirror without a matching canonical change, including a rename away from any
-  of the three paths;
-- ships a mirror that does not match the canonical source, checked by running
-  the telemetry generator's own `--check` against the candidate's canonical
-  source tree - `buildPublicModelCatalogMirror` for the public model mirror and
-  the default build for the shared mirror - not by a restatement of it;
-- changes anything in the canonical module other than literal reviewed identity
-  rows. The catalogue version, the derived exports, the allowance-track and
-  pricing projections, and the reasoning-effort runtime must stay byte-identical
-  to the deployed base, so contract code cannot ride along with a site-visible
-  model name. A label is literal text with no quote or escape, so presentation
-  cannot carry an expression;
-- leaves the reviewed vocabulary incomplete, or moves it at all. Both the
-  candidate and the deployed base are validated with the telemetry-contract
-  package's own exported `assertReviewedModelCatalogCompleteness`, and their
-  identity projections must match exactly.
-
-That last refusal is the boundary of this lane. A **label** is site-visible
-copy and may change. The **vocabulary** - a model id, its provider, allowance
-track, pricing status, price identity, or its position in the catalogue - is
-reviewed against the accounting price cards, `src/export/registries.js` and the
-closed v0.2 `modelId` enum, none of which are in the web-only scope. Adding,
-removing, repricing or re-providering an identity is a normal review and release
-change; it also needs the v0.2 `usage-event.schema.json` enum updated and
-`npm test` run, so the lane refuses it by name rather than letting it ship
-half-bound.
-
-`packages/telemetry-contract/src/model-catalog-contract.js` holds that validator
-and is deliberately *not* an admissible candidate path, so a candidate cannot
-weaken the contract it is judged by. It is mirrored into the app-only
-`telemetry-shared.generated.js`, which carries the whole package contract, but
-deliberately not into the public `model-catalog.generated.js`, which carries the
-vocabulary alone: gate-time validation is never served to the public site. A
-deployed base that predates the contract cannot be used for a model-catalogue
-candidate; the lane says so rather than skipping the proof.
+Leave the bundled module and mirrors unchanged for a data-only update.
+Follow the [catalog authoring guide](../../config/catalog/README.md) when
+a new app release needs a different bundled snapshot. Never hand-edit
+generated files.
 
 ## 2. Reuse the existing installer evidence
 
