@@ -24,13 +24,18 @@ test("the overview and exported card agree on dated prices, missing evidence and
     t, eventPriceForDisplay, finite, formatApiMoney, formatMoney, formatPercent, DIAGNOSTIC_REFERENCE_PATTERN,
     $: id => elements.get(id), node() {}, clear() {}, renderHistoryProgress() {},
     setRawText(element, value) { element.textContent = value; },
-    dashboardAccountingProjection: () => ({ status: "available" }),
+    setLocalizedText(element, key) { element.textContent = t(key); },
+    dashboardAccountingProjection: data => data.accounting.projection ?? { status: "available" },
+    staleAccountingServePeriod: data => data.accounting.staleServe?.periods[0] ?? null,
+    projectionUnavailableCopyKey: () => "accounting.projection.unavailable",
+    SHARE_CARD_PERIOD_KEYS: new Map(),
     shareCardWindow: () => null, shareCardWindowKind: () => null, shareCardWindowLabel: () => "",
     shareCardPlan: () => "", shareCardHeadlineDate: () => "", shareCardPeriodLabel: () => "",
     shareCardTrendLegend: () => [], shareCardTrendLineLegend: () => [],
   };
   const api = Function(...Object.keys(env), [
     section("function renderPricing(data)", "// Decimal steps"),
+    section("function localAccountingPeriodLabel(", "function shareCardWindowLabel("),
     section("function buildShareCard(data,", "function shareCardTrendCountLabel("),
     section("const SHARE_CARD_RANGE_PERIODS =", "function renderShareCard("),
     "return { renderPricing, shareCardActivitySelection, buildShareCard };",
@@ -60,6 +65,29 @@ test("the overview and exported card agree on dated prices, missing evidence and
       assert.deepEqual(card.caveats, caveat ? [caveat] : []);
     }
   }
+
+  // The last verified projection is bounded. It may name a missing rate,
+  // but it cannot promote a placeholder zero or borrow the live weighting.
+  const period = { periodLabel: "Indexed history", events: 2, apiPriceEquivalentUsd: .8,
+    quotaWeightedApiPriceEquivalentUsd: 123, projection: { status: "retained" } };
+  const retained = t("accounting.projection.lastVerifiedPeriod", {
+    period: t("accounting.period.indexedHistory"),
+  });
+  for (const [counts, cost, label, expected] of [
+    [coverage(1, 0, 1), .8, retained + " · " + t("accounting.pricing.pricedOnly"), formatApiMoney(.8)],
+    [coverage(1, 1, 0), .8, retained + " · " + t("accounting.pricing.pricedOnly"), formatApiMoney(.8)],
+    [coverage(0, 0, 2), 0, retained + " · " + t("accounting.pricing.noMatch"), "—"],
+    [coverage(2, 0, 0), .8, retained, formatApiMoney(.8)],
+    [coverage(2, 0, 0), 0, t("accounting.projection.periodUnavailable"), "—"],
+    [null, 0, t("accounting.projection.periodUnavailable"), "—"],
+    [null, .8, retained, formatApiMoney(.8)],
+  ]) {
+    api.renderPricing({ accounting: { ...period, pricingCoverage: counts, apiPriceEquivalentUsd: cost } });
+    assert.equal(elements.get("#cost-period").textContent, label);
+    assert.equal(elements.get("#cost-total").textContent, expected);
+  }
+  api.renderPricing({ accounting: { ...period, projection: { status: "unavailable" } } });
+  assert.equal(elements.get("#cost-total").textContent, "—");
 });
 
 test("a standard-price chart cannot fill a missing rate with zero or a later bucket", async () => {

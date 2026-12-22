@@ -1874,16 +1874,10 @@ function renderPricing(data) {
   const retainedPeriod = projection.status === "retained"
     ? data.reportingWindow ? selected : staleAccountingServePeriod(data) ?? data.accounting
     : null;
-  const retainedEvidence = retainedPeriod !== null
-    && finite(retainedPeriod.apiPriceEquivalentUsd, 0) > 0;
+  const retained = retainedPriceSummary(retainedPeriod);
+  const retainedEvidence = retained !== null;
   if (projection.status !== "available") {
-    setLocalizedText(
-      $("#cost-period"),
-      retainedEvidence
-        ? "accounting.projection.lastVerifiedPeriod"
-        : "accounting.projection.periodUnavailable",
-      retainedEvidence ? { period: localAccountingPeriodLabel(retainedPeriod.periodLabel) } : {},
-    );
+    setRawText($("#cost-period"), retained?.label ?? t("accounting.projection.periodUnavailable"));
     setLocalizedText(
       $("#cost-metric-kicker"),
       retainedEvidence
@@ -1891,8 +1885,8 @@ function renderPricing(data) {
         : "accounting.projection.metricUnavailable",
     );
     $("#cost-metric-kicker").title = t(projectionUnavailableCopyKey(data));
-    $("#cost-total").textContent = retainedEvidence
-      ? formatApiMoney(retainedPeriod.apiPriceEquivalentUsd)
+    $("#cost-total").textContent = retainedEvidence && retained.amount !== null
+      ? formatApiMoney(retained.amount)
       : "—";
     renderHistoryProgress(data);
     const list = $("#cost-components");
@@ -1973,6 +1967,23 @@ function renderPricing(data) {
     row.title = t("dashboard.pricing.tokens", { count: compact(component.tokens) });
     list.append(row);
   }
+}
+
+// A retained projection may only attest a Standard-rate subtotal. Never
+// restore weighting or turn a retained zero placeholder into a live price.
+function retainedPriceSummary(period) {
+  if (!period) return null;
+  const coverage = period.pricingCoverage;
+  const noMatch = coverage?.unpricedEvents > 0 && coverage.unpricedEvents === period.events;
+  const amount = eventPriceForDisplay(period.apiPriceEquivalentUsd, coverage);
+  if (!noMatch && !(amount > 0)) return null;
+  const label = t("accounting.projection.lastVerifiedPeriod", {
+    period: localAccountingPeriodLabel(period.periodLabel),
+  });
+  const qualifier = noMatch ? t("accounting.pricing.noMatch")
+    : coverage?.unpricedEvents > 0 || coverage?.partiallyPricedEvents > 0
+      ? t("accounting.pricing.pricedOnly") : null;
+  return { amount, label: qualifier === null ? label : `${label} · ${qualifier}` };
 }
 
 // Decimal steps, so the unit named here is the unit the companion counted in.
@@ -2700,6 +2711,8 @@ function shareCardPeriodLabel(candidate) {
 }
 
 function localAccountingPeriodLabel(label) {
+  if (label === "Indexed history") return t("accounting.period.indexedHistory");
+  if (label === "Indexed history so far") return t("accounting.period.indexedHistorySoFar");
   const key = SHARE_CARD_PERIOD_KEYS.get(label);
   return key ? t(key) : label;
 }
@@ -10603,16 +10616,18 @@ function renderAccounting(data) {
   // Stale substitution serves the version-stable Standard-price scalar and
   // labels itself as previous-version output; quota weighting belongs to the
   // current pipeline and is not reconstructed from an old artifact.
+  const retainedPrice = projection.status === "retained"
+    ? retainedPriceSummary(staleRow ?? accounting) : null;
   const headlineRows = projection.status === "retained"
     ? [
       [
         t(data?.accounting?.staleServe?.reason === "cache_accounting_semantics_outdated"
           ? "accounting.staleServe.metricLabel" : "accounting.projection.lastVerifiedMetric"),
         "A public API-price measuring stick for the usage observed locally. It is not a bill or a subscription limit.",
-        finite((staleRow ?? accounting).apiPriceEquivalentUsd, 0) > 0
-          ? formatApiMoney((staleRow ?? accounting).apiPriceEquivalentUsd)
+        retainedPrice?.amount > 0
+          ? formatApiMoney(retainedPrice.amount)
           : "—",
-        t("accounting.projection.lastVerifiedPeriod", {
+        retainedPrice?.label ?? t("accounting.projection.lastVerifiedPeriod", {
           period: localAccountingPeriodLabel((staleRow ?? accounting).periodLabel),
         }),
       ],
