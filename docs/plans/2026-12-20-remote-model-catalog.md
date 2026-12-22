@@ -153,19 +153,29 @@ The first rehearsal missed a constraint in primary migration 0076. The
 old database admitted only v1 classification links. Owner maintenance
 also lacked the signed selection available to ordinary intake. Use the
 [forward migration and compatibility checks](../runbooks/2026-12-21-hosted-catalog-activation.md#preserve-existing-corrections-during-the-upgrade)
-in the revised serving API `570d5b408`. The main and serving histories
+in the revised serving API `34e7d7a38`. The main and serving histories
 each append the migration at their own next catalog number. Both keep
 the existing checksums, analytics identifiers and compiled v1 proofs.
+
+A shipped client then exposed a second problem. Fresh PostgreSQL owners
+can have no analytics delivery row, and that row can lag for existing
+owners. Both routes now bind the proof to the active journal head for
+the current source. Activation locks both domain heads in format order
+so that a pending maintenance backfill cannot change the proof's owner
+revision during the transaction. The serving API's edge suite checks
+both new social and accountless owners with local trust keys and a
+production-mode origin. The separate reconciliation tests cover both
+owner cohorts, changed identifiers and changed quantities.
 
 Use the following order for the independent local rehearsals. Match
 the exact source to the release evidence before any rollout.
 
 | Service source | Kernel | Scope |
 | --- | --- | --- |
-| `570d5b408` | 37 | Catalog on the production API source from PR 343 |
-| `bba2fb47c` | 37 | Catalog followed by scoped history reconciliation from `e69af3dc2` |
-| `2b10f1146` | 38 | Optional refresh after catalog alone |
-| `c2deeaf4b` | 38 | Optional refresh after catalog and scoped history |
+| `34e7d7a38` | 37 | Catalog on the production API source from PR 343 |
+| `0b052d4fc` | 37 | Catalog followed by scoped history reconciliation from `e69af3dc2` |
+| `52b8012a0` | 38 | Optional refresh after catalog alone |
+| `a7ea2d9e7` | 38 | Optional refresh after catalog and scoped history |
 
 The scoped PostgreSQL test on both history branches held an earlier
 disputed day unchanged. One later event became eligible after activation.

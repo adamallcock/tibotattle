@@ -485,6 +485,12 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
   // for corrupt accepted-head evidence. Recheck that head in this same CAS tx.
   for(const format of [11,12] as const){
     const prefix=format===11?"telemetry_v11":"telemetry_v12";
+    // The two bridge backfills skip locked domain heads. Hold both in
+    // format order before reading the owner journal in a later statement,
+    // so even a backfill that was already committing is visible there.
+    await client.query(
+      `SELECT 1 FROM ${t(s,`${prefix}_domain_heads`)} WHERE participant_id=$1 FOR UPDATE`,
+      [input.participantId]);
     const expected=format===11
       ? `bound_days AS MATERIALIZED (SELECT domain.id AS generation_id,entry.day,entry."manifestId",entry."manifestDigest"
           FROM ${t(s,`${prefix}_domain_heads`)} head JOIN ${t(s,`${prefix}_domains`)} domain ON domain.id=head.generation_id
@@ -505,11 +511,15 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
       [input.participantId])).rows;
     if(corrupt.length) fail();
   }
+  // The PostgreSQL owner journal records every live bridge, including
+  // owners first enrolled after transfer. Bind a correction to the active
+  // head before this activation publishes its own journal event.
   const ownership=(await client.query<{owner_digest:string;revision:string;authority_epoch:string}>(
     `SELECT link.owner_digest,owner.revision::text,owner.authority_epoch::text
        FROM ${t(s,"storage_v11_owner_links")} link
        JOIN ${t(s,"storage_source_state")} state ON state.singleton=1
-       JOIN ${t(s,"analytics_owner_state")} owner ON owner.source_id=state.source_id AND owner.owner_digest=link.owner_digest
+       JOIN ${t(s,"participants")} participant ON participant.id=link.participant_id AND participant.state='active'
+       JOIN ${t(s,"storage_owner_revisions")} owner ON owner.source_id=state.source_id AND owner.owner_digest=link.owner_digest
       WHERE link.participant_id=$1 AND link.state='active' AND owner.state='active'`,[input.participantId])).rows;
   // An ordinary owner without a journal bridge may still take the exact path.
   // A differing classification can never invent an owner link.

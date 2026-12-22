@@ -150,7 +150,7 @@ async function withSchema(run, correctionSourceState = "staged") {
   }
 }
 
-async function seedParticipant(context, label) {
+async function seedParticipant(context, label, { fresh = false } = {}) {
   const { table } = context;
   const now = new Date().toISOString();
   const expires = new Date(Date.now() + 30 * 24 * HOUR_MS).toISOString();
@@ -162,12 +162,14 @@ async function seedParticipant(context, label) {
   await pool.query(`INSERT INTO ${table("web_sessions")}(
     id, participant_id, secret_hash, csrf_hash, issued_at, expires_at, last_used_at
   ) VALUES ($1,$2,$3,$4,$5,$6,$5)`, [sessionId, participantId, randomBytes(32), randomBytes(32), now, expires]);
-  await pool.query(`INSERT INTO ${table("storage_v11_owner_links")}(participant_id, owner_digest, state)
-    VALUES ($1,$2,'active')`, [participantId, ownerDigest]);
-  await pool.query(`INSERT INTO ${table("analytics_owner_state")}(
-    source_id, owner_digest, revision, authority_epoch, state
-  ) VALUES ($1,$2,1,1,'active')`, [SOURCE_ID, ownerDigest]);
-  return { participantId, sessionId, ownerDigest, now, expires };
+  if (!fresh) {
+    await pool.query(`INSERT INTO ${table("storage_v11_owner_links")}(participant_id, owner_digest, state)
+      VALUES ($1,$2,'active')`, [participantId, ownerDigest]);
+    await pool.query(`INSERT INTO ${table("analytics_owner_state")}(
+      source_id, owner_digest, revision, authority_epoch, state
+    ) VALUES ($1,$2,1,1,'active')`, [SOURCE_ID, ownerDigest]);
+  }
+  return { participantId, sessionId, ownerDigest: fresh ? null : ownerDigest, now, expires };
 }
 
 async function seedDevice(context, participant, label, { v12 = true } = {}) {
@@ -693,6 +695,209 @@ test("K2.8 a catalogued re-key is refused before pair work across v1.1 and v1.2"
     assert.equal((await k2V12(context, [k2Catalogued]).activate(principal, await prepared(context, principal, [kept]))).replay, false);
     assert.deepEqual(await k2Methods(context), [[k2V2, "usage-model-provider"], [k2V2, "usage-model-provider"]]);
   });
+});
+
+// The v1.2 bridge creates the authoritative owner head on ordinary activation.
+// Its source and epoch come from the journal, without a legacy analytics row.
+async function journalOwnerHead(context, participant) {
+  const rows = (await pool.query(`SELECT link.owner_digest,head.source_id,head.revision::text,
+    head.authority_epoch::text,head.state FROM ${context.table("storage_v11_owner_links")} link
+    JOIN ${context.table("storage_source_state")} source ON source.singleton=1
+    JOIN ${context.table("storage_owner_revisions")} head
+      ON head.source_id=source.source_id AND head.owner_digest=link.owner_digest
+    WHERE link.participant_id=$1 AND link.state='active'`, [participant.participantId])).rows;
+  assert.equal(rows.length, 1, "one source-qualified journal head");
+  assert.equal(rows[0].source_id, SOURCE_ID);
+  assert.equal(rows[0].state, "active");
+  assert.ok(BigInt(rows[0].revision) > 0n && BigInt(rows[0].authority_epoch) > 0n);
+  return rows[0];
+}
+
+async function assertFreshJournal(context, participant) {
+  const head = await journalOwnerHead(context, participant);
+  participant.ownerDigest = head.owner_digest;
+  const legacy = await pool.query(`SELECT 1 FROM ${context.table("analytics_owner_state")}
+    WHERE owner_digest=$1`, [head.owner_digest]);
+  assert.equal(legacy.rows.length, 0, "fresh owner has no legacy analytics authority");
+  return head;
+}
+
+async function assertProofOwner(context, participant, generationId, expected, method) {
+  const rows = (await pool.query(`SELECT owner_digest,owner_revision::text,authority_epoch::text,method_version
+    FROM ${context.table("telemetry_classification_correction_links")}
+    WHERE participant_id=$1 AND generation_id=$2`, [participant.participantId, generationId])).rows;
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0], { owner_digest: Buffer.from(expected.owner_digest, "hex"),
+    owner_revision: expected.revision, authority_epoch: expected.authority_epoch, method_version: method });
+}
+
+async function appendSyntheticJournal(context, participant, kind) {
+  const digests = Array.from({ length: 3 }, () => randomBytes(32).toString("hex"));
+  await pool.query(`SELECT ${context.table("storage_journal_append")}($1,$2,$3,$4,$5)`,
+    [kind, participant.ownerDigest, ...digests]);
+}
+
+test("K3 journal authority binds compiled and signed corrections to each pre-activation head", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
+    const participant = await seedParticipant(context, "journal-fresh", { fresh: true });
+    const principal = await seedDevice(context, participant, "journal-fresh");
+    const domain = modules.createPostgresTypedV12Domain(pool,
+      { ...context.options, classificationCatalog: catalog.classificationCatalog });
+    const scoped = { ...context, domain };
+    const initial = [0, 1].map(index => usageAt(DAY_TWO, index));
+    const first = await stage(scoped, principal, DAY_TWO, "usage", initial);
+    assert.equal((await domain.activate(principal, await prepared(scoped, principal, [first]))).replay, false);
+    const beforeFirst = await assertFreshJournal(context, participant);
+    const compiled = [{ ...initial[0], ...KNOWN }, initial[1]];
+    const second = await stage(scoped, principal, DAY_TWO, "usage", compiled);
+    const firstResult = await domain.activate(principal, await prepared(scoped, principal, [second]));
+    assert.equal(firstResult.replay, false);
+    await assertProofOwner(context, participant, firstResult.generationId, beforeFirst, k2V1);
+
+    // Advance independently of the classification writer, preserving the
+    // authority epoch for a source update. The next proof must use this head.
+    const beforeUpdate = await journalOwnerHead(context, participant);
+    await appendSyntheticJournal(context, participant, "source-updated");
+    const beforeSecond = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(beforeSecond.revision), BigInt(beforeUpdate.revision) + 1n);
+    assert.equal(beforeSecond.authority_epoch, beforeUpdate.authority_epoch);
+    assert.equal((await catalog.pin(5)).effectiveVersion, 5);
+    const signed = [compiled[0], { ...initial[1], provider: "openai_codex", modelId: CATALOG_E2E_MODEL }];
+    const third = await stage(scoped, principal, DAY_TWO, "usage", signed);
+    const manifest = await prepared(scoped, principal, [third]);
+    const secondResult = await domain.activate(principal, manifest);
+    assert.equal(secondResult.replay, false);
+    await assertProofOwner(context, participant, secondResult.generationId, beforeSecond, k2V2);
+    await assertFreshJournal(context, participant);
+    const quiet = await snapshot(context);
+    const retry = await domain.activate(principal, manifest);
+    assert.equal(retry.replay, true);
+    assert.equal(retry.generationId, secondResult.generationId);
+    assert.deepEqual(await snapshot(context), quiet, "replay does not advance journal or proofs");
+  }));
+});
+
+test("K3 journal authority holds both pending bridges through correction publication", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const { table } = context;
+    // Transferred heads can predate their publication triggers. Leave both
+    // formats pending for one active owner who already has a journal head.
+    const publications = async action => {
+      for (const version of [11, 12]) {
+        await pool.query(`ALTER TABLE ${table(`telemetry_v${version}_domain_heads`)}
+          ${action} TRIGGER storage_v${version}_head_publication`);
+      }
+    };
+    await publications("DISABLE");
+    let owner;
+    try {
+      owner = await k2AcceptedV11(context, "journal-backfill");
+      await appendSyntheticJournal(context, owner.participant, "owner-active");
+      const original = await stage(context, owner.principal, owner.today, "usage", owner.legacy.map(record => asV12(record)));
+      const { manifest } = await owner.fresh([original]);
+      assert.equal((await context.domain.activate(owner.principal, manifest)).replay, false);
+    } finally {
+      await publications("ENABLE");
+    }
+    const { participant, principal, today, legacy, fresh } = owner;
+    // Each backfill runs in its own transaction, just as it does in maintenance.
+    const pair = async operation => {
+      const counts = {};
+      for (const version of [11, 12]) {
+        const fn = table(`storage_v${version}_bridge_${operation}`);
+        counts[`v${version}`] = (await pool.query(
+          `SELECT ${fn}(${operation === "backfill" ? "1" : ""})::int AS n`)).rows[0].n;
+      }
+      return counts;
+    };
+    assert.deepEqual(await pair("pending_count"), { v11: 1, v12: 1 });
+    const before = await journalOwnerHead(context, participant);
+    const relabel = await stage(context, principal, today, "usage", legacy.map(record => asV12(k2Relabel(record))));
+    const { manifest } = await fresh([relabel]);
+    let attempted;
+    // Stop the real activation after its first proof insert. Another
+    // connection runs the maintenance functions with the publication open.
+    const interleaved = { async connect() {
+      const client = await pool.connect();
+      return {
+        async query(sql, params) {
+          const result = await client.query(sql, params);
+          if (!attempted && sql.includes(`INSERT INTO ${table("telemetry_classification_correction_links")}`)) {
+            attempted = await pair("backfill");
+          }
+          return result;
+        },
+        release: client.release.bind(client),
+      };
+    } };
+    const domain = modules.createPostgresTypedV12Domain(interleaved,
+      { ...context.options, classificationCatalog: k2Catalog([k2Catalogued]) });
+    const result = await domain.activate(principal, manifest);
+    assert.equal(result.replay, false);
+    assert.deepEqual(attempted, { v11: 0, v12: 0 });
+    const proofs = (await pool.query(`SELECT owner_revision::text,authority_epoch::text FROM
+      ${table("telemetry_classification_correction_links")} WHERE generation_id=$1`, [result.generationId])).rows;
+    assert.deepEqual(proofs, legacy.map(() => ({ owner_revision: before.revision, authority_epoch: before.authority_epoch })));
+    const after = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(after.revision), BigInt(before.revision) + 1n);
+    assert.deepEqual(await pair("pending_count"), { v11: 1, v12: 0 });
+    assert.deepEqual(await pair("backfill"), { v11: 1, v12: 0 });
+    assert.deepEqual(await pair("pending_count"), { v11: 0, v12: 0 });
+    const repaired = await journalOwnerHead(context, participant);
+    assert.equal(BigInt(repaired.revision), BigInt(after.revision) + 1n);
+    assert.equal((await domain.activate(principal, manifest)).replay, true);
+    assert.deepEqual(await journalOwnerHead(context, participant), repaired);
+  });
+});
+
+test("K3 journal authority refuses stale analytics for missing, foreign and inactive owners", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  for (const scenario of ["missing", "wrong-source", "withdrawn", "erased", "inactive-link"]) {
+    await withSchema(async context => {
+      // Suppress only the bridge on the initial exact activation to construct
+      // the historical unbridged case. All later operations use normal triggers.
+      const missing = scenario === "missing";
+      const participant = await seedParticipant(context, `journal-${scenario}`, { fresh: !missing });
+      const principal = await seedDevice(context, participant, `journal-${scenario}`);
+      const initial = await stage(context, principal, DAY_TWO, "usage", usage());
+      if (missing) await pool.query(`ALTER TABLE ${context.table("telemetry_v12_domain_heads")}
+        DISABLE TRIGGER storage_v12_head_publication`);
+      try {
+        assert.equal((await context.domain.activate(principal, await prepared(context, principal, [initial]))).replay, false);
+      } finally {
+        if (missing) await pool.query(`ALTER TABLE ${context.table("telemetry_v12_domain_heads")}
+          ENABLE TRIGGER storage_v12_head_publication`);
+      }
+      if (!missing) await assertFreshJournal(context, participant);
+      if (scenario === "wrong-source") {
+        await pool.query(`UPDATE ${context.table("storage_source_state")} SET source_id=$1 WHERE singleton=1`,
+          ["synthetic-other-source"]);
+      } else if (scenario === "withdrawn" || scenario === "erased") {
+        await appendSyntheticJournal(context, participant, `owner-${scenario}`);
+      } else if (scenario === "inactive-link") {
+        await pool.query(`UPDATE ${context.table("storage_v11_owner_links")} SET state='withdrawn'
+          WHERE participant_id=$1`, [participant.participantId]);
+      }
+      const sourceId = scenario === "wrong-source" ? "synthetic-other-source" : SOURCE_ID;
+      if (!missing) {
+        await pool.query(`INSERT INTO ${context.table("analytics_owner_state")}
+          (source_id,owner_digest,revision,authority_epoch,state) VALUES ($1,$2,999,999,'active')`,
+          [sourceId, participant.ownerDigest]);
+      }
+      const authority = (await pool.query(`SELECT head.state FROM ${context.table("storage_owner_revisions")} head
+        WHERE head.source_id=$1 AND head.owner_digest=$2`, [sourceId, participant.ownerDigest])).rows;
+      if (missing || scenario === "wrong-source") assert.equal(authority.length, 0);
+      else assert.equal(authority[0]?.state, scenario === "inactive-link" ? "active" : scenario);
+      const next = await stage(context, principal, DAY_TWO, "usage", usage(KNOWN));
+      await refused(context, principal, await prepared(context, principal, [next]));
+      assert.deepEqual(await links(context), [], `${scenario} cannot use the stale analytics row`);
+    });
+  }
 });
 
 test("private model vocabulary resolves only against the reviewed server catalog after reconciliation", {
@@ -2811,10 +3016,16 @@ async function verifySignedClassification({ context, participant, day, pin, clas
   const active = await pin(5);
   assert.equal(active.effectiveVersion, 5);
   assert.equal(classificationCatalog.catalogedCodexModelIds().has(CATALOG_E2E_MODEL), true);
+  const beforeActivation = await assertFreshJournal(context, participant);
   await attempt("bound");
   const stored = await classifiedV2Links(context);
   assert.equal(stored.length, 1, "one correction is stored");
   assert.equal(stored[0].method_version, "classification-correction-v2");
+  const proofOwner = (await pool.query(`SELECT owner_digest,owner_revision::text,authority_epoch::text
+    FROM ${context.table("telemetry_classification_correction_links")} WHERE participant_id=$1`,
+  [participant.participantId])).rows;
+  assert.deepEqual(proofOwner, [{ owner_digest: Buffer.from(beforeActivation.owner_digest, "hex"),
+    owner_revision: beforeActivation.revision, authority_epoch: beforeActivation.authority_epoch }]);
   assert.equal(stored[0].kind, "usage-model-provider");
   assert.equal(JSON.parse(stored[0].before_record_json).modelId, "unknown");
   assert.equal(JSON.parse(stored[0].after_record_json).modelId, CATALOG_E2E_MODEL);
@@ -2847,20 +3058,30 @@ test("signed catalog activation admits an ordinary v1.2 classification only afte
   skip: !PG_TEST_SOCKET, timeout: 180_000,
 }, async () => {
   await withSchema(async context => withSignedClassificationCatalog(context, async catalog => {
-    const participant = await seedParticipant(context, "signed-activation");
+    const participant = await seedParticipant(context, "signed-activation", { fresh: true });
     const principal = await seedDevice(context, participant, "signed");
-    const domain = modules.createPostgresTypedV12Domain(pool,
-      { ...context.options, classificationCatalog: catalog.classificationCatalog });
+    const host = await vite.ssrLoadModule("/cloud-run/postgres-production-host.mjs");
+    let observed = 0;
+    const domain = host.originTypedV12DomainFactory({
+      classificationCatalog: catalog.classificationCatalog,
+      observeActivation(kind, invoke) {
+        assert.equal(kind, "v1.2");
+        observed++;
+        return invoke();
+      },
+    })(pool, context.options);
     const scoped = { ...context, domain };
     const initial = await stage(scoped, principal, DAY_TWO, "usage", usage());
     await domain.activate(principal, await prepared(scoped, principal, [initial]));
     const next = await stage(scoped, principal, DAY_TWO, "usage",
       usage({ provider: "openai_codex", modelId: CATALOG_E2E_MODEL }));
+    await assertFreshJournal(context, participant);
     const manifest = await prepared(scoped, principal, [next]);
     await verifySignedClassification({ context, participant, day: DAY_TWO, ...catalog, async attempt(state) {
       if (state === "unbound") return refused(scoped, principal, manifest);
       const result = await domain.activate(principal, manifest);
       assert.equal(result.replay, state === "replay");
     } });
+    assert.equal(observed, 4, "production composition observes initial, refused, accepted and replay activations");
   }));
 });
