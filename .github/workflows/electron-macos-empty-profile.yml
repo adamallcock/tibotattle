@@ -21,7 +21,7 @@ on:
         type: string
         required: true
       confirmation:
-        description: Execute requires RUN_DISPOSABLE_EMPTY_PROFILE
+        description: Use RUN_DISPOSABLE_EMPTY_PROFILE or RUN_DISPOSABLE_EMPTY_PROFILE_AND_CATALOG for online and offline catalog checks
         type: string
 permissions:
   contents: read
@@ -81,11 +81,13 @@ jobs:
           umask 077
           mkdir -m 700 empty-profile-receipts
           node --input-type=module - <<'JS'
-          import { validateEmptyProfileIntake } from './scripts/smoke-electron-macos-empty-profile.mjs';
+          import { parseEmptyProfileArguments, validateEmptyProfileIntake } from './scripts/smoke-electron-macos-empty-profile.mjs';
           const input = validateEmptyProfileIntake(JSON.parse(process.env.EMPTY_PROFILE_INTAKE));
           if (input.target !== process.env.SELECTED_TARGET || input.runnerRevision !== process.env.GITHUB_SHA) throw new Error('Intake mismatch');
           if (!['plan', 'execute'].includes(process.env.SELECTED_MODE)) throw new Error('Mode mismatch');
-          if (process.env.SELECTED_CONFIRMATION !== (process.env.SELECTED_MODE === 'execute' ? 'RUN_DISPOSABLE_EMPTY_PROFILE' : '')) throw new Error('Confirmation mismatch');
+          if (process.env.SELECTED_MODE === 'execute') {
+            parseEmptyProfileArguments(['--execute', '--confirm', process.env.SELECTED_CONFIRMATION]);
+          } else if (process.env.SELECTED_CONFIRMATION !== '') throw new Error('Confirmation mismatch');
           JS
           args=(--plan)
           if [[ "$SELECTED_MODE" == execute ]]; then
@@ -146,11 +148,13 @@ jobs:
           umask 077
           mkdir -m 700 empty-profile-receipts
           node --input-type=module - <<'JS'
-          import { validateEmptyProfileIntake } from './scripts/smoke-electron-macos-empty-profile.mjs';
+          import { parseEmptyProfileArguments, validateEmptyProfileIntake } from './scripts/smoke-electron-macos-empty-profile.mjs';
           const input = validateEmptyProfileIntake(JSON.parse(process.env.EMPTY_PROFILE_INTAKE));
           if (input.target !== process.env.SELECTED_TARGET || input.runnerRevision !== process.env.GITHUB_SHA) throw new Error('Intake mismatch');
           if (!['plan', 'execute'].includes(process.env.SELECTED_MODE)) throw new Error('Mode mismatch');
-          if (process.env.SELECTED_CONFIRMATION !== (process.env.SELECTED_MODE === 'execute' ? 'RUN_DISPOSABLE_EMPTY_PROFILE' : '')) throw new Error('Confirmation mismatch');
+          if (process.env.SELECTED_MODE === 'execute') {
+            parseEmptyProfileArguments(['--execute', '--confirm', process.env.SELECTED_CONFIRMATION]);
+          } else if (process.env.SELECTED_CONFIRMATION !== '') throw new Error('Confirmation mismatch');
           JS
           args=(--plan)
           if [[ "$SELECTED_MODE" == execute ]]; then
