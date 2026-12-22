@@ -89,6 +89,21 @@ rollback, the old evidence must still verify, the withdrawn name must be
 hidden from public results and a new correction to it must be refused.
 Never revert the constraint or run a v1-only reader against v2 evidence.
 
+Include a newly enrolled owner whose first upload has reached the
+PostgreSQL journal. Verify that the correction records the active
+`storage_owner_revisions` revision and epoch for the current source and
+owner immediately before activation. Check for one head advance, one
+proof and one occurrence after retry. A delayed or stale
+`analytics_owner_state` row has no bearing on this decision. If the
+journal head or owner link is missing, check the owner bridge and its
+pending backfill. Never insert a synthetic analytics row to authorize a
+correction. A withdrawn or erased owner must remain blocked.
+
+Activation holds the participant's v1.1 and v1.2 domain heads in that order
+before reading the journal. Pending bridge backfills skip locked heads.
+Allow the normal bounded maintenance pass to retry any remaining work
+after activation commits.
+
 ## Rehearse locally
 
 Use an isolated PostgreSQL 17 test cluster and the repository's local
@@ -118,6 +133,14 @@ rehearsal on that shard. Both use the Node 22 executable named above.
 ```sh
 CATALOG_E2E_BUNDLED=1 node --test test/catalog-e2e.test.js
 ```
+
+On the serving API, `npm --prefix apps/worker run edge:e2e` includes a
+fresh social owner and a fresh accountless owner. Set
+`EDGE_E2E_EDGE_TREE` to the reviewed website checkout's `apps/worker`
+directory to exercise its edge bundle. This uses the shipped v1.2 client,
+a loopback production-mode origin, synthetic trust keys and disposable
+PostgreSQL schemas. Verify rejection before pinning, one accepted
+correction, rollback and replay. No production credential is needed.
 
 Before a coordinated rollout, also test the three reviewed checkouts together.
 Use a built API checkout and the serving website checkout. The command

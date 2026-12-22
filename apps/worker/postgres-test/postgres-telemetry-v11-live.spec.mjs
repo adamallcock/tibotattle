@@ -2328,14 +2328,34 @@ test("owner v1.1 adoption retains a signed v2 classification after rollback and 
     const owner = await seedAdoptionOwner(pool, s, "bound", async principal => {
       await pool.query(`INSERT INTO ${q(s, "storage_v11_owner_links")} (participant_id, owner_digest, state)
         VALUES ($1,$2,'active')`, [principal.participantId, ownerDigest]);
-      await pool.query(`INSERT INTO ${q(s, "analytics_owner_state")}
-        (source_id, owner_digest, revision, authority_epoch, state) VALUES ($1,$2,1,1,'active')`, [sourceId, ownerDigest]);
+      // Fresh intake records its authority in the journal. Use the same
+      // owner-active transition that creates the authoritative revision head.
+      await pool.query(`SELECT ${q(s, "storage_journal_append")}('owner-active',$1,$2,$3,$4)`,
+        [ownerDigest, sha256Hex("signed-adoption-owner-active-event"),
+          sha256Hex("signed-adoption-owner-active-object"), sha256Hex("signed-adoption-owner-active-content")]);
       const chunk = await seedTypedV1Chunk(modules, pool, s, principal,
         { day: base, stream: "usage", chunkSeq: 0, records: [legacy] });
       digests = await chunk.admit({ ownerDigest, firstSourceRowId: 1 });
     });
     const first = await stageDay(modules, pool, schema, owner,
       makeV11Day(base, { usage: [candidate] }, "synthetic-signed-adoption"), options);
+    // This is the fresh-sync case: no legacy analytics owner row exists.
+    // The exact journal head must prove revision 1 and epoch 1 before activation.
+    const authority = (await pool.query(`SELECT head.revision::int AS revision,
+      head.authority_epoch::int AS authority_epoch, head.state, head.seeded_partial,
+      change.kind, change.event_tuple_version::int AS event_tuple_version,
+      change.revision::int AS journal_revision, change.authority_epoch::int AS journal_epoch
+      FROM ${q(s, "storage_owner_revisions")} head
+      JOIN ${q(s, "storage_ingestion_changes")} change
+        ON change.source_id = head.source_id AND change.owner_digest = head.owner_digest
+        AND change.sequence = head.last_sequence
+      WHERE head.source_id = $1 AND head.owner_digest = $2`, [sourceId, ownerDigest])).rows;
+    assert.deepEqual(authority, [{ revision: 1, authority_epoch: 1, state: "active",
+      seeded_partial: false, kind: "owner-active", event_tuple_version: 1,
+      journal_revision: 1, journal_epoch: 1 }]);
+    const legacyOwner = await pool.query(`SELECT count(*)::int AS n FROM ${q(s, "analytics_owner_state")}
+      WHERE source_id = $1 AND owner_digest = $2`, [sourceId, ownerDigest]);
+    assert.equal(legacyOwner.rows[0].n, 0);
     const initialTime = Date.parse(`${base}T12:00:00.000Z`);
     const predecessor = await domain.createPredecessor(owner.principal, initialTime);
     const manifest = domainManifest(predecessor, [first]);

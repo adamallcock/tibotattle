@@ -2837,7 +2837,7 @@ async function withProductionEnvironment(environment, work) {
  * and `read(path)` an admin read, each with a fresh Access assertion of the
  * pinned owner verified against the stubbed team JWKS.
  */
-async function startProductionAdminOrigin(f) {
+async function startProductionAdminOrigin(f, { createOriginCatalogBinding } = {}) {
   serverModule ??= await import(pathToFileURL(DIST_SERVER).href);
   const configuration = await vite.ssrLoadModule("/cloud-run/postgres-production-configuration.mjs");
   const runtimeSchema = await vite.ssrLoadModule("/src/postgres-runtime-schema.ts");
@@ -2877,6 +2877,7 @@ async function startProductionAdminOrigin(f) {
   const { runtime, close } = await withProductionEnvironment(env, async () => {
     const created = await serverModule.createRuntime({
       dependencies: {
+        createOriginCatalogBinding,
         createConnector: () => ({ close() {} }),
         async createIamPool(options) {
           const pool = new pg.Pool(poolOptions(f.socket, options.max ?? 3, `edge-e2e-production-${options.role}`));
@@ -2930,6 +2931,7 @@ async function startProductionAdminOrigin(f) {
   const adminHeaders = async () => ({ "cf-access-jwt-assertion": await assertion() });
   const production = {
     port,
+    catalogBinding: runtime.catalogBinding,
     lines,
     fetched,
     certsUrl,
@@ -3206,6 +3208,200 @@ test("S5 performance publication: the deployable refresh Job publishes all 12 sl
   f.rows.push({ stage: "S5", id: "performance-refresh-admin-intake", published: receipt.performance.published.length,
     adminStatus: intakeAnswer.status, publicStatus: answer.status });
 });
+
+// A separate schema keeps these staged pins out of the performance and
+// publication fixtures. The compiled production host composes both intake
+// and classification. Only its trust list comes from the local test signer.
+async function signedCatalogLane() {
+  const shared = await fixture();
+  const schema = `tibotattle_edge_e2e_catalog_${randomBytes(4).toString("hex")}`;
+  await shared.base.query(`CREATE SCHEMA "${schema}"`);
+  shared.created.push(schema);
+  const t = await seedSchema(shared.base, shared.m, schema);
+  const f = { ...shared, schema, t };
+  const { catalogE2eSequence, CATALOG_E2E_MODEL } = await import("../scripts/catalog-e2e-fixtures.mjs");
+  const { trustedKeys, envelopes } = await catalogE2eSequence();
+  const { createOriginCatalogBinding, originCatalogPoolRead } =
+    await vite.ssrLoadModule("/src/analytics-v2/origin-catalog-binding.ts");
+  const { PRODUCTION_PUBLIC_ORIGIN: publicOrigin } =
+    await vite.ssrLoadModule("/cloud-run/postgres-production-configuration.mjs");
+  const production = await startProductionAdminOrigin(f, {
+    createOriginCatalogBinding(options) {
+      assert.equal(options.schema, schema);
+      assert.equal(options.channel, "production");
+      const read = originCatalogPoolRead({ pool: options.pool, schema, trustedKeys });
+      return createOriginCatalogBinding({ read, clock: options.clock });
+    },
+  });
+  const binding = production.catalogBinding;
+  assert.equal(binding.snapshot().effectiveVersion, 1);
+  const invoker = createSyntheticServiceAccountKey(PRODUCTION_INVOKER);
+  const frontEnd = createGoogleFrontEnd({
+    invoker, verifiers: [EDGE_E2E_VERIFIER], audience: PRODUCTION_AUDIENCE, upstreamOrigin: PRODUCTION_RUN_APP_ORIGIN,
+    origin: { ...loopbackOrigin(production.port), host: new URL(PRODUCTION_RUN_APP_ORIGIN).host },
+  });
+  const edge = await createEdgeInstance({ ...f.common, mode: "gcp", frontEnd, invokerKeyJson: invoker.keyJson,
+    clientKeySecret: f.clientKeySecret, overrides: {
+      PUBLIC_ORIGIN: publicOrigin, EDGE_UPSTREAM_ORIGIN: PRODUCTION_RUN_APP_ORIGIN,
+      EDGE_ORIGIN_AUDIENCE: PRODUCTION_AUDIENCE, EDGE_INVOKER_SERVICE_ACCOUNT: PRODUCTION_INVOKER,
+    } });
+  disposers.push(() => edge.dispose());
+  return { ...f, edge, frontEnd, invoker, publicOrigin, production, binding, trustedKeys, envelopes, model: CATALOG_E2E_MODEL };
+}
+
+async function checkSignedRelabel(isAccountless) {
+  const f = await signedCatalogLane();
+  const { model, publicOrigin, production, binding, trustedKeys, envelopes } = f;
+  const opsPath = pathToFileURL(join(WORKER_ROOT, "cloud-run", "dist", "catalog-manifest-ops.mjs")).href;
+  const parser = "synthetic-edge-e2e-signed-relabel";
+  const day = new Date().toISOString().slice(0, 10);
+  let corrected = false;
+  const readDay = () => {
+    const prepared = makeV12Day(day, 1, parser);
+    const chunk = prepared.chunks[0];
+    Object.assign(chunk.records[0], corrected
+      ? { provider: "openai_codex", modelId: model }
+      : { provider: "unknown", modelId: "unknown" });
+    chunk.chunkDigest = sha256Hex(Buffer.from(canonicalTelemetryV12Json(chunk.records)));
+    prepared.manifest.chunks[0].chunkDigest = chunk.chunkDigest;
+    prepared.manifest.manifestDigest = sha256Hex(telemetryV12DayManifestDigestInput(prepared.manifest));
+    chunk.manifestDigest = prepared.manifest.manifestDigest;
+    return prepared;
+  };
+  const log = [];
+  const fetchImpl = edgeClientFetch(f, { log });
+  let owner;
+  if (isAccountless) {
+    owner = await accountlessEnroll(f, fetchImpl, publicOrigin);
+    const granted = await post(fetchImpl, publicOrigin, "/api/v1/accountless/telemetry-v1.2-authorization",
+      ACCOUNTLESS_V12_AUTHORIZATION, { authorization: owner.deviceAuthorization });
+    assert.equal(granted.status, 201);
+    assert.deepEqual(await granted.json(), ACCOUNTLESS_V12_AUTHORIZATION);
+  } else {
+    owner = await socialOwner(f, {
+      participantId: `synthetic-edge-signed-relabel-${randomBytes(4).toString("hex")}`,
+      pairingConsent: { consentVersion: "ongoing-privacy-safe-telemetry-v0.1",
+        transportConsentVersion: "ongoing-privacy-safe-telemetry-v1.2" },
+    });
+    const consent = await post(fetchImpl, publicOrigin, "/api/v1/me/device-telemetry-v12-consents",
+      { deviceId: owner.deviceId, consent: telemetryV12RequiredConsent(), ongoingUpload: true }, { ...browserHeaders(owner), origin: publicOrigin });
+    assert.equal(consent.status, 201);
+  }
+  const sync = () => runTelemetryV12Sync({
+    serverBaseUrl: publicOrigin, deviceAuthorization: owner.deviceAuthorization,
+    ...(isAccountless ? { authorization: ACCOUNTLESS_V12_AUTHORIZATION, production: true }
+                       : { consent: telemetryV12RequiredConsent() }),
+    days: [day], readDay,
+    createEnvelope: envelopeFactory(fetchImpl, publicOrigin, createTelemetryV12Envelope),
+    fetchImpl, maxDurationMs: 240_000,
+  });
+  const first = await sync();
+  assert.equal(first.status, "complete", first.failure?.code);
+  const initial = await v12Counts(f, owner.participantId);
+  assert.deepEqual(initial, { chunks: 1, domains: 1, head: 1 });
+  const linkRows = async () => (await f.base.query(`SELECT method_version,kind,after_record_json,owner_revision::text,authority_epoch::text
+    FROM ${f.t("telemetry_classification_correction_links")} WHERE participant_id=$1 ORDER BY id`,
+  [owner.participantId])).rows;
+  const journal = async () => (await f.base.query(`SELECT count(*)::integer AS n
+    FROM ${f.t("storage_ingestion_changes")} WHERE owner_digest=(
+      SELECT owner_digest FROM ${f.t("storage_v11_owner_links")} WHERE participant_id=$1)`,
+  [owner.participantId])).rows[0].n;
+  const { readOwnerOccurrences } = await vite.ssrLoadModule("/src/analytics-v2/occurrence-source.ts");
+  const ownerDigest = (await f.base.query(`SELECT owner_digest FROM ${f.t("storage_v11_owner_links")}
+    WHERE participant_id=$1`, [owner.participantId])).rows[0].owner_digest;
+  const evidence = () => readOwnerOccurrences({ pool: f.base, schema: f.schema, nowMs: Date.now() },
+    { ownerDigest, fromDay: day, throughDay: day, stream: "usage" });
+  const oldEvidence = await evidence();
+  assert.equal(oldEvidence.get(day)?.length, 1);
+  const oldJournal = await journal();
+  assert.equal((await f.base.query(`SELECT 1 FROM ${f.t("analytics_owner_state")} WHERE owner_digest=$1`, [ownerDigest])).rowCount, 0);
+  const ownerHead = async () => (await f.base.query(`SELECT h.revision::text,h.authority_epoch::text,h.state,h.seeded_partial
+    FROM ${f.t("storage_owner_revisions")} h JOIN ${f.t("storage_source_state")} s ON h.source_id=s.source_id AND s.singleton=1
+    WHERE h.owner_digest=$1`, [ownerDigest])).rows;
+  const beforeHead = await ownerHead();
+  assert.deepEqual(beforeHead, [{ revision: "1", authority_epoch: "1", state: "active", seeded_partial: false }]);
+  assert.deepEqual(await linkRows(), []);
+  const context = { schema: f.schema, target: null, channel: "staging", trustedKeys };
+  const pin = async version => {
+    const mod = await import(opsPath + "?pin=" + version + "-" + randomUUID());
+    const ops = await mod.loadCatalogOperationsModule();
+    const input = { ...context, nowMs: Date.now(), kernel: ops.resolveBundledCatalogKernel(),
+      request: { mode: "pinned", version, reason: "staging", unfreeze: false, shadow: null, acceptVerdict: null } };
+    const plan = await ops.planCatalogPin(f.base, input);
+    await ops.applyCatalogPin(f.base, { ...input, expectedPlanSha256: plan.planSha256 });
+    return binding.refresh();
+  };
+  for (const envelope of envelopes.filter(entry => entry.version <= 5)) {
+    const mod = await import(opsPath + "?load=" + envelope.version + "-" + randomUUID());
+    const ops = await mod.loadCatalogOperationsModule();
+    const input = { ...context, nowMs: Date.now(), kernel: ops.resolveBundledCatalogKernel(),
+      envelopeText: envelope.envelopeText, expectedVersion: envelope.version, allowEffectiveChange: false };
+    const plan = await ops.planCatalogManifestLoad(f.base, input);
+    await ops.applyCatalogManifestLoad(f.base, { ...input, expectedPlanSha256: plan.planSha256 });
+    if (envelope.version === 3) assert.equal((await pin(3)).effectiveVersion, 3);
+  }
+  assert.equal(binding.snapshot().effectiveVersion, 3);
+  corrected = true;
+  const failedRoutes = () => log.filter(row => row.status >= 400).map(row => [row.path, row.status]);
+  const denied = await sync();
+  assert.equal(denied.status, "failed");
+  assert.deepEqual(failedRoutes(), [["/api/v1/me/telemetry-v12/domain-activate", 409]]);
+  assert.equal(denied.failure.code, "revision_conflict");
+  assert.deepEqual(await evidence(), oldEvidence, "staging and denial leave the accepted history intact");
+  assert.equal(await journal(), oldJournal);
+  assert.deepEqual(await linkRows(), []);
+  assert.deepEqual(await ownerHead(), beforeHead);
+  const held = await v12Counts(f, owner.participantId);
+  assert.equal(held.domains, 1);
+  assert.equal(held.head, 1);
+  assert.equal((await pin(5)).effectiveVersion, 5);
+  assert.ok(binding.snapshot().current.codexModelIds.has(model));
+  const accepted = await sync();
+  assert.equal(accepted.status, "complete", accepted.failure?.code);
+  assert.notEqual(accepted.domainGenerationId, first.domainGenerationId);
+  const proof = await linkRows();
+  assert.equal(proof.length, 1);
+  assert.equal(proof[0].method_version, "classification-correction-v2");
+  assert.equal(proof[0].owner_revision, beforeHead[0].revision);
+  assert.equal(proof[0].authority_epoch, beforeHead[0].authority_epoch);
+  assert.equal(proof[0].kind, "usage-model-provider");
+  assert.equal(JSON.parse(proof[0].after_record_json).modelId, model);
+  const acceptedEvidence = await evidence();
+  assert.equal(acceptedEvidence.get(day)?.length, 1, "the correction does not duplicate the occurrence");
+  const afterHead = await ownerHead();
+  assert.deepEqual(afterHead, [{ revision: "2", authority_epoch: "2", state: "active", seeded_partial: false }]);
+  const acceptedJournal = await journal();
+  assert.equal(acceptedJournal, oldJournal + 1);
+  const acceptedCounts = await v12Counts(f, owner.participantId);
+  assert.equal(acceptedCounts.domains, 2);
+  assert.equal(acceptedCounts.head, 2);
+  assert.equal((await pin(3)).effectiveVersion, 3);
+  assert.deepEqual(await linkRows(), proof, "rollback retains the exact v2 proof");
+  assert.deepEqual(await evidence(), acceptedEvidence, "the reader re-proves the historical link after rollback");
+  const replay = await sync();
+  assert.equal(replay.status, "complete", replay.failure?.code);
+  assert.equal(replay.domainGenerationId, accepted.domainGenerationId);
+  assert.equal(replay.chunksUploaded, 0);
+  assert.equal(await journal(), acceptedJournal);
+  assert.deepEqual(await ownerHead(), afterHead);
+  assert.deepEqual(await v12Counts(f, owner.participantId), acceptedCounts);
+  assert.deepEqual(await linkRows(), proof);
+  for (const path of ["/api/v1/device/sync-capabilities-v1.2", "/api/v1/me/telemetry-v12/domain-predecessor",
+    "/api/v1/device/telemetry/v1.2/day-manifests", UPLOAD_AUTHORIZATIONS_PATH, CONTRIBUTIONS_PATH,
+    "/api/v1/me/telemetry-v12/domain-activate"]) {
+    assert.ok(log.some(entry => entry.path === path), path + " traversed the edge");
+  }
+  assert.deepEqual(failedRoutes(), [["/api/v1/me/telemetry-v12/domain-activate", 409]]);
+  assertProductionLinesClean(production, [owner.participantId, owner.deviceId, owner.deviceAuthorization].filter(Boolean));
+  assert.deepEqual(f.frontEnd.refusals, []);
+  assert.equal(f.edge.refusals.length, 0);
+}
+
+for (const kind of ["social", "accountless"]) {
+  test(`S5 signed catalog relabel through the production host for a fresh ${kind} owner`, {
+    skip: SKIP, timeout: LONG,
+  }, async () => checkSignedRelabel(kind === "accountless"));
+}
 
 // ---------------------------------------------------------------------------
 // S7 over the whole run, and the content-free report

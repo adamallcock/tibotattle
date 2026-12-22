@@ -527,7 +527,10 @@ both try v1 first. A correction to a newly cataloged Codex model can use
 `classification-correction-v2` only when the origin is bound to a signed
 catalog that recognizes it. Loading a manifest alone grants no permission.
 The same identity, duplicate, quantity and authorization checks still
-apply. Readers verify each stored link with its own method after rollback.
+apply. Each proof records the active owner revision and epoch from
+`storage_owner_revisions` for the current source before publishing the
+new head. A fresh owner can correct a record before analytics delivery.
+Readers verify each stored link with its own method after rollback.
 Public views mask names that the selected catalog no longer recognizes.
 See [the migration and rollback checks](../../docs/runbooks/2026-12-21-hosted-catalog-activation.md#preserve-existing-corrections-during-the-upgrade).
 
