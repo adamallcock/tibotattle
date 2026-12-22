@@ -541,6 +541,11 @@ runbook. It rejects additions, deletions, renames and every other tracked change
 including package versions, locales, Worker code, configuration and generators.
 Do not manufacture a copy change to satisfy the ordinary gate.
 
+An installer-only release must preserve the signed catalog. Both site
+manifests must omit the feed or include the same feed metadata and file
+digests. The verifier rebuilds both sites and checks the exact catalog bytes.
+Use a separate signed catalog release to introduce, change or promote a feed.
+
 Retain the exact currently deployed receipt and its complete generated site,
 together with the old and new canonical installer manifests. Verify release
 attestations separately and take the new build number from the reviewed client
