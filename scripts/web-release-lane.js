@@ -857,16 +857,30 @@ export async function preflightInstallerOnlyWebProof({ repositoryRoot, scope, pr
   return { raw, previous, generatorInputsSha256 };
 }
 
-export async function verifyInstallerOnlyWebProof({ repositoryRoot, scope, proof, site, git = runGit }) {
+export async function verifyInstallerOnlyWebProof({
+  repositoryRoot, scope, proof, site, git = runGit, catalogTrust = PRODUCTION_CATALOG_TRUST,
+}) {
   const { raw, previous, generatorInputsSha256 } = await preflightInstallerOnlyWebProof({ repositoryRoot, scope, proof, git });
   const candidate = site.manifest;
   for (const manifest of [previous, candidate]) {
-    if (!exactKeys(manifest, ["schemaVersion", "electronRelease", "source", "site", "files"])
+    const keys = ["schemaVersion", "electronRelease", "source", "site", "files"];
+    if (manifest && Object.hasOwn(manifest, "catalogFeed")) keys.push("catalogFeed");
+    if (!exactKeys(manifest, keys)
         || manifest.schemaVersion !== PUBLIC_RELEASE_MANIFEST_SCHEMA
         || manifest.electronRelease?.publishedInstallersVerified !== true
         || JSON.stringify(manifest.electronRelease.verificationScope) !== '["pinned-release-manifest","published-installer-bytes"]') {
       throw new Error("Installer-only release requires verified published installer evidence.");
     }
+  }
+  // Installer updates must retain the exact catalog, including its provenance
+  // and file digests. The regenerated manifests and bound site bytes below
+  // independently verify the feed against the published catalog.
+  if (Object.hasOwn(previous, "catalogFeed") !== Object.hasOwn(candidate, "catalogFeed")
+      || (Object.hasOwn(previous, "catalogFeed")
+        && (previous.catalogFeed === null || typeof previous.catalogFeed !== "object"
+          || Array.isArray(previous.catalogFeed)
+          || JSON.stringify(previous.catalogFeed) !== JSON.stringify(candidate.catalogFeed)))) {
+    throw new Error("Installer-only catalog feed changed.");
   }
   if (JSON.stringify(candidate.source) !== JSON.stringify(previous.source)
       || JSON.stringify(candidate.site) !== JSON.stringify(previous.site)) {
@@ -901,7 +915,7 @@ export async function verifyInstallerOnlyWebProof({ repositoryRoot, scope, proof
         socialImage: join(previousDirectory, manifest.site.socialPreview.path),
         electronPublishedManifest: spec.path, electronPublishedManifestSha256: spec.sha256,
         electronPublishedBuildNumber: manifest.electronRelease.buildNumber,
-      }, { verifyPublishedInstaller: async value => ({ bytes: value.expectedBytes, sha256: value.expectedSha256 }) });
+      }, { catalogTrust, verifyPublishedInstaller: async value => ({ bytes: value.expectedBytes, sha256: value.expectedSha256 }) });
       // Counterfactual regeneration is deterministic comparison, never evidence
       // of a network read. Mandatory HTTPS proof follows the comparison.
       const rebuilt = await readFile(join(output, "release-site-manifest.json"));
@@ -1003,7 +1017,7 @@ export async function writeWebReleaseReceipt({
     throw new Error("Installer-only receipt issuance requires the checked-out candidate commit.");
   }
   const installerOnly = installerOnlyProof === null ? null
-    : await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: installerOnlyProof, site, git });
+    : await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: installerOnlyProof, site, git, catalogTrust });
   assertSiteServesCatalogFeed(site, catalogProof);
   const receipt = {
     schemaVersion: WEB_RELEASE_RECEIPT_SCHEMA,
@@ -1101,7 +1115,7 @@ export async function verifyWebReleaseReceipt({
   }
   if (receipt.kind === "installer-only") {
     if (!receipt.installerOnly?.generatorInputsSha256) throw new Error("Installer-only receipt is missing its proof.");
-    await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: receipt.installerOnly, site, git });
+    await verifyInstallerOnlyWebProof({ repositoryRoot: repository, scope, proof: receipt.installerOnly, site, git, catalogTrust });
   } else if (receipt.installerOnly !== undefined) throw new Error("Ordinary web release cannot carry installer-only proof.");
   return Object.freeze({ receipt, scope, site });
 }
