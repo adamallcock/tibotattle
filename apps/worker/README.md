@@ -13,6 +13,15 @@ test, a deployment, a migration, and a live health observation are separate
 gates; see the [current status matrix](../../docs/current-status.md) for the
 latest verified external state.
 
+## Sparkle publication
+
+The release guard streams the current and proposed disk images from R2.
+It checks their exact lengths, SHA-256 digests and detached Ed25519
+signatures before replacing a feed with a conditional write. Disk images
+can exceed the memory budget for a single Worker read. Keep the installer
+verification streaming when changing the guard.
+[Verifier source, rebuild and tests](verification/sparkle-ed25519/README.md)
+
 ## Runtime architecture
 
 - `src/index.ts` is the request, queue, and scheduled-event composition root.
