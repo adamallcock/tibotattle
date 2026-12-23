@@ -1,5 +1,6 @@
 import { ApiError, jsonResponse } from "./errors";
 import { sha256, sha256Hex } from "./crypto";
+import { verifySparkleArtifactStream } from "./sparkle-artifact-verifier";
 import stableSparkleReleaseContract from "./sparkle-release-contract.json";
 
 export interface SparkleAppcastGuardContract {
@@ -860,7 +861,7 @@ async function currentStateMatches(
 
 async function configuredSparklePublicKey(
   configuration: SparkleAppcastGuardConfiguration,
-): Promise<CryptoKey> {
+): Promise<{ key: CryptoKey; raw: Uint8Array }> {
   const encoded = configuration.publicEdKey;
   const expectedSha256 = configuration.publicEdKeySha256;
   if (encoded === null || expectedSha256 === null) configurationError();
@@ -870,13 +871,14 @@ async function configuredSparklePublicKey(
     configurationError();
   }
   try {
-    return await crypto.subtle.importKey(
+    const key = await crypto.subtle.importKey(
       "raw",
       raw,
       { name: "Ed25519" },
       false,
       ["verify"],
     );
+    return { key, raw };
   } catch {
     configurationError();
   }
@@ -909,7 +911,7 @@ async function verifySignedAppcastEnvelope(
 async function verifyCandidateArtifact(
   bucket: R2Bucket,
   enclosure: SparkleAppcastEnclosure,
-  publicKey: CryptoKey,
+  publicKey: Uint8Array,
   contract: SparkleAppcastGuardContract,
 ): Promise<void> {
   if (!enclosure.objectKey.endsWith(".dmg")
@@ -939,29 +941,18 @@ async function verifyCandidateArtifact(
   } catch {
     storageUnavailable("artifact_get");
   }
-  if (object === null || !("arrayBuffer" in object)) invalidCandidate();
-  let bytes: Uint8Array;
-  try {
-    bytes = new Uint8Array(await object.arrayBuffer());
-  } catch {
-    storageUnavailable("artifact_read");
-  }
-  if (bytes.byteLength !== enclosure.length
-      || await sha256Hex(bytes) !== enclosure.objectSha256) {
-    invalidCandidate();
-  }
+  if (object === null || !("body" in object)) invalidCandidate();
+  const body = object.body;
+  if (!body) invalidCandidate();
   const signature = canonicalBase64Bytes(enclosure.signature);
   if (signature === null || signature.byteLength !== 64) invalidCandidate();
-  let verified = false;
+  let verified: boolean;
   try {
-    verified = await crypto.subtle.verify(
-      { name: "Ed25519" },
-      publicKey,
-      signature,
-      bytes,
+    verified = await verifySparkleArtifactStream(
+      body, enclosure.length, enclosure.objectSha256, publicKey, signature,
     );
   } catch {
-    verified = false;
+    storageUnavailable("artifact_read");
   }
   if (!verified) invalidCandidate();
 }
@@ -1043,7 +1034,7 @@ export async function handleSparkleAppcastGuardForContract(
   }
   if (!current.matches) return conflictResponse("current_state_conflict", contract);
 
-  const publicKey = await configuredSparklePublicKey(configuration);
+  const { key: publicKey, raw: rawPublicKey } = await configuredSparklePublicKey(configuration);
   await verifySignedAppcastEnvelope(candidateBytes, candidateAppcast, publicKey);
   if (current.bytes !== null) {
     let currentText: string;
@@ -1061,7 +1052,7 @@ export async function handleSparkleAppcastGuardForContract(
       await verifyCandidateArtifact(
         configuration.bucket,
         enclosure,
-        publicKey,
+        rawPublicKey,
         contract,
       );
     }
@@ -1095,7 +1086,7 @@ export async function handleSparkleAppcastGuardForContract(
     await verifyCandidateArtifact(
       configuration.bucket,
       enclosure,
-      publicKey,
+      rawPublicKey,
       contract,
     );
   }
