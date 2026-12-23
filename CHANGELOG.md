@@ -37,7 +37,7 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
-## [0.1.34](./release-notes/0.1.34.md) - 2026-12-22
+## [0.1.34](./release-notes/0.1.34.md) - 2026-12-23
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34) ·
 [annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.34) ·
