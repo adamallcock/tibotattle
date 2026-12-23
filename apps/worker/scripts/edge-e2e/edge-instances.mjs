@@ -313,6 +313,8 @@ async function startMiniflare({ bundle, bindings, d1Databases = [], r2Buckets = 
     modules: true,
     scriptPath: bundle.modulePath,
     modulesRoot: bundle.directory,
+    // Use exact, validated Wrangler output names. No wildcard file access.
+    modulesRules: bundle.wasmModules.map((name) => ({ type: "CompiledWasm", include: [name] })),
     compatibilityDate: EDGE_E2E_COMPATIBILITY.date,
     compatibilityFlags: [...EDGE_E2E_COMPATIBILITY.flags],
     bindings,

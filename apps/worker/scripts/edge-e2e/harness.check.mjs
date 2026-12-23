@@ -9,13 +9,15 @@
 // S4; and the e2e bundle config keeps the checked-in compatibility settings.
 
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import http from "node:http";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { bundleExportNames, readCompatibility, wranglerEnvironment } from "./edge-bundle.mjs";
+import { bundleExportNames, readCompatibility, validateSparkleWasmModules, wranglerEnvironment } from "./edge-bundle.mjs";
 import {
   RETIRED_DEFINITE_PREAMBLE_STEPS,
   RETIRED_ROUTE_DEFINITE_ANSWERS,
@@ -261,4 +263,31 @@ test("the edge-mode dry run fails a gcp candidate that keeps storage or a main m
     ["gcp: a data binding survives"]);
   assert.deepEqual(dryRunViolations([{ ...good[0], exports: [...exports, "EDGE_LOCAL_ENV_KEYS"] }, good[1], good[2]]),
     [`worker: main-module exports ${[...exports, "EDGE_LOCAL_ENV_KEYS"].join(",")}`]);
+});
+
+test("the local edge accepts only the exact reviewed Wrangler Sparkle WASM output", async () => {
+  const root = await mkdtemp(join(tmpdir(), "edge-wasm-check-"));
+  const out = join(root, "out");
+  const bytes = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  const name = createHash("sha1").update(bytes).digest("hex") + "-sparkle-ed25519.wasm";
+  const source = 'import signature from "./' + name + '";';
+  try {
+    await mkdir(join(root, "src"));
+    await mkdir(out);
+    await writeFile(join(root, "src", "sparkle-ed25519.wasm"), bytes);
+    await writeFile(join(out, name), bytes);
+    assert.deepEqual(await validateSparkleWasmModules(source + "\n" + source, out, root), [name]);
+    assert.deepEqual(await validateSparkleWasmModules("export default {};", out, root), []);
+    await assert.rejects(validateSparkleWasmModules(source + '\nimport x from "./other.wasm";', out, root),
+      { code: "EDGE_BUNDLE_WASM_UNEXPECTED" });
+    await writeFile(join(out, name), Buffer.from([1]));
+    await assert.rejects(validateSparkleWasmModules(source, out, root), { code: "EDGE_BUNDLE_WASM_DRIFT" });
+    await rm(join(out, name));
+    await assert.rejects(validateSparkleWasmModules(source, out, root), { code: "ENOENT" });
+    await writeFile(join(out, name), bytes);
+    await writeFile(join(root, "src", "sparkle-ed25519.wasm"), Buffer.from([2]));
+    await assert.rejects(validateSparkleWasmModules(source, out, root), { code: "EDGE_BUNDLE_WASM_DRIFT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
