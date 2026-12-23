@@ -7,7 +7,7 @@ import type { PostgresClient } from "../postgres-client";
 import { canonicalJson } from "../canonical-json";
 import { sha256Hex } from "../crypto";
 import { ANALYTICS_V2_TABLES as T } from "./contract";
-import { quotedSchema, listAnalyticsV2OwnersFromClient, readAnalyticsV2ExclusionsFromClient } from "./owners";
+import { analyticsV2Statement, quotedSchema, listAnalyticsV2OwnersFromClient, readAnalyticsV2ExclusionsFromClient } from "./owners";
 import { analyticsV2ExcludedOn } from "./exclusions";
 import { MAX_ANALYTICS_V2_OCCURRENCE_DAYS, readOwnerDayFingerprintsFromClient } from "./occurrence-source";
 import { ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT } from "./catalog-recompute-store";
@@ -15,7 +15,18 @@ import { fail, isAnalyticsV2Day } from "./store-run";
 
 const MAX_REPLAY_SOURCE_OWNERS = 100_000;
 const MAX_REPLAY_SOURCE_MS = 120_000;
+// Leave room for the identical scan during the locked publication recheck.
+const MAX_REPLAY_MULTIDAY_READ_MS = 60_000;
 const MAX_REPLAY_SOURCE_CANDIDATES = 250_000;
+
+// Internal to the read phase. The job may retry a smaller fair prefix only
+// for this error. Publication always uses the ordinary fail-closed code.
+class CatalogReplayReadBudgetError extends Error {
+  readonly code = "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET";
+  constructor() {
+    super("ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET");
+  }
+}
 
 interface ReplaySourceOptions {
   readonly schema: string; readonly nowMs: number; readonly days: readonly string[];
@@ -41,7 +52,30 @@ Promise<{ digest: string; evidenceOwners: ReadonlyMap<string, readonly string[]>
     || !Number.isSafeInteger(nowMs) || nowMs < 0) return fail("ANALYTICS_V2_RUN_INVALID", "catalogReplaySource");
   const started = Date.now(), s = quotedSchema(schema);
   const check = () => {
-    if (Date.now() - started > MAX_REPLAY_SOURCE_MS) fail("ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE");
+    const elapsed = Date.now() - started;
+    if (!collectOwners && elapsed > (days.length > 1 ? MAX_REPLAY_MULTIDAY_READ_MS : MAX_REPLAY_SOURCE_MS))
+      throw new CatalogReplayReadBudgetError();
+    if (elapsed > MAX_REPLAY_SOURCE_MS) fail("ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE");
+  };
+  // Check between ordinary fingerprint queries. Never interrupt a savepoint
+  // group or transaction-local setting restoration. If a query fails, let the
+  // fingerprint reader finish its existing recovery and propagate its error.
+  const openGroup = analyticsV2Statement("snapshot.control", "SAVEPOINT analytics_v2_expansion");
+  const closeGroup = analyticsV2Statement("snapshot.control", "RELEASE SAVEPOINT analytics_v2_expansion");
+  let inSavepoint = false;
+  const fingerprintClient: PostgresClient = {
+    query: async <Row extends object>(statement: string, values?: unknown[]) => {
+      // Consecutive groups can account for most of a dense owner's work.
+      // Check before each new group, never inside one or during cleanup.
+      const control = typeof statement === "string" && statement.startsWith("/* analytics_v2:snapshot.");
+      if ((!control || statement === openGroup) && !inSavepoint) check();
+      const result = await client.query<Row>(statement, values);
+      if (statement === openGroup) inSavepoint = true;
+      // A recovered group must resume budget checks after its release.
+      if (statement === closeGroup) inSavepoint = false;
+      return result;
+    },
+    release: (discard?: boolean) => client.release(discard),
   };
   const listing = await listAnalyticsV2OwnersFromClient(client, schema, nowMs);
   if (listing.owners.length > MAX_REPLAY_SOURCE_OWNERS) return fail("ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE");
@@ -81,9 +115,10 @@ Promise<{ digest: string; evidenceOwners: ReadonlyMap<string, readonly string[]>
   let evidenceOwnerDays = 0;
   for (const owner of owners) {
     check();
+    inSavepoint = false;
     const selected: [string, string | null][] = [];
     for (const range of ranges) {
-      const fingerprints = await readOwnerDayFingerprintsFromClient(client, schema, nowMs, {
+      const fingerprints = await readOwnerDayFingerprintsFromClient(fingerprintClient, schema, nowMs, {
         ownerDigest: owner.ownerDigest, fromDay: range[0]!, throughDay: range.at(-1)!,
         maxCandidates: MAX_REPLAY_SOURCE_CANDIDATES,
       });

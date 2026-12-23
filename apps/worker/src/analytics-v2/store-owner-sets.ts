@@ -72,7 +72,7 @@ function changed(field: string): never {
 
 /** Preserve genuine saved-version inputs before the caller replaces mutable owner-days. */
 export async function preserveAnalyticsV2ContributionPriceInputs(client: PostgresClient, schema: string,
-  computedOwners: readonly string[], ownerDayFromDay: AnalyticsV2Day): Promise<void> {
+  computedOwners: readonly string[], ownerDayFromDay: AnalyticsV2Day, retainedDays: readonly AnalyticsV2Day[] = []): Promise<void> {
   if (computedOwners.length === 0) return;
   const tables = ANALYTICS_V2_TABLES;
   // A saved version can outlive the mutable owner-day without changing its
@@ -87,9 +87,9 @@ export async function preserveAnalyticsV2ContributionPriceInputs(client: Postgre
     JOIN ${relation(schema, tables.dailyContributions)} c ON c.day=d.day AND c.owner_digest=d.owner_digest
       AND c.run_id=p.run_id AND c.price_kernel_id=p.kernel_id AND c.manifest_version=p.manifest_version
       AND c.daily_values=d.daily
-    WHERE d.owner_digest=ANY($1::text[]) AND d.day >= $2::date`;
+    WHERE d.owner_digest=ANY($1::text[]) AND d.day >= $2::date AND d.day <> ALL($3::date[])`;
   const archive = relation(schema, tables.contributionPriceInputs);
-  const scope = [computedOwners, ownerDayFromDay];
+  const scope = [computedOwners, ownerDayFromDay, retainedDays];
   await client.query(`INSERT INTO ${archive}
     (day,owner_digest,version,values_sha256,projection_version,codec,inputs,inputs_sha256,
      source_inputs_sha256,input_events,run_id,kernel_id)

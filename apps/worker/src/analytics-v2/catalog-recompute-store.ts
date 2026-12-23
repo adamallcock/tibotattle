@@ -1,7 +1,12 @@
 import type { PostgresClient } from "../postgres-client";
-import { fail, isAnalyticsV2Day, quoteSchema } from "./store-run";
+import { ANALYTICS_V2_OUTPUT_LIMITS, fail, isAnalyticsV2Day, quoteSchema } from "./store-run";
 
 export const ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT = 64;
+
+// An initial work estimate only. A 68k-event replay used almost the entire
+// locked recheck budget. Leave room for other evidence and new source rows.
+// Only the exact same-snapshot fingerprint and locked recheck authorize a write.
+const REPLAY_USAGE_HINT = 40_000;
 
 export interface AnalyticsV2CatalogRecomputeDays {
   readonly eventNo: string;
@@ -32,17 +37,60 @@ export async function readAnalyticsV2CatalogRecomputeDays(client: PostgresClient
       || options.limit < 1 || options.limit > ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT) {
     return fail("ANALYTICS_V2_RUN_INVALID", "catalogRecomputeDays");
   }
-  const result = await client.query<{ day: string }>(`SELECT q.day::text
+  const result = await client.query<{ day: string; usage: string | null }>(`SELECT q.day::text,
+      p.payload #>> '{totals,usageEvents}' AS usage
     FROM ${s}.catalog_recompute_days q
+    LEFT JOIN ${s}.analytics_v2_published_daily p ON p.day=q.day
     LEFT JOIN LATERAL (SELECT max(a.attempted_at) AS attempted_at
       FROM ${s}.catalog_recompute_attempts a WHERE a.event_no=q.event_no AND a.day=q.day) a ON true
     WHERE q.event_no=$1::bigint AND NOT EXISTS (SELECT 1 FROM ${s}.catalog_recompute_completions c
       WHERE c.event_no=q.event_no AND c.day=q.day)
     ORDER BY a.attempted_at NULLS FIRST,q.day LIMIT $2::integer`, [options.eventNo, options.limit]);
-  return Object.freeze(result.rows.map((row) => {
-    if (!validDay(row.day)) return fail("ANALYTICS_V2_RUN_INVALID", "catalogRecomputeDays");
-    return row.day;
-  }));
+  const days = result.rows.map(({ day }) => {
+    if (!validDay(day)) return fail("ANALYTICS_V2_RUN_INVALID", "catalogRecomputeDays");
+    return day;
+  });
+  // F reads every date between the endpoints. Stop before a gap, including
+  // when previously attempted dates rotate behind the unattempted queue.
+  // Keep the first day even if it alone exceeds the hint. Missing historical
+  // counts contribute no estimate and still require the same proof.
+  let first = 0, last = 0, knownUsage = 0;
+  for (const [index, { day, usage }] of result.rows.entries()) {
+    const ordinal = Date.parse(day) / 86_400_000;
+    if (index === 0) first = last = ordinal;
+    if (usage !== null && /^\d+$/u.test(usage)) knownUsage += Number(usage);
+    if (index > 0 && (ordinal < first - 1 || ordinal > last + 1 || knownUsage > REPLAY_USAGE_HINT)) {
+      return Object.freeze(days.slice(0, index));
+    }
+    first = Math.min(first, ordinal);
+    last = Math.max(last, ordinal);
+  }
+  return Object.freeze(days);
+}
+
+/**
+ * An attempt can be carried by the ordinary blocked-day queue while a later
+ * catalog batch is running. An ordinary candidate is not a successful replay.
+ * Retain prior attempts until this pin completes them or they are selected
+ * for a new proof. The caller holds the catalog write guard.
+ */
+export async function readPendingCatalogAttempts(client: PostgresClient, schema: string,
+  request: AnalyticsV2CatalogRecomputeDays): Promise<Set<string>> {
+  if (!validEventNo(request?.eventNo) || !Array.isArray(request.days)
+      || request.days.length > ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT || !request.days.every(validDay)) {
+    return fail("ANALYTICS_V2_RUN_INVALID", "catalogRecomputeDays");
+  }
+  const s = quoteSchema(schema);
+  const result = await client.query<{ day: string }>(`SELECT q.day::text
+    FROM ${s}.catalog_recompute_days q
+    WHERE q.event_no=$1::bigint AND q.day <> ALL($2::date[])
+      AND EXISTS (SELECT 1 FROM ${s}.catalog_recompute_attempts a WHERE a.event_no=q.event_no AND a.day=q.day)
+      AND NOT EXISTS (SELECT 1 FROM ${s}.catalog_recompute_completions c WHERE c.event_no=q.event_no AND c.day=q.day)
+    ORDER BY q.day LIMIT $3`, [request.eventNo, request.days, ANALYTICS_V2_OUTPUT_LIMITS.days + 1]);
+  if (result.rows.length > ANALYTICS_V2_OUTPUT_LIMITS.days || result.rows.some((row) => !validDay(row.day))) {
+    return fail("ANALYTICS_V2_STATE_INVALID", "catalogRecomputeDays");
+  }
+  return new Set(result.rows.map((row) => row.day));
 }
 
 /**
