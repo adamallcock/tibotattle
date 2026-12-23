@@ -5137,3 +5137,151 @@ test("MODEL-BLOCKS Job flags retain deterministic defaults and reject invalid mo
       { code: "ANALYTICS_V2_REFRESH_MODEL_BLOCKS_INVALID" });
   }
 });
+
+for (const { archived, memberMismatch } of [
+  { archived: false, memberMismatch: false }, { archived: true, memberMismatch: false },
+  { archived: false, memberMismatch: true }, { archived: true, memberMismatch: true },
+]) test(
+  `PG17: ${memberMismatch ? "member" : "budget"} blocked replay preserves the published day and rotates only on commit (archived=${archived})`,
+  { skip: PG_SKIP }, async () => {
+  await withDatabase("catalog-budget-blocked", async ({ pool, createSchema }) => {
+    const { schema } = await createSchema(), client = await pool.connect();
+    const table = (name) => quoted(schema, name);
+    const replay = await vite.ssrLoadModule("/src/analytics-v2/catalog-recompute-store.ts");
+    const candidate = async (day, value, bootstrap) => {
+      const payload = { day, value, totals: { contributingParticipants: 1, usageEvents: value } };
+      return { day, payload, payloadSha256: await store.analyticsV2DailyContentSha256(payload), members: standInMembers([{ owner_digest: OWNER_A, usage_events: value }]), bootstrap };
+    };
+    const write = (outputs, extra = {}) => store.writeRunOutputs(client, minimalOutputs({
+      ownerDays: [DAY_1, DAY_2].map(day => ({ ownerDigest: OWNER_A, day,
+        daily: standInMembers([{ owner_digest: OWNER_A, usage_events: 1 }])[0].values, refusal: null })),
+      ...outputs,
+    }), {
+      schema, runId: randomUUID(), startedAtMs: Date.parse(NOW_1), expectedCursor: null,
+      horizon: STAND_IN_HORIZON, stamp: specStamp, exclusionsSha256: NO_EXCLUSIONS, ...extra,
+    });
+    // Include the mutable owner evidence and immutable price archive as well
+    // as the public head. JSONB preserves bytea as hex, including all stamps.
+    const dayRows = async (day) => {
+      const result = {};
+      const tables = ["analytics_v2_published_daily", "analytics_v2_daily_owner_sets",
+        "analytics_v2_daily_contributions", "analytics_v2_daily_owner_set_bootstrap",
+        "analytics_v2_owner_day", "analytics_v2_owner_day_price", "analytics_v2_cache_bands",
+        "analytics_v2_owner_model_dates", "analytics_v2_contribution_price_inputs"];
+      for (const name of tables) {
+        result[name] = (await pool.query(`SELECT to_jsonb(t)::text AS row FROM ${table(name)} t
+          WHERE day=$1::date ORDER BY to_jsonb(t)::text`, [day])).rows;
+      }
+      result.analytics_v2_owner_fits = (await pool.query(`SELECT to_jsonb(t)::text AS row
+        FROM ${table("analytics_v2_owner_fits")} t WHERE as_of_day=$1::date
+        ORDER BY to_jsonb(t)::text`, [day])).rows;
+      return result;
+    };
+    const prices = await Promise.all([DAY_1, DAY_2].map(day => specPriceRow(OWNER_A, day, 1)));
+    const band = day => ({ ownerDigest: OWNER_A, day, model: "model-a", effort: "high",
+      band: "under_one_minute", counters: { adjacencies: 1, reused_more_than_half: 1,
+        matched_or_exceeded: 1, unordered_ties: 0, excluded_insufficient_evidence: 0,
+        excluded_context_contracted: 0, sessions: 1 } });
+    const families = { ownerDayPrices: prices, cacheBands: [DAY_1, DAY_2].map(band),
+      ownerFits: [{ ownerDigest: OWNER_A, asOfDay: DAY_1, fits: [] }],
+      ownerModelDates: [DAY_1, DAY_2].map(day => ({ ownerDigest: OWNER_A, day, result: { status: "ready" } })) };
+    try {
+      await write({ ...families, dailyCandidates: [await candidate(DAY_1, 1, FIRST_RECORDING),
+        await candidate(DAY_2, 1, FIRST_RECORDING)] });
+      // Current publication archives matching prices automatically. In the
+      // isolated fixture also simulate a legacy version with no archive.
+      if (!archived) {
+        await client.query("BEGIN");
+        try {
+          await client.query("SELECT set_config('tibotattle.analytics_v2_offline_purge',$1,true)", [OWNER_A]);
+          const removed = await client.query(`DELETE FROM ${table("analytics_v2_contribution_price_inputs")}
+            WHERE owner_digest=$1 AND day=$2::date`, [OWNER_A, DAY_1]);
+          assert.equal(removed.rowCount, 1);
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        }
+      }
+      const event = (await pool.query(`INSERT INTO ${table("catalog_pin_events")}(mode,version,reason)
+        VALUES ('latest_verified',NULL,'advance') RETURNING event_no::text`)).rows[0].event_no;
+      await pool.query(`INSERT INTO ${table("catalog_recompute_days")}(event_no,day)
+        VALUES ($1,$2),($1,$3)`, [event, DAY_1, DAY_2]);
+      const before = await analyticsSnapshot(pool, schema), head = await dayRows(DAY_1);
+      assert.equal(head.analytics_v2_daily_owner_sets.length, 1);
+      assert.equal(head.analytics_v2_daily_contributions.length, 1);
+      for (const [name, rows] of Object.entries(head)) {
+        if (!archived && name === "analytics_v2_contribution_price_inputs") assert.equal(rows.length, 0);
+        else assert.ok(rows.length > 0, `fixture must populate ${name}`);
+      }
+      const candidates = [await candidate(DAY_1, 2, null), await candidate(DAY_2, 2, null)];
+      const deferred = { catalogRecomputeDays: { eventNo: event, days: [] }, catalogReplayBudgetBlockedDay: DAY_1 };
+      for (const bad of [
+        { ...deferred, catalogReplayBudgetBlockedDay: "2026-02-30" },
+        { ...deferred, catalogRecomputeDays: { eventNo: event, days: [DAY_1] } },
+        { ...deferred, catalogReplaySourceSha256: "0".repeat(64) },
+        { catalogReplayBudgetBlockedDay: DAY_1 },
+        { ...deferred, catalogReplayBudgetBlockedDay: DAY_2 },
+        { ...deferred, catalogRecomputeDays: { eventNo: "999", days: [] } },
+      ]) {
+        await assert.rejects(write({ ...families, dailyCandidates: candidates }, bad), (error) =>
+          ["ANALYTICS_V2_RUN_INVALID", "ANALYTICS_V2_CATALOG_PIN_MOVED"].includes(error.code));
+        assert.deepEqual(await analyticsSnapshot(pool, schema), before, "refusal rolls back all writes");
+      }
+      // The base fixture has a published member, but no current eligible
+      // occurrence for it. A matching read digest alone cannot prove a
+      // computed contribution for this owner.
+      const first = memberMismatch ? {
+        catalogRecomputeDays: { eventNo: event, days: [DAY_1] },
+        catalogReplaySourceSha256: await store.readAnalyticsV2CatalogReplaySource(client, {
+          schema, nowMs: Date.parse(NOW_1), days: [DAY_1],
+        }),
+      } : deferred;
+      const result = await write({ ...families, dailyCandidates: candidates,
+        ownerFits: [{ ownerDigest: OWNER_A, asOfDay: archived ? DAY_2 : DAY_1, fits: [{ updated: true }] }],
+      }, first);
+      assert.deepEqual(result.publication.blocked, [DAY_1]);
+      assert.deepEqual(await dayRows(DAY_1), head, "all retained evidence for the deferred day stays byte-identical");
+      assert.equal(result.ownerDays, 1);
+      assert.equal(result.prices.ownerDays, 1);
+      assert.equal((await publishedRows(pool, schema)).get(DAY_2).revision, 2, "other days can publish");
+      assert.deepEqual((await pool.query(`SELECT day::text FROM ${table("catalog_recompute_attempts")}`)).rows,
+        [{ day: DAY_1 }]);
+      assert.equal(await count(pool, schema, "catalog_recompute_completions"), 0);
+      assert.equal(await count(pool, schema, "catalog_recompute_equivalences"), 0);
+      assert.deepEqual(await replay.readAnalyticsV2CatalogRecomputeDays(client, { schema, eventNo: event, limit: 1 }), [DAY_2]);
+      // The next attempt rotates to DAY_2. DAY_1 remains pending and is
+      // also present in the ordinary output, so neither day may be rewritten.
+      const retainedFirst = await dayRows(DAY_1), retainedSecond = await dayRows(DAY_2);
+      const nextCandidates = [await candidate(DAY_1, 3, null), await candidate(DAY_2, 3, null)];
+      const next = await write({ ...families, dailyCandidates: nextCandidates }, {
+        catalogRecomputeDays: { eventNo: event, days: [] }, catalogReplayBudgetBlockedDay: DAY_2,
+      });
+      assert.equal(next.ownerDays, 0);
+      assert.equal(next.prices.ownerDays, 0);
+      assert.deepEqual(next.publication.blocked, [DAY_1, DAY_2]);
+      assert.deepEqual(await dayRows(DAY_1), retainedFirst, "previously deferred day remains frozen");
+      assert.deepEqual(await dayRows(DAY_2), retainedSecond, "newly deferred day remains frozen");
+      assert.deepEqual((await pool.query(`SELECT day::text FROM ${table("catalog_recompute_attempts")} ORDER BY day`)).rows,
+        [{ day: DAY_1 }, { day: DAY_2 }]);
+      assert.equal(await count(pool, schema, "catalog_recompute_completions"), 0);
+      assert.equal(await count(pool, schema, "catalog_recompute_equivalences"), 0);
+      assert.deepEqual(await replay.readAnalyticsV2CatalogRecomputeDays(client, { schema, eventNo: event, limit: 2 }),
+        [DAY_1, DAY_2]);
+      const after = await analyticsSnapshot(pool, schema);
+      await assert.rejects(write({ ...families, dailyCandidates: candidates }, {
+        ...deferred, catalogReplayBudgetBlockedDay: DAY_2,
+      }), { code: "ANALYTICS_V2_CATALOG_PIN_MOVED" });
+      assert.deepEqual(await analyticsSnapshot(pool, schema), after, "a repeated stale head cannot add an attempt");
+      await assert.rejects(write({ ...families, dailyCandidates: candidates }, {
+        catalogRecomputeDays: { eventNo: event, days: [DAY_2] },
+      }), { code: "ANALYTICS_V2_RUN_INVALID" });
+      await pool.query(`INSERT INTO ${table("catalog_pin_events")}(mode,version,reason)
+        VALUES ('latest_verified',NULL,'advance')`);
+      await assert.rejects(write({ ...families, dailyCandidates: candidates }, {
+        catalogRecomputeDays: { eventNo: event, days: [] }, catalogReplayBudgetBlockedDay: DAY_1,
+      }), { code: "ANALYTICS_V2_CATALOG_PIN_MOVED" });
+      assert.deepEqual(await analyticsSnapshot(pool, schema), after, "a moved pin rolls back the entire run");
+    } finally { client.release(); }
+  });
+});

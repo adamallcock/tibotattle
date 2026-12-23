@@ -1,5 +1,7 @@
 /** Genuine PostgreSQL saved-cohort repricing regression tests. Synthetic only. */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import pg from "pg";
+import { catalogTestKey, signedEnvelope } from "../../../test/helpers/catalog-manifest-fixtures.js";
 import { createServer } from "vite";
 import config from "../vitest.analytics-v2.config.mjs";
 import { applyPostgresMigrations, readPostgresMigrations } from "../cloud-run/postgres-migrations.mjs";
@@ -226,11 +229,11 @@ async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, cha
 async function expectCode(promise, code) { await assert.rejects(promise, (error) => error?.code === code); }
 
 /** Exercise the real refresh replacement stage in its caller-owned transaction. */
-async function replaceDerived(schema, { computedOwners = [owner(1)], fromDay = DAY, afterReplace } = {}) {
+async function replaceDerived(schema, { computedOwners = [owner(1)], fromDay = DAY, retainedDays = new Set(), afterReplace } = {}) {
   return transaction(async (client) => {
     await derivedStore.writeAnalyticsV2DerivedFamilies(client, `"${schema}"`,
       { ownerDays: [], cacheBands: [], ownerFits: [], ownerModelDates: [] }, computedOwners,
-      { ownerDayFromDay: fromDay, cacheBandsFromDay: fromDay }, randomUUID(), old);
+      { ownerDayFromDay: fromDay, cacheBandsFromDay: fromDay }, randomUUID(), old, retainedDays);
     await afterReplace?.(client);
   });
 }
@@ -263,6 +266,24 @@ test("PG: refresh replacement preserves exact historical inputs before the mutab
     assert.deepEqual(receipt.counts, { planned: 1, changed: 1, equivalent: 0, unchanged: 0, refused: 0, contributionVersions: 1 });
     assert.equal(domain.analyticsV2RepriceNonSpend((await headRow(schema)).payload),
       domain.analyticsV2RepriceNonSpend(originalHead.payload));
+  });
+});
+
+test("PG: a deferred day keeps mutable inputs while the adjacent replacement archives its own version", { skip: SKIP }, async () => {
+  await withSchema(async (schema) => {
+    await infrastructure(schema);
+    await seedDay(schema, { owners: [1] });
+    await seedDay(schema, { day: NEXT_DAY, owners: [1] });
+    const first = await expectedArchive(schema, DAY);
+    const next = await expectedArchive(schema, NEXT_DAY);
+    assert.equal(first.length, 1);
+    assert.equal(next.length, 1);
+    await replaceDerived(schema, { retainedDays: new Set([DAY]) });
+    assert.deepEqual(await archives(schema), next);
+    assert.deepEqual(await expectedArchive(schema, DAY), first);
+    assert.deepEqual(await expectedArchive(schema, NEXT_DAY), []);
+    await replaceDerived(schema);
+    assert.deepEqual(await archives(schema), [...first, ...next]);
   });
 });
 
@@ -993,5 +1014,87 @@ test("PG: saved-input repricing refuses a pending catalog source replay", { skip
       VALUES ('pinned',3,'advance') RETURNING event_no::text`)).rows[0].event_no;
     await pool.query(`INSERT INTO ${q(schema,"catalog_recompute_days")} VALUES ($1,$2::date)`,[event,DAY]);
     await expectCode(plan(schema),"ANALYTICS_V2_REPRICE_PLAN_CHANGED");
+  });
+});
+
+test("PG: signed catalog forward kernel skips an unused identity and rejects both older writers", { skip: SKIP }, async () => {
+  // Binding is process-wide and cannot be reset. Run this case in its own
+  // process so the remaining tests can use the compiled catalog.
+  if (process.env.TIBOTATTLE_TEST_FORWARD_KERNEL_CHILD !== "1") {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
+      "--test-name-pattern=PG: signed catalog forward kernel", fileURLToPath(import.meta.url)], {
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, TIBOTATTLE_TEST_FORWARD_KERNEL_CHILD: "1" }, maxBuffer: 1024 * 1024,
+    });
+    assert.match(stdout, /# pass 1/u);
+    assert.match(stdout, /# skipped 0/u);
+    return;
+  }
+  await withSchema(async (schema) => {
+    const registry = store.analyticsV2KernelRegistry();
+    const previous = store.analyticsV2BaselineRunStamp(registry[36]);
+    const current = store.analyticsV2RunStamp(registry.at(-1), { manifestVersion: 3 });
+    assert.equal(previous.kernel.kernelId, 37);
+    assert.ok(current.kernel.kernelId >= 39);
+    const key = catalogTestKey("catalog-test-forward-kernel-transition");
+    const catalogStore = await vite.ssrLoadModule("/src/postgres-catalog-store.ts");
+    const catalogReader = await vite.ssrLoadModule("/src/catalog-store-read.ts");
+    const bindingRequest = await vite.ssrLoadModule("/src/analytics-v2/catalog-binding-request.ts");
+    const binder = await vite.ssrLoadModule("/src/analytics-v2/catalog-binding.ts");
+    for (const version of [1, 2, 3]) {
+      const payload = await readFile(resolve(ROOT, `../../config/catalog/published/manifest-000${version}.payload.json`), "utf8");
+      const loaded = await catalogStore.loadCatalogManifest({ pool, schema,
+        envelopeText: signedEnvelope(JSON.parse(payload), key), trustedKeys: [key.trust] });
+      assert.equal(loaded.status, "loaded");
+    }
+    const client = await pool.connect();
+    const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+    try {
+      await catalogStore.setCatalogPin({ client, schema, mode: "pinned", version: 3, reason: "staging" });
+      const selection = await catalogReader.readCatalogSelection({ client, schema, trustedKeys: [key.trust], nowMs });
+      assert.equal(selection.manifestVersion, 3);
+      await binder.bindAnalyticsV2Catalog(await bindingRequest.prepareAnalyticsV2CatalogBinding(selection, { process: "refresh" }));
+      binder.analyticsV2CatalogPriceRegistryExports();
+      binder.analyticsV2CatalogModelCatalogExports();
+      const catalogGuard = bindingRequest.analyticsV2CatalogGuardForSelection(selection, { stampFacts: binder.analyticsV2CatalogStampFacts });
+      assert.equal(catalogGuard.manifestDigest, selection.manifestDigest);
+      await transaction(async (tx) => {
+        await runStore.registerAnalyticsV2RunKernel(tx, `"${schema}"`, previous, RELEASED);
+        await insert(tx, schema, "analytics_v2_runs", { run_id: randomUUID(), started_at: RELEASED, finished_at: RELEASED,
+          mode: "full", state: "complete", owners: 0, owner_days: 0, refusals: "[]",
+          publication: JSON.stringify({ published: [], unchanged: [], blocked: [] }), timings: "{}",
+          kernel_id: 37, manifest_version: 1, compatibility_sha256: hash("synthetic-compatibility"),
+          exclusions_sha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
+      });
+      const outputs = { contractVersion: (await vite.ssrLoadModule("/src/analytics-v2/contract.ts")).ANALYTICS_V2_CONTRACT_VERSION,
+        mode: "full", nowMs, today: "2026-12-22", revisionSeed: 0, owners: [], ownerDays: [], ownerDayPrices: [],
+        cacheBands: [], ownerFits: [], ownerModelDates: [], dailyCandidates: [], blockedDays: [],
+        ownerSets: { contributionRetainedEvidenceAbsent: 0, savedMembersFolded: 0,
+          memberContributionUnavailableDays: [], memberLinkUnavailableDays: [] },
+        preview: null, refusals: [], journal: { lastSequence: null }, timings: {} };
+      const write = (stamp, guard) => store.writeRunOutputs(client, outputs, { schema, runId: randomUUID(),
+        startedAtMs: nowMs, expectedCursor: null, horizon: { ownerDayFromDay: "2026-01-01", cacheBandsFromDay: "2026-01-01" },
+        stamp, catalogGuard: guard, exclusionsSha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
+      const receipt = await write(current, catalogGuard);
+      assert.equal(receipt.state, "complete");
+      assert.deepEqual((await pool.query(`SELECT kernel_id,manifest_version FROM ${q(schema, "analytics_v2_runs")} ORDER BY kernel_id`)).rows,
+        [{ kernel_id: 37, manifest_version: 1 }, { kernel_id: current.kernel.kernelId, manifest_version: 3 }]);
+      const before = await snapshot(schema);
+      await expectCode(write(previous, undefined), "ANALYTICS_V2_KERNEL_REGRESSION");
+      const previousPlan = await reprice.planAnalyticsV2Reprice(pool, { ...options(schema), stamp: previous });
+      let checkedNewest;
+      const observedPool = { connect: async () => {
+        const tx = await pool.connect();
+        return { release: () => tx.release(), query: async (...args) => {
+          const result = await tx.query(...args);
+          if (String(args[0]).includes("completed_kernel_runs")) checkedNewest = result.rows[0]?.newest;
+          return result;
+        } };
+      } };
+      // The reprice boundary translates the shared regression error into WRITE_FAILED.
+      await expectCode(reprice.executeAnalyticsV2Reprice(observedPool, { ...options(schema), stamp: previous,
+        runId: randomUUID(), expectedPlanSha256: previousPlan.planSha256, nowMs }), "ANALYTICS_V2_REPRICE_WRITE_FAILED");
+      assert.equal(checkedNewest, current.kernel.kernelId);
+      assert.deepEqual(await snapshot(schema), before);
+    } finally { client.release(); }
   });
 });

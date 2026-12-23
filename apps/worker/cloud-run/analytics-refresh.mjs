@@ -1752,17 +1752,43 @@ export async function runAnalyticsRefresh({
             || days.some((day) => typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(day))) {
           fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
         }
-        catalogRecomputeDays = Object.freeze({ eventNo, days: Object.freeze([...days].sort()) });
+        // Keep the queue's fairness order until the proof selects a prefix.
+        catalogRecomputeDays = Object.freeze({ eventNo, days: Object.freeze([...days]) });
       }
       // Capture exact retained evidence in the same snapshot as computation.
       // The write transaction locks the sources and rechecks this identity.
       let catalogReplaySourceSha256;
+      let catalogReplayBudgetBlockedDay;
       if (catalogRecomputeDays?.days.length) {
         if (typeof store.readAnalyticsV2CatalogReplaySource !== "function") fail("ANALYTICS_V2_REFRESH_PIPELINE_UNAVAILABLE");
-        catalogReplaySourceSha256 = await store.readAnalyticsV2CatalogReplaySource(client, {
-          schema: parsed.schema, nowMs, days: catalogRecomputeDays.days,
-        });
-        if (typeof catalogReplaySourceSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(catalogReplaySourceSha256)) {
+        // Retry only an explicitly identified elapsed read budget. The same
+        // repeatable-read snapshot is used throughout. Keep a prefix of the
+        // fair queue so a retry cannot skip a date in its middle.
+        const fairDays = catalogRecomputeDays.days;
+        let count = fairDays.length;
+        while (true) {
+          const days = Object.freeze(fairDays.slice(0, count).sort());
+          try {
+            catalogReplaySourceSha256 = await store.readAnalyticsV2CatalogReplaySource(client, {
+              schema: parsed.schema, nowMs, days,
+            });
+            catalogRecomputeDays = Object.freeze({ eventNo, days });
+            break;
+          } catch (error) {
+            if (error?.code !== "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET"
+                || error?.sqlState !== undefined) throw error;
+            if (count === 1) {
+              // The write guard verifies the queue head and records an attempt
+              // without admitting this unproven day to publication.
+              catalogReplayBudgetBlockedDay = fairDays[0];
+              catalogRecomputeDays = Object.freeze({ eventNo, days: Object.freeze([]) });
+              break;
+            }
+            count = Math.max(1, Math.floor(count / 2));
+          }
+        }
+        if (catalogReplayBudgetBlockedDay === undefined
+            && (typeof catalogReplaySourceSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(catalogReplaySourceSha256))) {
           fail("ANALYTICS_V2_REFRESH_OUTPUTS_INCONSISTENT");
         }
       }
@@ -1878,6 +1904,7 @@ export async function runAnalyticsRefresh({
         catalogGuard,
         ...(catalogRecomputeDays === null ? {} : { catalogRecomputeDays }),
         ...(catalogReplaySourceSha256 === undefined ? {} : { catalogReplaySourceSha256 }),
+        ...(catalogReplayBudgetBlockedDay === undefined ? {} : { catalogReplayBudgetBlockedDay }),
         // N-EXCL: the exclusions this run applied (the store refuses a run without them).
         exclusionsSha256: outputs.exclusionsSha256,
         priceTransitions,

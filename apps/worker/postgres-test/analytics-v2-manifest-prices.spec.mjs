@@ -118,3 +118,42 @@ test("completion removes only the published day and rollback restores the queue"
     client.release();
   }
 });
+
+test("replay selects a contiguous fair prefix and uses earlier usage only to size the first proof", { skip }, async () => {
+  const client = await pool.connect();
+  // Keep the sizing fixtures independent of the immutable publication triggers.
+  const local = "replay_hint_" + randomBytes(8).toString("hex");
+  const ns = '"' + local + '"';
+  try {
+    await client.query("BEGIN");
+    await client.query(`CREATE SCHEMA ${ns};
+      CREATE TABLE ${ns}.catalog_recompute_days(event_no bigint, day date);
+      CREATE TABLE ${ns}.catalog_recompute_attempts(event_no bigint, day date, attempted_at timestamptz);
+      CREATE TABLE ${ns}.catalog_recompute_completions(event_no bigint, day date);
+      CREATE TABLE ${ns}.analytics_v2_published_daily(day date PRIMARY KEY, payload jsonb);
+      INSERT INTO ${ns}.catalog_recompute_days VALUES
+        (1,'2026-02-01'),(1,'2026-02-02'),(1,'2026-02-03'),(1,'2026-04-01');`);
+    const select = () => queue.readAnalyticsV2CatalogRecomputeDays(client, { schema: local, eventNo: "1", limit: 64 });
+    const counts = async (a, b, c) => {
+      await client.query(`INSERT INTO ${ns}.analytics_v2_published_daily
+        SELECT '2026-01-31'::date + i::integer, jsonb_build_object('totals',jsonb_build_object('usageEvents',n))
+        FROM unnest($1::integer[]) WITH ORDINALITY t(n,i)
+        ON CONFLICT (day) DO UPDATE SET payload=EXCLUDED.payload`, [[a, b, c]]);
+    };
+    const [one, two, three] = ["2026-02-01", "2026-02-02", "2026-02-03"];
+    assert.deepEqual(await select(), [one, two, three], "unknown counts cannot drop an unproven date or span a gap");
+    await counts(20_000, 20_000, 1);
+    assert.deepEqual(await select(), [one, two]);
+    await counts(217_720, 1, 2);
+    assert.deepEqual(await select(), [one], "an oversized day still needs its own exact proof");
+    await client.query(`INSERT INTO ${ns}.catalog_recompute_attempts VALUES (1,'2026-02-01',now())`);
+    assert.deepEqual(await select(), [two, three], "a blocked day rotates behind unattempted work");
+    await client.query(`INSERT INTO ${ns}.catalog_recompute_completions VALUES (1,'2026-02-02'),(1,'2026-02-03')`);
+    assert.deepEqual(await select(), ["2026-04-01"], "the earlier blocked date cannot drag a gap into replay");
+    await client.query(`INSERT INTO ${ns}.catalog_recompute_completions VALUES (1,'2026-04-01')`);
+    assert.deepEqual(await select(), [one]);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+});

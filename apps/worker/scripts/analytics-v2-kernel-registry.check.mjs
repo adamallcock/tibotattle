@@ -162,6 +162,10 @@ const REGISTRY_PINS = Object.freeze([
   "27e38db2b6d8c116c3646091e1ebbf9a1cd5900dea7fb0779a9f51ae01d4ea00",
   // Kernel 37: signed catalog binding on the hosted performance source line.
   "27ad615a31692ba2d0ab7bc1aacf2588abca77c42c5b16c6095c053c3fc275e1",
+  // Kernel 38: signed catalog selection and replay with the Rust refresh and occurrence joins.
+  "50ce6df78bb9122fa5f719bc9d17d5ddccaed4f1840e907db68822e1df0f6b53",
+  // Kernel 39: retain verified pricing inputs on deferred replay days on the hosted line.
+  "70c4ffe82305c918ac4032619559c084dfd314267477c33888e16f19b6dec5fc",
 ]);
 const ENTRY_KEYS = ["computeClosureSha256", "kernelId", "methodVersion", "priceRegistrySha256", "priceRegistryVersion",
   "productionCommit", "vendorManifestSha256"];
