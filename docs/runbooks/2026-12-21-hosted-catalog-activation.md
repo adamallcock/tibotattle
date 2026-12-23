@@ -7,16 +7,20 @@ status: current
 
 # Hosted catalog review, activation and recovery
 
-This procedure describes the source candidate. Deployment, database changes,
-owner signing and changes to production data each need separate authorization.
+Use this procedure to update the hosted catalog. Start with the
+[release and service revisions](../current-status.md#where-to-start-after-this-release)
+and confirm the live state before planning a change. Deployment, database
+changes, owner signing and changes to production data each need separate
+authorization.
 The examples use the reviewed job launcher. Never attach a test clock,
 a test key, synthetic rows or a local database override to a hosted job.
 
 ## Choose the correct source
 
-The desktop, API and website have separate release histories. Check current
-origin health, the deployed edge revision, migration receipts and job image
-digests before planning any change. Match them to the reviewed sources.
+The desktop, API and website have separate release histories. Match origin
+health, the deployed edge revision, migration receipts and job image digests
+to the reviewed sources. The table records the original integration bases.
+Start new work from the verified heads for each surface.
 
 | Surface | Integration base | What to check before the first update |
 | --- | --- | --- |

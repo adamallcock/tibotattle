@@ -31,11 +31,13 @@ Electron 0.1.33 and native 0.1.18. Windows automatic replacement and
 physical Linux desktop updates remain unqualified.
 [Installed update evidence](./receipts/2026-12-23-v0-1-34-release-publication.md#installed-mac-updates)
 
-The production API selected signed catalog v3. The first replay verified
-64 of 456 queued dates. Recalculation continues separately from desktop
-updates. Estimates still using earlier prices are labelled. May 23, 2026
-remains withheld.
-[Hosted replay and remaining work](./receipts/2026-12-23-v0-1-34-release-publication.md#signed-catalog-and-hosted-replay)
+The production API selected signed catalog v3. At 16:15 UTC on
+December 23, the hosted replay had completed 75 of 456 dates. The daily
+job continues with 381 dates pending. Usage totals, estimated amounts and
+coverage matched the pre-activation baseline. All 12 performance views
+used v3. Estimates still using earlier prices are labelled. May 23, 2026
+remained withheld.
+[Hosted replay and remaining work](./receipts/2026-12-23-v0-1-34-release-publication.md#production-verification-after-the-replay-repair)
 
 ### Where to start after this release
 

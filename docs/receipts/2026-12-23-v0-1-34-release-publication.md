@@ -9,7 +9,8 @@ status: verified
 
 This December 23, 2026 UTC snapshot covers the desktop release, updater
 channels, website and initial signed catalog activation. It records the
-first production replay batch separately from release availability.
+completed replay batches and outstanding work separately from release
+availability.
 [Release notes](../../release-notes/0.1.34.md) ·
 [Platform qualification](../reference/platform-support.md#0134-artifact-qualification)
 
@@ -238,6 +239,56 @@ The allowance preview covered 66 dates.
 The daily refresh schedule resumed at its previous 03:00 UTC setting.
 The first full refresh on the repaired service started at 10:50 UTC
 with the same four workers and no configuration overrides.
+
+### Production verification after the replay repair
+
+The full refresh finished at 16:15:52 UTC after 5 hours 25 minutes.
+It completed November 21 through December 1, 2025. All 11 days received
+the signed catalog label. None needed a new daily revision. The original
+64 completions remained valid. The aggregate database check, signed
+operator status and independent public reads agreed.
+
+| Check on December 23 | Verified result |
+| --- | --- |
+| Signed selection | v3, event 1, kernel 39, 226 price cards |
+| Replay | 75 of 456 dates complete, 381 pending, no attempted dates still pending |
+| Public history | 412 numeric estimates and 44 unavailable, with no dates added or lost |
+| Compared with the pre-activation baseline | Unchanged usage totals, amounts and coverage on all 456 dates |
+| Performance | All 12 published views used v3 |
+| Allowance preview | 65 dates from October 15 through December 18, 2026 |
+
+The 70-day preview window advanced by one day. October 14 left the
+preview and remained in daily history. The cached client showed the
+same 65 dates as the live response. May 23, 2026 remained the only
+withheld date in this run. The nine refusals had the same breakdown
+as before the repair. The evidence does not identify which refusal
+explains that date.
+
+The registry check confirmed that the new full run used kernel 39
+and v3. The saved-input repricing ledger was unchanged. The temporary
+verification job was removed. A final check matched the 20 release
+asset digests, all six updater feeds, the Homebrew cask and the public
+website, including the social previews.
+
+### Remaining replay work
+
+Count completions from the operator status. Ninety public dates carried
+the active price registry, including 15 that already had that identity
+before activation. The ledger established completion for 75 dates.
+
+Applying the [batch selector](https://github.com/adamallcock/tibotattle/blob/8a6f2b972bd3d203a91629b3ad570c38635ba550/apps/worker/src/analytics-v2/catalog-recompute-store.ts)
+to the remaining public usage counts gave **151 batches**, including
+96 single-day batches. Sixty-two dates individually exceeded the
+40,000-event planning threshold. This estimate assumes an unchanged
+calendar, no smaller retries and no deferrals. The selector initially
+suggested 22 dates for the run above and only 11 completed. With one
+scheduled run per day, allow months for the backlog and check progress
+after each run. Individual dates can still exceed the source check limit.
+
+Keep the signed selection in place. Before another price promotion or
+saved-input repricing, verify zero pending dates and a successful full
+refresh. Check the original inputs separately before attempting any
+recovery of missing model names.
 
 [Catalog publication](../runbooks/2026-12-20-catalog-publication.md) ·
 [Hosted activation and recovery](../runbooks/2026-12-21-hosted-catalog-activation.md)
