@@ -85,7 +85,8 @@ import {
 import { writeAnalyticsV2OwnerSets } from "./store-owner-sets";
 import { readAnalyticsV2CatalogReplayMemberChanges } from "./catalog-replay-members";
 import { writeAnalyticsV2Preview, writeAnalyticsV2PublishedDaily } from "./store-publication";
-import { recordAnalyticsV2CatalogRecompute, type AnalyticsV2CatalogReplayEquivalence } from "./catalog-recompute-store";
+import { readAnalyticsV2CatalogRecomputeDays, readPendingCatalogAttempts,
+  recordAnalyticsV2CatalogRecompute, type AnalyticsV2CatalogReplayEquivalence } from "./catalog-recompute-store";
 import { readAnalyticsV2CatalogReplayProof } from "./catalog-replay-source";
 import { lockCatalogShadowSources } from "./catalog-shadow-state";
 export { readAnalyticsV2CatalogReplaySource } from "./catalog-replay-source";
@@ -98,9 +99,11 @@ export type { AnalyticsV2CatalogRecomputeDays, AnalyticsV2CatalogPublicDisclosur
 export { nextPublishedRevision } from "./store-publication";
 import {
   AnalyticsV2StoreError,
+  ANALYTICS_V2_OUTPUT_LIMITS,
   UUID,
   DECIMAL,
   advanceAnalyticsV2Cursor,
+  isAnalyticsV2Day,
   fail,
   insertAnalyticsV2RunRow,
   lockAnalyticsV2Run,
@@ -233,6 +236,20 @@ export async function writeRunOutputs(
     // identity (over their rows, before the derived rows are replaced).
     const identity = await assertAnalyticsV2WriteIdentity(client, schema, { stamp, guard: catalogGuard,
       nowMs: prepared.nowMs });
+    const budgetBlockedDay = options.catalogReplayBudgetBlockedDay;
+    if (budgetBlockedDay !== undefined) {
+      const request = options.catalogRecomputeDays;
+      if (!isAnalyticsV2Day(budgetBlockedDay) || budgetBlockedDay < "2000-01-01"
+          || request === undefined || !Array.isArray(request.days) || request.days.length !== 0
+          || Object.keys(request).sort().join(",") !== "days,eventNo"
+          || options.catalogReplaySourceSha256 !== undefined) {
+        fail("ANALYTICS_V2_RUN_INVALID", "catalogReplayBudgetBlockedDay");
+      }
+      // The identity guard holds the catalog pin locks through commit.
+      // A deferred day must still be the first pending day in the fair queue.
+      const first = await readAnalyticsV2CatalogRecomputeDays(client, { schema: options.schema, eventNo: request.eventNo, limit: 1 });
+      if (first[0] !== budgetBlockedDay) fail("ANALYTICS_V2_CATALOG_PIN_MOVED");
+    }
     let replayEvidenceOwners: ReadonlyMap<string, readonly string[]> = new Map();
     if (options.catalogRecomputeDays !== undefined && options.catalogRecomputeDays.days.length > 0) {
       if (typeof options.catalogReplaySourceSha256 !== "string"
@@ -255,14 +272,32 @@ export async function writeRunOutputs(
       identity, identityPrices.cardsSha256, runId, releasedAt);
     // Compare before mutable owner-day inputs are replaced. A public aggregate
     // can stay identical while individual owners' contributions or inputs change.
-    const replayMembers = options.catalogRecomputeDays === undefined
+    const replayMembers = options.catalogRecomputeDays === undefined || options.catalogRecomputeDays.days.length === 0
       ? { blockedDays: new Set<string>(), changedOwners: new Map<string, ReadonlySet<string>>() }
       : await readAnalyticsV2CatalogReplayMemberChanges(client, { schema: options.schema, days: options.catalogRecomputeDays.days,
         candidates: prepared.dailyCandidates, prices: outputs.ownerDayPrices, evidenceOwners: replayEvidenceOwners });
-    const replayCandidates = prepared.dailyCandidates.filter((candidate) => !replayMembers.blockedDays.has(candidate.day));
-    const retainedOwners = await writeAnalyticsV2DerivedFamilies(client, schema, outputs,
-      prepared.computedOwnerDigests, horizon, runId, stamp);
-    const basesRegistered = await writeAnalyticsV2OwnerDayPrices(client, schema, outputs.ownerDayPrices,
+    const heldDays = options.catalogRecomputeDays === undefined ? new Set<string>()
+      : await readPendingCatalogAttempts(client, options.schema, options.catalogRecomputeDays);
+    if (budgetBlockedDay !== undefined) heldDays.add(budgetBlockedDay);
+    // A stable source can still lack the member or price evidence needed
+    // to replace an owner's rows. Keep those dates intact on the first try.
+    for (const day of replayMembers.blockedDays) heldDays.add(day);
+    const replayCandidates = prepared.dailyCandidates.filter((candidate) => !heldDays.has(candidate.day));
+    const blocked = sortedDays([...prepared.blockedDays, ...heldDays]);
+    if (blocked.length > ANALYTICS_V2_OUTPUT_LIMITS.days) fail("ANALYTICS_V2_OUTPUTS_CAPACITY_EXCEEDED", "blockedDays");
+    // Keep the ordinary full-refresh path allocation-free. A deferred day
+    // may overlap the normal horizon even though it was removed from replay.
+    // Exclude it from every day-keyed replacement and the written counts.
+    const derived = heldDays.size === 0 ? outputs : {
+      ...outputs,
+      ownerDays: outputs.ownerDays.filter((row) => !heldDays.has(row.day)),
+      ownerDayPrices: outputs.ownerDayPrices.filter((row) => !heldDays.has(row.day)),
+      cacheBands: outputs.cacheBands.filter((row) => !heldDays.has(row.day)),
+      ownerModelDates: outputs.ownerModelDates.filter((row) => !heldDays.has(row.day)),
+    };
+    const retainedOwners = await writeAnalyticsV2DerivedFamilies(client, schema, derived,
+      prepared.computedOwnerDigests, horizon, runId, stamp, heldDays);
+    const basesRegistered = await writeAnalyticsV2OwnerDayPrices(client, schema, derived.ownerDayPrices,
       identityPrices.refs, runId, stamp);
     const { published, unchanged, stampOnlyKept, revisions, priorRevisions } = await writeAnalyticsV2PublishedDaily(client,
       schema, { ...prepared, dailyCandidates: replayCandidates }, runId, releasedAt, stamp,
@@ -276,7 +311,7 @@ export async function writeRunOutputs(
       published: sortedDays(published),
       unchanged: sortedDays(unchanged),
       stampOnlyKept: stampOnlyKept.length,
-      blocked: sortedDays([...prepared.blockedDays, ...replayMembers.blockedDays]),
+      blocked,
       ownerSets,
     };
     const clockMs = wallClock();
@@ -297,7 +332,7 @@ export async function writeRunOutputs(
       : { ...timings, resources: prepared.resources.configuration, owners: prepared.resources.owners,
         account: prepared.resources.account };
     await insertAnalyticsV2RunRow(client, schema, { runId, startedAtMs: options.startedAtMs, finishedAtMs,
-      mode: prepared.mode, owners: ownerDigests.length, ownerDays: outputs.ownerDays.length,
+      mode: prepared.mode, owners: ownerDigests.length, ownerDays: derived.ownerDays.length,
       refusals: prepared.refusals, publication, timings: recorded, stamp, compatibilitySha256,
       exclusionsSha256: options.exclusionsSha256 });
     if (options.catalogRecomputeDays !== undefined) {
@@ -335,7 +370,9 @@ export async function writeRunOutputs(
         }
       };
       await prove(unchanged.filter((day) => requested.has(day)).sort());
-      await recordAnalyticsV2CatalogRecompute(client, options.schema, options.catalogRecomputeDays, runId, completed, proofs);
+      const attempted = budgetBlockedDay === undefined ? options.catalogRecomputeDays
+        : { eventNo: options.catalogRecomputeDays.eventNo, days: [budgetBlockedDay] };
+      await recordAnalyticsV2CatalogRecompute(client, options.schema, attempted, runId, completed, proofs);
     }
     await client.query("COMMIT");
     transactionStarted = false;
@@ -344,14 +381,14 @@ export async function writeRunOutputs(
       state: "complete",
       mode: prepared.mode,
       owners: ownerDigests.length,
-      ownerDays: outputs.ownerDays.length,
+      ownerDays: derived.ownerDays.length,
       retainedOwners,
       refusals: prepared.refusals.length,
       publication,
       cursor,
       timings,
       prices: Object.freeze({ kernelCards: priceCards.cards.length, cardsRegistered: identityPrices.cardsRegistered,
-        basesRegistered, ownerDays: outputs.ownerDayPrices.length, manifestCards: identityPrices.manifestCards,
+        basesRegistered, ownerDays: derived.ownerDayPrices.length, manifestCards: identityPrices.manifestCards,
         transitions }),
     });
   } catch (error) {

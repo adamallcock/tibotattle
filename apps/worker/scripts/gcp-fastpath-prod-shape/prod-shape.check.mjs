@@ -435,15 +435,17 @@ test("the production-tier script's signal handling tears down at once and leaves
         })]);
         assert.ok(Date.now() - signalled < 5_000, `${signal}: the shell exited at once`);
         assert.equal(code, script === captureCompletionFailureHarness ? 1 : signal === null ? 0 : 130, signal);
-        assert.match(output, script === captureCompletionFailureHarness ? /^MEAS_LOCAL_PROCESS_CAPTURE_FAILED\nMEAS_LOCAL_PROCESS_CLEANUP_FAILED\nteardown \d+\.\d\n$/u
-          : captureFailed ? /^MEAS_LOCAL_PROCESS_CAPTURE_FAILED\nteardown \d+\.\d\n$/u
-          : signal === null ? /^finished\nteardown \d+\.\d\n$/u : /^teardown \d+\.\d\n$/u,
-          `${signal}: teardown ran with the expected step outcome`);
+        // The exit event can precede the last stdout or stderr chunk. Check
+        // the complete transcript only after both pipes close within the same bound.
         await Promise.race([closed, new Promise((_, reject) => {
           const timer = setTimeout(() => reject(new Error("owned descendants retained output pipes")), 5_000);
           timer.unref();
         })]);
         assert.ok(Date.now() - signalled < 5_000, "exit and held output pipes close within the existing teardown bound");
+        assert.match(output, script === captureCompletionFailureHarness ? /^MEAS_LOCAL_PROCESS_CAPTURE_FAILED\nMEAS_LOCAL_PROCESS_CLEANUP_FAILED\nteardown \d+\.\d\n$/u
+          : captureFailed ? /^MEAS_LOCAL_PROCESS_CAPTURE_FAILED\nteardown \d+\.\d\n$/u
+          : signal === null ? /^finished\nteardown \d+\.\d\n$/u : /^teardown \d+\.\d\n$/u,
+          `${signal}: teardown ran with the expected step outcome`);
         await new Promise((wake) => setTimeout(wake, 300));
         assert.deepEqual(ownedPids().filter(running), [], `${signal} ${script === racingHarness ? "racing sampler" : script === sampledHarness ? "active sampler" : "step"}: no orphaned exact-owned step or sampler`);
         assert.equal(running(unrelated.pid), true, "cleanup preserves an unrelated process group");
