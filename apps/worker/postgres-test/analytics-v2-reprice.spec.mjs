@@ -20,7 +20,11 @@ import { dayMs, syntheticOwner, usage } from "../analytics-v2-test/fixtures/synt
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ENDPOINT = await postgresTestEndpoint();
 const SKIP = ENDPOINT === null ? "set the reviewed local PG_TEST_HOST/socket and PG_TEST_PORT" : false;
-const BUNDLED = JSON.parse(await readFile(join(ROOT, "src/analytics-v2/kernel-registry.json"), "utf8")).kernels.at(-1);
+const REGISTRY = JSON.parse(await readFile(join(ROOT, "src/analytics-v2/kernel-registry.json"), "utf8")).kernels;
+const BUNDLED = REGISTRY.at(-1);
+// The continuity child emulates the admitted 39 build even on a later registry.
+const CONTINUITY_CHILD = process.env.TIBOTATTLE_TEST_REGISTRY_CONTINUITY_CHILD === "1";
+const TEST_BUNDLED = CONTINUITY_CHILD ? REGISTRY[38] : BUNDLED;
 const DAY = "2026-09-20", NEXT_DAY = "2026-09-21";
 const NOW = "2026-10-09T12:00:00.000Z", RELEASED = "2026-09-22T03:00:00.000Z";
 const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -31,8 +35,12 @@ before(async () => {
   vite = await createServer({ root: ROOT, configFile: false, plugins: config.plugins,
     resolve: config.resolve, server: { middlewareMode: true, hmr: false, watch: null }, appType: "custom",
     logLevel: "silent", define: {
-      __ANALYTICS_V2_COMPUTE_CLOSURE_SHA256__: JSON.stringify(BUNDLED.computeClosureSha256),
-      __ANALYTICS_V2_VENDOR_MANIFEST_SHA256__: JSON.stringify(BUNDLED.vendorManifestSha256),
+      __ANALYTICS_V2_COMPUTE_CLOSURE_SHA256__: JSON.stringify(TEST_BUNDLED.computeClosureSha256),
+      __ANALYTICS_V2_VENDOR_MANIFEST_SHA256__: JSON.stringify(TEST_BUNDLED.vendorManifestSha256),
+      ...(CONTINUITY_CHILD ? {
+        __ANALYTICS_V2_PRICER_SHA256__: JSON.stringify("8d70421ce11f15f5464c97c4cb46ac8890f2634f65323d20ecbd45ea30f7eb6f"),
+        __ANALYTICS_V2_PRICING_METHOD_VERSION__: JSON.stringify("server-api-price-equivalent-v0.6"),
+      } : {}),
     } });
   const load = (path) => vite.ssrLoadModule(path);
   store = await load("/src/analytics-v2/store.ts");
@@ -150,17 +158,22 @@ async function infrastructure(schema) {
     await insert(client, schema, "analytics_v2_preview", { id: 1, preview: JSON.stringify({ synthetic: "sentinel" }),
       computed_at: RELEASED, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: 1 });
   });
+  await openSyntheticPublication(schema);
+}
+async function openSyntheticPublication(schema) {
   await pool.query(`UPDATE ${q(schema, "collection_controls")} SET revision=revision+1, control_state='operational',
     enrollment_enabled=true,upload_registration_enabled=true,processing_enabled=true,publication_enabled=true,
     reason_code='maintenance',updated_at=clock_timestamp() WHERE singleton=1`);
 }
 /** Old stamps and pricing are hand-built; all non-price values use the real kernel fold. */
 async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, changedCost = false,
-  wrongAssociation = false, excluded = [], eventCount = 1, stalePublicSpend = false } = {}) {
-  const runId = randomUUID(), members = [];
+  wrongAssociation = false, excluded = [], eventCount = 1, stalePublicSpend = false,
+  manifestVersion = 1, publishedRegistry = null, pricingMethod = null, publishedRunId = null,
+  releasedAt = RELEASED } = {}) {
+  const runId = publishedRunId ?? randomUUID(), members = [];
   await transaction(async (client) => {
     await insert(client, schema, "analytics_v2_daily_owner_set_bootstrap", { day, provenance: 1,
-      set_size: owners.length, first_revision: 4, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+      set_size: owners.length, first_revision: 4, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
     for (const n of owners) {
       const ownerDigest = owner(n), participant = `synthetic-reprice-owner-${n}`;
       await client.query(`INSERT INTO ${q(schema, "participants")} (id,created_at) VALUES($1,$2) ON CONFLICT DO NOTHING`,
@@ -185,23 +198,23 @@ async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, cha
         if (changedCost) { values.pricing.knownNanousd = "1"; values.cells[0].pricing.knownNanousd = "1"; }
       }
       values.registrySha256 = old.kernel.priceRegistrySha256;
-      values.pricingMethodVersion = "server-api-price-equivalent-v0.5";
+      values.pricingMethodVersion = pricingMethod ?? "server-api-price-equivalent-v0.5";
       const digests = await store.analyticsV2ContributionDigests(values);
       await insert(client, schema, "analytics_v2_daily_owner_sets", { day, owner_digest: ownerDigest,
-        first_revision: 4, provenance: 1, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+        first_revision: 4, provenance: 1, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
       await insert(client, schema, "analytics_v2_daily_contributions", { day, owner_digest: ownerDigest, version: 1,
         daily_values: JSON.stringify(values), values_schema: values.schemaVersion, values_sha256: digests.valuesSha256,
         stable_values_sha256: digests.stableValuesSha256, devices: n, price_kernel_id: old.kernel.kernelId,
-        first_revision: 4, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+        first_revision: 4, run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
       if (!quotaOnly) {
         const priceRun = wrongAssociation ? randomUUID() : runId;
         const { inputs } = await prices.encodeAnalyticsV2PriceInputs(events);
         await insert(client, schema, "analytics_v2_owner_day", { day, owner_digest: ownerDigest,
-          daily: JSON.stringify(values), refusal: null, run_id: priceRun, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+          daily: JSON.stringify(values), refusal: null, run_id: priceRun, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
         await insert(client, schema, "analytics_v2_owner_day_price", { day, owner_digest: ownerDigest, price_basis_id: 1,
           usage_events: eventCount, unpriced_events: 0, partially_priced_events: 0, projection_version: inputs.projectionVersion,
           codec: inputs.codec, inputs: Buffer.from(inputs.data, "base64"), inputs_sha256: inputs.sha256, input_events: eventCount,
-          run_id: priceRun, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+          run_id: priceRun, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
       }
       if (excluded.includes(n)) await insert(client, schema, "community_aggregate_exclusions", {
         exclusion_id: `synthetic-reprice-exclusion-${n}`, participant_id: participant, scope: "community_weekly",
@@ -213,14 +226,15 @@ async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, cha
     const normalized = folded.map((m) => ({ ...m.values,
       registrySha256: kernels.createV11DailyProjectionValues(day).registrySha256,
       pricingMethodVersion: kernels.createV11DailyProjectionValues(day).pricingMethodVersion }));
-    const payload = kernels.buildCommunityDailyPayload({ day, revision: 4, releasedAt: RELEASED,
+    const payload = kernels.buildCommunityDailyPayload({ day, revision: 4, releasedAt,
       ...kernels.publicInputs(normalized, folded.map((m) => m.devices)) });
-    payload.apiEquivalentSpend.registrySha256 = stalePublicSpend ? hash("synthetic-stale-spend") : old.kernel.priceRegistrySha256;
+    payload.apiEquivalentSpend.registrySha256 = publishedRegistry
+      ?? (stalePublicSpend ? hash("synthetic-stale-spend") : old.kernel.priceRegistrySha256);
     payload.apiEquivalentSpend.pricingMethodVersion = stalePublicSpend ? "server-api-price-equivalent-v0.1"
-      : "server-api-price-equivalent-v0.5";
-    await insert(client, schema, "analytics_v2_published_daily", { day, revision: 4, released_at: RELEASED,
+      : (pricingMethod ?? "server-api-price-equivalent-v0.5");
+    await insert(client, schema, "analytics_v2_published_daily", { day, revision: 4, released_at: releasedAt,
       payload: JSON.stringify(payload), payload_sha256: await store.analyticsV2DailyContentSha256(payload),
-      run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: 1 });
+      run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
   });
   return members;
 }
@@ -886,5 +900,203 @@ test("PG: signed catalog forward kernel skips an unused identity and rejects bot
       assert.equal(checkedNewest, current.kernel.kernelId);
       assert.deepEqual(await snapshot(schema), before);
     } finally { client.release(); }
+  });
+});
+
+
+test("PG: signed catalog public registry continuity across forward kernels", { skip: SKIP }, async () => {
+  // Binding is process-wide. Isolate it from the other repricing tests.
+  if (!CONTINUITY_CHILD) {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--test", "--test-reporter=tap", "--test-concurrency=1",
+      "--test-name-pattern=PG: signed catalog public registry continuity", fileURLToPath(import.meta.url)], {
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, TIBOTATTLE_TEST_REGISTRY_CONTINUITY_CHILD: "1" },
+      maxBuffer: 1024 * 1024,
+    });
+    assert.match(stdout, /# pass 1/u);
+    assert.match(stdout, /# skipped 0/u);
+    return;
+  }
+  await withSchema(async (schema) => {
+    const registry = store.analyticsV2KernelRegistry();
+    const previous = store.analyticsV2RunStamp(registry[36], { manifestVersion: 3 });
+    const current = store.analyticsV2RunStamp(registry[38], { manifestVersion: 3 });
+    assert.equal(previous.kernel.kernelId, 37);
+    assert.equal(current.kernel.kernelId, 39);
+    assert.equal(previous.kernel.priceRegistrySha256, current.kernel.priceRegistrySha256);
+    const key = catalogTestKey("catalog-test-public-registry-continuity");
+    const catalogStore = await vite.ssrLoadModule("/src/postgres-catalog-store.ts");
+    const catalogReader = await vite.ssrLoadModule("/src/catalog-store-read.ts");
+    const bindingRequest = await vite.ssrLoadModule("/src/analytics-v2/catalog-binding-request.ts");
+    const binder = await vite.ssrLoadModule("/src/analytics-v2/catalog-binding.ts");
+    const origin = await vite.ssrLoadModule("/src/analytics-v2/origin-catalog-binding.ts");
+    const recorder = await vite.ssrLoadModule("/src/analytics-v2/catalog-recompute-store.ts");
+    const manifest = (version) => readFile(resolve(ROOT, `../../config/catalog/published/manifest-000${version}.payload.json`), "utf8").then(JSON.parse);
+    const priorManifest = await manifest(2);
+    for (const version of [1, 2, 3]) {
+      const loaded = await catalogStore.loadCatalogManifest({ pool, schema,
+        envelopeText: signedEnvelope(await manifest(version), key), trustedKeys: [key.trust] });
+      assert.equal(loaded.status, "loaded");
+    }
+    const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+    const client = await pool.connect();
+    let selection;
+    try {
+      await catalogStore.setCatalogPin({ client, schema, mode: "pinned", version: 3, reason: "staging" });
+      selection = await catalogReader.readCatalogSelection({ client, schema, trustedKeys: [key.trust], nowMs });
+    } finally { client.release(); }
+    assert.equal(selection.manifestVersion, 3);
+    assert.equal(selection.pin.mode, "pinned");
+    assert.equal(selection.pin.version, 3);
+    assert.ok(Number.isSafeInteger(selection.pinEventNo) && selection.pinEventNo > 0);
+    await binder.bindAnalyticsV2Catalog(await bindingRequest.prepareAnalyticsV2CatalogBinding(selection, { process: "refresh" }));
+    binder.analyticsV2CatalogPriceRegistryExports();
+    binder.analyticsV2CatalogModelCatalogExports();
+    const guard = bindingRequest.analyticsV2CatalogGuardForSelection(selection, { stampFacts: binder.analyticsV2CatalogStampFacts });
+    const outputs = { contractVersion: (await vite.ssrLoadModule("/src/analytics-v2/contract.ts")).ANALYTICS_V2_CONTRACT_VERSION,
+      mode: "full", nowMs, today: "2026-12-22", revisionSeed: 0, owners: [], ownerDays: [], ownerDayPrices: [],
+      cacheBands: [], ownerFits: [], ownerModelDates: [], dailyCandidates: [], blockedDays: [],
+      ownerSets: { contributionRetainedEvidenceAbsent: 0, savedMembersFolded: 0,
+        memberContributionUnavailableDays: [], memberLinkUnavailableDays: [] },
+      preview: null, refusals: [], journal: { lastSequence: null }, timings: {} };
+    const write = (stamp, dailyCandidates = []) => transactionClientWrite(stamp, dailyCandidates);
+    async function transactionClientWrite(stamp, dailyCandidates) {
+      const tx = await pool.connect();
+      try {
+        return await store.writeRunOutputs(tx, { ...outputs, dailyCandidates }, { schema, runId: randomUUID(), startedAtMs: nowMs,
+          expectedCursor: null, horizon: { ownerDayFromDay: "2026-01-01", cacheBandsFromDay: "2026-01-01" },
+          stamp, catalogGuard: guard, exclusionsSha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
+      } finally { tx.release(); }
+    }
+    const seedRun = await write(previous);
+    assert.equal(seedRun.state, "complete");
+
+    const savedOld = old;
+    old = previous;
+    const days = Array.from({ length: 7 }, (_, i) => `2026-09-${20 + i}`);
+    try {
+      await insert(pool, schema, "analytics_v2_price_bases", { price_basis_id: 1, basis_sha256: hash([]), card_refs: [] });
+      for (const day of days) {
+        // The old public head retains its prior registry when a v3 replay
+        // changes only the identity stamp. Insert it once with its final bytes.
+        await seedDay(schema, { day, manifestVersion: 3, publishedRunId: seedRun.runId,
+          publishedRegistry: priorManifest.compat.registrySha256,
+          pricingMethod: "server-api-price-equivalent-v0.6",
+          releasedAt: "2026-12-22T10:00:00.000Z" });
+      }
+    } finally { old = savedOld; }
+    // Publish the full run's actual unchanged receipt using the v3 identity.
+    // The stored heads keep their prior registry because only the stamp differs.
+    const candidates = [];
+    for (const day of days) {
+      const head = await headRow(schema, day);
+      const payload = { ...head.payload, apiEquivalentSpend: { ...head.payload.apiEquivalentSpend,
+        registrySha256: previous.kernel.priceRegistrySha256 } };
+      candidates.push({ day, payload, payloadSha256: await store.analyticsV2DailyContentSha256(payload),
+        members: [{ ownerDigest: owner(1), origin: "saved", values: null, devices: null, savedVersion: 1 }],
+        bootstrap: null });
+    }
+    const proofRun = await write(previous, candidates);
+    assert.equal(proofRun.state, "complete");
+    assert.deepEqual(proofRun.publication.unchanged, days);
+    assert.equal(proofRun.publication.stampOnlyKept, days.length);
+    const metadata = await readReprice.readAnalyticsV2RepriceMetadata(pool, { schema, stamp: previous,
+      bounds: bounds({ fromDay: days[0], throughDay: days.at(-1), maxDays: days.length }),
+      headDays: days });
+    assert.equal(metadata.headRows.length, days.length);
+    assert.ok(Object.values(metadata.caps).every((cap) => !cap));
+    const eventNo = String(selection.pinEventNo);
+    await transaction(async (tx) => {
+      for (const day of days.slice(0, -1)) {
+        await tx.query(`INSERT INTO ${q(schema, "catalog_recompute_days")}(event_no,day) VALUES ($1,$2)`, [eventNo, day]);
+      }
+      const proofs = metadata.headRows.filter((h) => h.day !== days.at(-1)).map((h, i) => ({
+        day: h.day, revision: h.revision,
+        payloadSha256: i === 1 ? hash("wrong-payload") : h.payload_sha256,
+        sourceSha256: i === 2 ? hash("wrong-source") : metadata.sourceSha256.get(h.day),
+        exclusionsSha256: i === 3 ? hash("wrong-exclusions") : metadata.exclusionsSha256,
+        registrySha256: i === 4 ? hash("wrong-registry") : previous.kernel.priceRegistrySha256,
+        pricingMethodVersion: i === 5 ? "wrong-method" : "server-api-price-equivalent-v0.6",
+      }));
+      await recorder.recordAnalyticsV2CatalogRecompute(tx, schema, { eventNo, days: days.slice(0, -1) },
+        proofRun.runId, days.slice(0, -1), proofs);
+    });
+    await openSyntheticPublication(schema);
+    const binding = origin.createOriginCatalogBinding({
+      read: origin.originCatalogPoolRead({ pool, schema, trustedKeys: [key.trust] }),
+      clock: () => nowMs, setTimer: () => null, clearTimer: () => {},
+    });
+    try {
+      assert.equal((await binding.refresh()).effectiveVersion, 3);
+      const read = async () => {
+        const response = await route.createAnalyticsV2CommunityDailyRoute({ pool, schema, clock: () => nowMs,
+          originMode: "fastpath-test", catalogBinding: binding }).handler(
+          new Request(`http://127.0.0.1/api/v1/community/daily?from=${days[0]}&to=${days.at(-1)}`));
+        assert.equal(response.status, 200);
+        return (await response.json()).days;
+      };
+      const beforeForwardWrite = await read();
+      assert.deepEqual(beforeForwardWrite.map((row) => row.day), days);
+      const original = await headRow(schema, days[0]);
+      const expectedSpend = { ...original.payload.apiEquivalentSpend, registrySha256: current.kernel.priceRegistrySha256 };
+      assert.deepEqual(beforeForwardWrite[0].payload.apiEquivalentSpend, expectedSpend,
+        "the 39 origin serves the completed 37 proof before any 39 writer runs");
+      assert.deepEqual(beforeForwardWrite[0].payload.totals, original.payload.totals);
+      assert.ok(beforeForwardWrite.slice(1).every((row) => row.payload.apiEquivalentSpend === undefined),
+        "wrong payload, source, exclusions, registry, method or missing proof must fail closed");
+      assert.equal((await write(current)).state, "complete");
+      assert.deepEqual(await read(), beforeForwardWrite, "the first 39 write preserves the public result");
+      const head = metadata.headRows[0];
+      const proofOptions = { schema, heads: [{ day: head.day, revision: head.revision, payloadSha256: head.payload_sha256 }],
+        kernelId: current.kernel.kernelId, registrySha256: current.kernel.priceRegistrySha256,
+        pricingMethodVersion: "server-api-price-equivalent-v0.6", catalogCoreSha256: await binding.snapshot().catalogCoreSha256 };
+      assert.equal((await readReprice.readAnalyticsV2ServingEquivalences(pool, proofOptions)).size, 0,
+        "kernel 39 has no independent proof for this head");
+      assert.equal((await readReprice.readAnalyticsV2ServingEquivalences(pool, { ...proofOptions, kernelId: 37 })).size, 1);
+      assert.equal((await readReprice.readAnalyticsV2ServingEquivalences(pool, { ...proofOptions,
+        kernelId: 37, catalogCoreSha256: hash("wrong-core") })).size, 0);
+      // Exercise the retained reader within a rolled-back transaction so the
+      // original immutable proof remains valid for the independent pin checks.
+      const retained = await vite.ssrLoadModule("/src/analytics-v2/origin-retained-catalog-pricing.ts");
+      await transaction(async (tx) => {
+        const retainedOptions = { schema, reader: current.kernel, catalog: binding.snapshot(), heads: proofOptions.heads };
+        assert.equal((await retained.readRetainedCatalogPricing(tx, retainedOptions)).size, 1);
+        const { catalog } = retainedOptions;
+        for (const change of [
+          { reader: registry[37] },
+          { reader: { ...current.kernel, computeClosureSha256: hash("unknown-reader") } },
+          { catalog: { ...catalog, stale: true } },
+          { catalog: { ...catalog, current: { ...catalog.current, digest: hash("other-v3") } } },
+          { catalog: { ...catalog, catalogCoreSha256: Promise.resolve(hash("wrong-core")) } },
+          { heads: [{ ...proofOptions.heads[0], revision: Number(head.revision) + 1 }] },
+        ]) {
+          assert.equal((await retained.readRetainedCatalogPricing(tx, { ...retainedOptions, ...change })).size, 0);
+        }
+        await insert(tx, schema, "community_aggregate_exclusions", {
+          exclusion_id: "synthetic-continuity-exclusion", participant_id: "synthetic-reprice-owner-1",
+          scope: "community_weekly", reason_code: "manual_review", state: "active",
+          effective_at: "2026-01-01T00:00:00.000Z", created_at: RELEASED, created_by_digest: hash("synthetic-admin"),
+        });
+        assert.equal((await retained.readRetainedCatalogPricing(tx, retainedOptions)).size, 0,
+          "an added exclusion invalidates the proof");
+        // Revocation retains the audit row and changes its exact fingerprint again.
+        await tx.query(`UPDATE ${q(schema, "community_aggregate_exclusions")}
+          SET state='revoked',revoked_at=$2,revoked_by_digest=$3 WHERE exclusion_id=$1`,
+        ["synthetic-continuity-exclusion", "2026-12-22T13:00:00.000Z", hash("synthetic-admin")]);
+        assert.equal((await retained.readRetainedCatalogPricing(tx, retainedOptions)).size, 0,
+          "revocation does not restore the original fingerprint");
+      }, { rollback: true });
+      assert.deepEqual(await read(), beforeForwardWrite, "rolled-back evidence changes leave the proof intact");
+      const noSpend = async (message) => assert.ok((await read()).every((row) => row.payload.apiEquivalentSpend === undefined), message);
+      const pin = async (version, reason) => {
+        const tx = await pool.connect();
+        try { await catalogStore.setCatalogPin({ client: tx, schema, mode: "pinned", version, reason }); }
+        finally { tx.release(); }
+      };
+      // Keep the origin snapshot deliberately stale across both pin transitions.
+      await pin(1, "rollback");
+      await noSpend("a rollback invalidates the proof before the binding refreshes");
+      await pin(3, "advance");
+      await noSpend("re-pinning the same version cannot revive a proof for the earlier event");
+    } finally { binding.close(); }
   });
 });

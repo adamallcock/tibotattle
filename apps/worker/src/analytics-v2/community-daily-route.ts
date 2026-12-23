@@ -51,7 +51,9 @@
  *   completed equivalence is accepted only against the snapshot's identity:
  *   one serving-equivalence read per head batch for the bundled kernel and
  *   the snapshot's registry and method, under any manifest version of that
- *   kernel (S-ORIGIN Phase K, reprice-read.ts);
+ *   kernel (S-ORIGIN Phase K, reprice-read.ts). Historical publication
+ *   continuity for the reviewed 37 → 39 transition is checked separately
+ *   under the original signed catalog and writer;
  * - the stored preview is served only under the stamp it was computed with
  *   (or as a stamp-1 preview under a compiled-equivalent pin), and the v1.5
  *   and v1.4 breakdowns name the pinned manifest's public roster (the
@@ -158,6 +160,7 @@ import {
   type SpendIdentity,
 } from "./origin-catalog";
 import { readPriorPreviewCatalog, readPriorPublishedCatalogPricing } from "./origin-published-catalog-pricing";
+import { readRetainedCatalogPricing } from "./origin-retained-catalog-pricing";
 import { catalogTrustedKeys, CATALOG_KEY_CHANNELS, type CatalogKeyChannel } from "../catalog-manifest-keys";
 import { originCellIsPublic } from "./origin-catalog-rules";
 import { ANALYTICS_V2_CATALOG_RECOMPUTE_LIMIT, readAnalyticsV2CatalogPublicDisclosures,
@@ -255,6 +258,7 @@ interface StoredRead {
   readonly rows: readonly StoredDailyRow[];
   readonly historicalSpendDays: ReadonlySet<string>;
   readonly spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>;
+  readonly retainedCatalogPricing: ReadonlyMap<string, HistoricalSpendIdentity>;
   readonly priorCatalogPricing: ReadonlyMap<string, OriginCatalogView>;
   /** The preview's jsonb text, null when absent, or undefined when its read failed. */
   readonly preview: StoredPreview | null | undefined;
@@ -545,6 +549,7 @@ async function readStored(
       // The frozen answer is the export alone: this line's own preview and
       // cache bands are not mixed into it.
       return { rows: daily.rows, historicalSpendDays: new Set<string>(), spendEquivalences: new Map(),
+        retainedCatalogPricing: new Map(),
         priorCatalogPricing: new Map(), priorPreviewCatalog: null, preview: null, cacheWindows: null, catalogDisclosures: [], interim };
     }
     const preview = await optionalRead(client, "analytics_v2_preview_read", async (): Promise<StoredPreview | null> => {
@@ -582,10 +587,10 @@ async function readStored(
       }));
     // Retain completed kernel 28 proofs under their original pricing identity.
     // A current proof takes priority, and neither proof can change stored data.
-    const spendEquivalences = await optionalRead(client, "analytics_v2_spend_equivalence", async () => {
+    const proofs = await optionalRead(client, "analytics_v2_spend_equivalence", async () => {
       const output = new Map<string, HistoricalSpendIdentity>();
       const identity = analyticsV2BundledKernelIdentity();
-      if (identity === null) return output;
+      if (identity === null) return undefined;
       const catalogCoreSha256 = await catalog.catalogCoreSha256;
       const stamp = analyticsV2BaselineRunStamp(resolveAnalyticsV2Kernel(identity), identity.computeSha256 ?? null);
       const target = analyticsV2RepriceTarget(stamp);
@@ -625,7 +630,13 @@ async function readStored(
           for (const [day, equivalent] of prior) output.set(day, equivalent);
         }
       }
-      return output;
+      // A missing historical relation cannot discard an independent current proof.
+      const retained = target.kernelId === 39 && catalog.effectiveVersion === 3 && heads.length > output.size
+        ? await optionalRead(client, "analytics_v2_retained_catalog", () =>
+            readRetainedCatalogPricing(client, { schema, reader: stamp.kernel, catalog,
+              heads: heads.filter(({ day }) => !output.has(day)) }))
+        : undefined;
+      return { current: output, retained };
     });
     // A completed historical correction is disclosed alongside the exact
     // published manifest stamp. Read in bounded batches in this same snapshot.
@@ -642,7 +653,8 @@ async function readStored(
       rows: daily.rows,
       catalogDisclosures,
       historicalSpendDays: historicalSpendDays ?? new Set<string>(),
-      spendEquivalences: spendEquivalences ?? new Map(),
+      spendEquivalences: proofs?.current ?? new Map(),
+      retainedCatalogPricing: proofs?.retained ?? new Map(),
       priorCatalogPricing: priorCatalogPricing ?? new Map(),
       priorPreviewCatalog: priorPreviewCatalog ?? null,
       preview,
@@ -758,7 +770,7 @@ function composedCacheRetention(windows: readonly AnalyticsV2CacheWindowRows[] |
 /** Remove private fields; retain current spend or independently proven historical spend. */
 export function analyticsV2PublicDayPayload(day: PublishedDay, historicalSpendDays: ReadonlySet<string>,
   spendEquivalences: ReadonlyMap<string, HistoricalSpendIdentity>, identity: SpendIdentity, publicNames: OriginPublicNames,
-  priorCatalogPricing?: PublishedPricing): void {
+  priorCatalogPricing?: PublishedPricing, retainedCatalogPrice?: HistoricalSpendIdentity): void {
   if (typeof day.payload !== "object" || day.payload === null || Array.isArray(day.payload)) return;
   const publicPayload = { ...day.payload as Record<string, unknown> };
   // The old diagnostic shape remains private. Only the separate validated
@@ -780,6 +792,14 @@ export function analyticsV2PublicDayPayload(day: PublishedDay, historicalSpendDa
       && isHistoricalPublishedSpend(candidate, usageEvents, equivalent)) {
       publicPayload.apiEquivalentSpend = candidate;
       spend = candidate;
+      provenHistorical = true;
+    }
+  }
+  if (!equivalent && retainedCatalogPrice && sameSpendIdentity(retainedCatalogPrice, identity)
+      && spend && typeof spend === "object" && !Array.isArray(spend)) {
+    const candidate = { ...spend as Record<string, unknown>, ...retainedCatalogPrice };
+    if (isHistoricalPublishedSpend(candidate, usageEvents, retainedCatalogPrice)) {
+      publicPayload.apiEquivalentSpend = candidate;
       provenHistorical = true;
     }
   }
@@ -968,7 +988,8 @@ export function createAnalyticsV2CommunityDailyRoute(
         && catalog.pinEventNo !== null && isHistoricalPublishedDailyPayload(day.payload, COMPILED_PUBLICATION.pricing)
         ? COMPILED_PUBLICATION : read.priorCatalogPricing.get(day.day);
       analyticsV2PublicDayPayload(day, read.historicalSpendDays, read.spendEquivalences,
-        catalog.spendIdentity, prior?.publicNames ?? catalog.publicNames, prior?.pricing);
+        catalog.spendIdentity, prior?.publicNames ?? catalog.publicNames, prior?.pricing,
+        read.retainedCatalogPricing.get(day.day));
       const payload = day.payload as Record<string, unknown> | null;
       if (prior === undefined || payload === null || isCurrentSpendFor(payload.apiEquivalentSpend, catalog.spendIdentity)
         || !isHistoricalPublishedDailyPayload(payload, prior.pricing)) continue;
