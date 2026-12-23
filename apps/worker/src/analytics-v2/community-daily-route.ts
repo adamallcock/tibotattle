@@ -585,8 +585,8 @@ async function readStored(
         schema, rows: daily.rows, effectiveVersion: catalog.effectiveVersion, nowMs,
         trustedKeys: catalogTrustedKeys(catalogKeyChannel), rollbackPinEventNo,
       }));
-    // Retain completed kernel 28 proofs under their original pricing identity.
-    // A current proof takes priority, and neither proof can change stored data.
+    // Check current proofs first, then retained signed replay and finally
+    // kernel 28 repricing. None of these reads can change stored data.
     const proofs = await optionalRead(client, "analytics_v2_spend_equivalence", async () => {
       const output = new Map<string, HistoricalSpendIdentity>();
       const identity = analyticsV2BundledKernelIdentity();
@@ -623,12 +623,6 @@ async function readStored(
         if (remainingBatch.length === 0) continue;
         const proof = await readDailySpendEquivalences(client, schema, stamp, target, remainingBatch);
         for (const [day, equivalent] of proof) output.set(day, equivalent);
-        if (retainedTarget) {
-          const remaining = remainingBatch.filter(({ day }) => !output.has(day) && !historicalSpendDays?.has(day));
-          if (remaining.length === 0) continue;
-          const prior = await readDailySpendEquivalences(client, schema, stamp, retainedTarget, remaining);
-          for (const [day, equivalent] of prior) output.set(day, equivalent);
-        }
       }
       // A missing historical relation cannot discard an independent current proof.
       const retained = target.kernelId === 39 && catalog.effectiveVersion === 3 && heads.length > output.size
@@ -636,6 +630,17 @@ async function readStored(
             readRetainedCatalogPricing(client, { schema, reader: stamp.kernel, catalog,
               heads: heads.filter(({ day }) => !output.has(day)) }))
         : undefined;
+      // An older head can have both a kernel 28 reprice proof and a later
+      // signed replay receipt. Only use the older identity as a last resort.
+      if (retainedTarget && sameSpendIdentity(spendIdentity, COMPILED_ORIGIN_CATALOG_SNAPSHOT.spendIdentity)) {
+        for (let start = 0; start < heads.length; start += ANALYTICS_V2_REPRICE_LIMITS.days) {
+          const remaining = heads.slice(start, start + ANALYTICS_V2_REPRICE_LIMITS.days)
+            .filter(({ day }) => !output.has(day) && !retained?.has(day) && !historicalSpendDays?.has(day));
+          if (remaining.length === 0) continue;
+          const prior = await readDailySpendEquivalences(client, schema, stamp, retainedTarget, remaining);
+          for (const [day, equivalent] of prior) output.set(day, equivalent);
+        }
+      }
       return { current: output, retained };
     });
     // A completed historical correction is disclosed alongside the exact
