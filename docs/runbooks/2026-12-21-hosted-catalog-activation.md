@@ -110,6 +110,40 @@ before reading the journal. Pending bridge backfills skip locked heads.
 Allow the normal bounded maintenance pass to retry any remaining work
 after activation commits.
 
+### Preserve verified catalog prices across the kernel change
+
+Capture the public results for **all** previously completed dates before
+changing the serving image. Include older dates outside the dashboard
+window. A day can keep its original revision when replay proves that
+quantities, coverage and cost are unchanged. Its displayed registry then
+depends on the proof. Counting completed days or comparing costs alone
+will miss a lost proof.
+
+The kernel 39 reader can retain the original kernel 37 proof for the
+reviewed signed v3 payload only. The two builds have the same pricing
+code and composition inputs. The only changed input in the 242-file
+compute closure filters archival writes for deferred dates. The replay
+and publication controls also changed outside that closure. This finding
+does not establish equivalence of the two jobs.
+
+The reader verifies the live pin event, signed payload, catalog core,
+kernel, pricing class, cards, completed run, head revision and digest,
+saved sources and exclusions in one snapshot. A current proof has priority.
+Rollback, a new pin event, missing evidence or an unreviewed pair cannot
+inherit the retained result. An independently verified historical estimate
+can still be displayed under its own identity. This read never rewrites a
+daily row, records a new completion or authorizes a writer.
+
+Before resuming analytics, compare each date's registry, method, payload,
+revision, release time, quantities, estimated amounts and coverage. Check
+both the full interval and smaller ranges. Verify preview availability,
+performance groups, pin history and pending counts separately. A new full
+refresh skips completed queue entries. Saved-input repricing is blocked
+while the current queue has pending dates. If any proof is lost, keep
+maintenance running and investigate the reader. Do not switch pins or
+rewrite queue records to manufacture a retry. Recheck this transition
+before any later kernel rollout, including the optional refresh work.
+
 ## Rehearse locally
 
 Use an isolated PostgreSQL 17 test cluster and the repository's local

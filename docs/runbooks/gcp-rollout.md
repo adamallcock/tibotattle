@@ -30,6 +30,13 @@ pre-staged by this runbook before the window),
 
 ## Manual catalog operator
 
+For the signed catalog rollout, follow the
+[pricing continuity checks](./2026-12-21-hosted-catalog-activation.md#preserve-verified-catalog-prices-across-the-kernel-change)
+before resuming analytics. The reviewed kernel 37 to 39 transition can
+retain an unchanged price under the original signed v3 proof. Verify
+each previously completed date. Saved-input repricing refuses to run
+while catalog replay is pending.
+
 Both targets include the migration, analytics refresh, maintenance and manual
 catalog operator jobs plus the manual analytics reprice job. The catalog operator Job is included in rollout image updates, execution
 quiescence checks and image readback. Rollout never executes it. Any Cloud
