@@ -1,18 +1,38 @@
 ---
 title: Platform support and qualification
-date: 2026-12-20
+date: 2026-12-23
 type: reference
 status: maintained
 ---
 
 # Platform support and qualification
 
-[TiboTattle 0.1.33](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33)
+[TiboTattle 0.1.34](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34)
 ships Electron installers for macOS Apple silicon, macOS Intel, Windows x64 and
 Linux x86_64. [Current status](../current-status.md) ·
-[0.1.33 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.33/release-manifest.json)
+[0.1.34 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.34/release-manifest.json)
 
 ## Status matrix
+
+### 0.1.34 artifact qualification
+
+The four published installers use build `2026122101`. The checks below used
+disposable runners and synthetic histories. Both Mac disk images use
+bundle version `1042`.
+[Installer and catalog checks](../receipts/2026-12-23-v0-1-34-release-publication.md#release-qualification)
+
+| Platform | Prepublication checks | Coverage and limits |
+| --- | --- | --- |
+| macOS 14+ Apple silicon | [Clean profile](https://github.com/adamallcock/tibotattle/actions/runs/51136681347), [isolated native migration](https://github.com/adamallcock/tibotattle/actions/runs/51136699411) and [credential continuity](https://github.com/adamallcock/tibotattle/actions/runs/51136690033) | The credential checks used synthetic Keychain fixtures. |
+| macOS 14+ Intel | [Clean profile](https://github.com/adamallcock/tibotattle/actions/runs/51137442974) and [isolated native migration](https://github.com/adamallcock/tibotattle/actions/runs/51137461383) | Existing Keychain credentials remain unqualified on Intel. |
+| Windows x64 | [Signed installer and clean install](https://github.com/adamallcock/tibotattle/actions/runs/51131134526) and [installer replacement](https://github.com/adamallcock/tibotattle/actions/runs/51134387210) | The installer is Authenticode signed and timestamped. The upgrade used the installer directly. Automatic updater replacement remains unqualified. |
+| Linux x86_64 | [AppImage package and extracted runtime](https://github.com/adamallcock/tibotattle/actions/runs/51131142661) and [installed lifecycle](https://github.com/adamallcock/tibotattle/actions/runs/51132139374) | The isolated upgrade ran with FUSE and Xvfb. Live-feed replacement on a physical desktop remains unqualified. |
+
+Both Mac architectures passed the
+[public update checks](../receipts/2026-12-23-v0-1-34-release-publication.md#installed-mac-updates)
+from Electron 0.1.33 and native 0.1.18. Their installed catalog checks also
+covered an offline start, receipt of signed v3 and a second offline start.
+The Windows and Linux feed downloads matched the accepted release files.
 
 ### 0.1.33 artifact qualification
 

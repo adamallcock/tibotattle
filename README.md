@@ -286,19 +286,23 @@ TiboTattle publishes desktop installers for macOS, Windows x64 and Linux x64,
 with an operational optional hosted service. The current published version and
 user-facing history are listed in the [changelog](CHANGELOG.md) and on the
 [GitHub Releases page](https://github.com/adamallcock/tibotattle/releases).
-Version 0.1.33 keeps eligible model names for future catalog updates.
-Choose **Update local usage** to recover names from retained Codex logs.
-Read the [release notes](release-notes/0.1.33.md) for the one-way index
-upgrade and how optional sharing handles custom model names.
+[Version 0.1.34](release-notes/0.1.34.md) adds signed model and price
+updates. Install it once to receive compatible catalog changes without
+another app upgrade. The app counts usage even when the price is unknown.
+When a price arrives, TiboTattle applies the rate in effect at the time
+of each event.
 
-This checkout adds signed catalog updates for compatible desktop builds.
-The app can recognize a new Codex model, show that its price is unavailable,
-then apply a published rate or correction at the time of each event.
-The built-in catalog works offline. Stable builds check periodically even
-with sharing off. See [what the request sends](docs/reference/local-data-and-privacy.md#model-and-price-checks),
-[how to publish a catalog](docs/runbooks/2026-12-20-catalog-publication.md)
-and [how to review hosted changes](docs/runbooks/2026-12-21-hosted-catalog-activation.md).
-Existing 0.1.33 installations need a compatible app update first.
+If a model name is missing, choose **Update local usage** on the device
+that recorded the usage. TiboTattle can recover the name from retained
+Codex logs. It cannot infer a name from `unknown` alone.
+[Local index upgrade and sharing of model names](release-notes/0.1.33.md)
+
+The stable app checks for updates to the catalog after startup and about
+every six hours, even with sharing off. Offline, it uses the last catalog
+it verified or the built-in one.
+[What the request sends](docs/reference/local-data-and-privacy.md#model-and-price-checks) ·
+[Catalog publication](docs/runbooks/2026-12-20-catalog-publication.md) ·
+[Hosted review](docs/runbooks/2026-12-21-hosted-catalog-activation.md)
 
 TiboTattle is not a provider-authoritative billing dashboard: quota estimates
 carry explicit uncertainty, and unknown models or tiers remain explicit rather

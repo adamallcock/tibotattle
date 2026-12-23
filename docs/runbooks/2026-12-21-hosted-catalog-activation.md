@@ -7,16 +7,20 @@ status: current
 
 # Hosted catalog review, activation and recovery
 
-This procedure describes the source candidate. Deployment, database changes,
-owner signing and changes to production data each need separate authorization.
+Use this procedure to update the hosted catalog. Start with the
+[release and service revisions](../current-status.md#where-to-start-after-this-release)
+and confirm the live state before planning a change. Deployment, database
+changes, owner signing and changes to production data each need separate
+authorization.
 The examples use the reviewed job launcher. Never attach a test clock,
 a test key, synthetic rows or a local database override to a hosted job.
 
 ## Choose the correct source
 
-The desktop, API and website have separate release histories. Check current
-origin health, the deployed edge revision, migration receipts and job image
-digests before planning any change. Match them to the reviewed sources.
+The desktop, API and website have separate release histories. Match origin
+health, the deployed edge revision, migration receipts and job image digests
+to the reviewed sources. The table records the original integration bases.
+Start new work from the verified heads for each surface.
 
 | Surface | Integration base | What to check before the first update |
 | --- | --- | --- |
@@ -369,6 +373,12 @@ recovery review. The operator refuses new automatic pins. Only the exact
 versioned HTTPS path is accepted. Production rejects file imports, schema,
 clock and channel overrides. The bundled map starts empty.
 
+Check that no full analytics refresh is running before applying either a
+load or a pin. Both writes try to acquire the refresh lock before writing
+catalog data. A read or a successful plan can still run while that lock is
+held. Allow time between the last refresh and the next scheduled run for
+the load, comparison and pin.
+
 For an authorized write, repeat the reviewed command with
 `--mode=apply --expected-plan-sha256=<planSha256> --confirm-target=production`
 using the exact plan hash for that action. The target must match the job.
@@ -381,6 +391,14 @@ or inconsistent receipts cannot qualify the operation. Resolve any uncertain
 lock release, then read status, verify the head and selection, and re-plan
 against the observed state. Do not infer that a missing receipt means a
 write failed.
+
+For example, the launcher can report `CATALOG_JOB_OUTCOME_UNKNOWN` for a
+failed execution. Check the exact execution and its structured error.
+`CATALOG_OPS_REFRESH_RUNNING` means the apply transaction refused the lock
+before writing. Confirm that the deployment lock was released, verify the
+store, selection and queue through a new status read, then wait for the
+refresh to finish and review a new plan. A commit error or a missing log
+does not establish the same outcome.
 
 ## Review and pin
 
@@ -423,8 +441,15 @@ together. A successful pin does not establish completed replay.
 ## Verify replay and promote
 
 Run the normal full refresh with the reviewed image and job settings.
-Check `run_catalog_operator --execute -- status` between runs. A refresh
-attempts at most 64 queued dates. Take unattempted dates first, followed
+Keep runs serial and check `run_catalog_operator --execute -- status`
+between runs. Verify the kernel, selected version and completed full run
+in the terminal receipt. A successful process exit with `LOCK_HELD`
+means the job did no work.
+
+A refresh attempts at most 64 queued dates. Forecast progress from the
+observed time per run, the number of dates actually completed and the
+remaining workload. Dividing the queue by 64 gives only a lower bound
+on the number of runs. Take unattempted dates first, followed
 by the least recently attempted. The refresh stops the initial batch before
 a calendar gap or when another day would take the published usage estimate
 above 40,000 events. Even a larger first day gets its own check. Earlier
@@ -486,12 +511,16 @@ a different catalog cannot authorize a write.
 Confirm the selected version, digest and registry, zero pending days, and a
 successful refresh. Check daily totals, coverage, prior-price attribution,
 historical correction disclosures, the bounded allowance preview and the
-API performance view separately. An oversized preview is withheld. Only
-reviewed public labels with the required evidence may appear. Existing
-performance upload rules are unchanged. The unseen-name probe compares
-against the selected catalog and is a review signal only.
+API performance view separately. Count numeric estimates separately from
+the presence of a spend record. A null cost remains unavailable. A retained
+historical estimate alone does not tell you whether replay is pending.
+An oversized preview is withheld. Only reviewed public labels with the
+required evidence may appear. Performance upload rules are unchanged.
+The unseen-name probe compares against the selected catalog and is a
+review signal only.
 
-Promote the reviewed version and deploy the second signed website change
+Version 3 is already the latest public catalog. For version 4 and later,
+promote the reviewed version and deploy the second signed website change
 as described in [catalog publication](2026-12-20-catalog-publication.md).
 Verify both immutable paths and the changed latest file. Offline clients
 may lag. Record version, digests, release revisions, aggregate counts and

@@ -1,20 +1,58 @@
 ---
 title: Current product and release status
-date: 2026-12-20
+date: 2026-12-23
 type: status
 status: current
-source_commit: cf09da61432c54edae1a1a18afbc8e30f37d1d4c
-observation_date: 2026-12-20
+source_commit: 9ca2c1f9dece0bdf1331142ea352fb2ea57d6986
+observation_date: 2026-12-23
 ---
 
 # Current product and release status
 
-TiboTattle 0.1.33 was published on December 20, 2026 at **04:58:19 UTC**
-for macOS Apple silicon, macOS Intel, Windows x64 and Linux x86_64. It
-was the latest GitHub release at independent readback.
-[Published release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.33) ·
-[Release notes](../release-notes/0.1.33.md) ·
-[Platform qualification](./reference/platform-support.md#0133-artifact-qualification)
+TiboTattle [0.1.34](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34)
+was published on December 23, 2026 at **05:02:20 UTC**. It was the latest
+GitHub release at independent readback.
+[Release notes](../release-notes/0.1.34.md) ·
+[Platform qualification](./reference/platform-support.md#0134-artifact-qualification) ·
+[Publication receipt](./receipts/2026-12-23-v0-1-34-release-publication.md)
+
+## 0.1.34 release record
+
+Install 0.1.34 to receive signed model and price updates. Stable builds
+check after startup and about every six hours, including when sharing is
+off. Offline analysis uses the last verified catalog or the built-in one.
+Estimates follow the price that applied on the event date. Missing prices
+leave usage visible and the estimate unavailable.
+[What a catalog check sends](./reference/local-data-and-privacy.md#model-and-price-checks)
+
+The four installers, six stable updater feeds, Homebrew cask and website
+were independently verified. Both Mac architectures passed upgrades from
+Electron 0.1.33 and native 0.1.18. Windows automatic replacement and
+physical Linux desktop updates remain unqualified.
+[Installed update evidence](./receipts/2026-12-23-v0-1-34-release-publication.md#installed-mac-updates)
+
+The production API selected signed catalog v3. At 16:15 UTC on
+December 23, the hosted replay had completed 75 of 456 dates. The daily
+job continues with 381 dates pending. Usage totals, estimated amounts and
+coverage matched the pre-activation baseline. All 12 performance views
+used v3. Estimates still using earlier prices are labelled. May 23, 2026
+remained withheld.
+[Hosted replay and remaining work](./receipts/2026-12-23-v0-1-34-release-publication.md#production-verification-after-the-replay-repair)
+
+### Where to start after this release
+
+Check the running revision and current branch before making changes.
+
+| Work | Branch | Verified source |
+| --- | --- | --- |
+| App, companion and shared packages | [main](https://github.com/adamallcock/tibotattle/tree/main) | [v0.1.34](https://github.com/adamallcock/tibotattle/tree/v0.1.34), same tree as [#344](https://github.com/adamallcock/tibotattle/pull/344) |
+| Production API, PostgreSQL and analytics | [codex/remote-model-catalog-api](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-api) | [8a6f2b972](https://github.com/adamallcock/tibotattle/commit/8a6f2b972bd3d203a91629b3ad570c38635ba550) |
+| Website and Cloudflare edge | [codex/remote-model-catalog-edge](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-edge) | [c3334e9ac](https://github.com/adamallcock/tibotattle/commit/c3334e9aca7a5f6605cdeac8baf38d819d7486a0) |
+
+Use the [publication runbook](./runbooks/2026-12-20-catalog-publication.md)
+and the [hosted activation runbook](./runbooks/2026-12-21-hosted-catalog-activation.md)
+before promoting a new catalog. The deployed service and main have distinct
+analytics and migration histories.
 
 ## 0.1.33 release record
 
@@ -47,25 +85,6 @@ all served 0.1.33 at readback.
 passed from both Electron 0.1.32 and native 0.1.18 on both architectures.
 Windows and Linux qualification used the routes in the
 [platform matrix](./reference/platform-support.md#0133-artifact-qualification).
-
-### Where to start after this release
-
-The app, serving API and website used separate branches on December 20,
-2026. Fetch the relevant branch and check the current deployment before
-starting work. The commits below identify this release even as those branches
-advance.
-
-| Work | Branch at publication | Released source |
-| --- | --- | --- |
-| Desktop, local companion and shared packages | [`origin/main`](https://github.com/adamallcock/tibotattle/tree/main) | [`v0.1.33`](https://github.com/adamallcock/tibotattle/tree/v0.1.33) at [`cf09da614`](https://github.com/adamallcock/tibotattle/commit/cf09da61432c54edae1a1a18afbc8e30f37d1d4c), same tree as [#338](https://github.com/adamallcock/tibotattle/pull/338) |
-| Production API, PostgreSQL and analytics | [`origin/codex/historical-spend-input-preservation`](https://github.com/adamallcock/tibotattle/tree/codex/historical-spend-input-preservation) | [`02ea77948`](https://github.com/adamallcock/tibotattle/commit/02ea779488e4d57e446c845f903e02d80ef04cdd), reported by [origin health](https://tibotattle.com/api/health) at verification |
-| Public website and Cloudflare edge | [`origin/claude/edge-port-20261019`](https://github.com/adamallcock/tibotattle/tree/claude/edge-port-20261019) | [`67f1e008f`](https://github.com/adamallcock/tibotattle/commit/67f1e008fcf8945741dd3ca51a06fea4ee9938b3), same tree as merge [`3358cc6fb`](https://github.com/adamallcock/tibotattle/commit/3358cc6fbb6ece844fbf10c42ef091f6f0f68602) |
-
-For a change to the public value chart, trace the published data in the
-API branch and its presentation in the website branch. Local capture and
-sharing start on `main`. The
-[release receipt](./receipts/2026-12-20-v0-1-33-release-publication.md)
-records the independent checks for each surface.
 
 ## 0.1.32 release record
 
