@@ -128,7 +128,11 @@ does not establish equivalence of the two jobs.
 
 The reader verifies the live pin event, signed payload, catalog core,
 kernel, pricing class, cards, completed run, head revision and digest,
-saved sources and exclusions in one snapshot. A current proof has priority.
+saved sources and exclusions in one snapshot. Check dates with overlapping
+proofs in both a single-day request and a wider window. A current proof
+takes priority. Next comes the verified kernel 37 replay for the active
+signed v3 catalog. An older kernel 28 reprice can still establish its own
+historical price when neither newer proof applies.
 Rollback, a new pin event, missing evidence or an unreviewed pair cannot
 inherit the retained result. An independently verified historical estimate
 can still be displayed under its own identity. This read never rewrites a

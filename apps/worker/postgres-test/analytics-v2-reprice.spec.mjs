@@ -171,7 +171,7 @@ async function openSyntheticPublication(schema) {
 async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, changedCost = false,
   wrongAssociation = false, excluded = [], eventCount = 1, stalePublicSpend = false,
   manifestVersion = 1, publishedRegistry = null, pricingMethod = null, publishedRunId = null,
-  releasedAt = RELEASED } = {}) {
+  headKernelId = null, headRunId = null, headManifestVersion = null, releasedAt = RELEASED } = {}) {
   const runId = publishedRunId ?? randomUUID(), members = [];
   await transaction(async (client) => {
     await insert(client, schema, "analytics_v2_daily_owner_set_bootstrap", { day, provenance: 1,
@@ -236,7 +236,8 @@ async function seedDay(schema, { day = DAY, owners = [1], quotaOnly = false, cha
       : (pricingMethod ?? "server-api-price-equivalent-v0.5");
     await insert(client, schema, "analytics_v2_published_daily", { day, revision: 4, released_at: releasedAt,
       payload: JSON.stringify(payload), payload_sha256: await store.analyticsV2DailyContentSha256(payload),
-      run_id: runId, kernel_id: old.kernel.kernelId, manifest_version: manifestVersion });
+      run_id: headRunId ?? runId, kernel_id: headKernelId ?? old.kernel.kernelId,
+      manifest_version: headManifestVersion ?? manifestVersion });
   });
   return members;
 }
@@ -1177,20 +1178,38 @@ test("PG: signed catalog public registry continuity across forward kernels", { s
           stamp, catalogGuard: guard, exclusionsSha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
       } finally { tx.release(); }
     }
+    // A physical pre-28 head can have both a later 28 reprice proof and a
+    // completed 37 catalog proof. Register its historical identities first.
+    const kernel25 = store.analyticsV2BaselineRunStamp(registry[24]);
+    const kernel28 = store.analyticsV2BaselineRunStamp(registry[27]);
+    const historicalRunId = randomUUID();
+    await transaction(async (tx) => {
+      await runStore.registerAnalyticsV2RunKernel(tx, `"${schema}"`, kernel25, RELEASED);
+      await runStore.registerAnalyticsV2RunKernel(tx, `"${schema}"`, kernel28, RELEASED);
+      await insert(tx, schema, "analytics_v2_runs", { run_id: historicalRunId,
+        started_at: RELEASED, finished_at: RELEASED, mode: "full", state: "complete",
+        owners: 0, owner_days: 0, refusals: "[]",
+        publication: JSON.stringify({ published: [], unchanged: [], blocked: [] }), timings: "{}",
+        kernel_id: 25, manifest_version: 1, compatibility_sha256: hash("synthetic-historical-compatibility"),
+        exclusions_sha256: NO_ANALYTICS_V2_EXCLUSIONS_SHA256 });
+    });
     const seedRun = await write(previous);
     assert.equal(seedRun.state, "complete");
 
     const savedOld = old;
     old = previous;
-    const days = Array.from({ length: 7 }, (_, i) => `2026-09-${20 + i}`);
+    const days = Array.from({ length: 10 }, (_, i) => `2026-09-${20 + i}`);
+    const overlappingDays = [days[0], days[1], days[6]];
     try {
       await insert(pool, schema, "analytics_v2_price_bases", { price_basis_id: 1, basis_sha256: hash([]), card_refs: [] });
       for (const day of days) {
         // The old public head retains its prior registry when a v3 replay
         // changes only the identity stamp. Insert it once with its final bytes.
+        const overlap = overlappingDays.includes(day);
         await seedDay(schema, { day, manifestVersion: 3, publishedRunId: seedRun.runId,
-          publishedRegistry: priorManifest.compat.registrySha256,
+          publishedRegistry: overlap ? kernel25.kernel.priceRegistrySha256 : priorManifest.compat.registrySha256,
           pricingMethod: "server-api-price-equivalent-v0.6",
+          ...(overlap ? { headKernelId: 25, headRunId: historicalRunId, headManifestVersion: 1 } : {}),
           releasedAt: "2026-12-22T10:00:00.000Z" });
       }
     } finally { old = savedOld; }
@@ -1214,21 +1233,46 @@ test("PG: signed catalog public registry continuity across forward kernels", { s
       headDays: days });
     assert.equal(metadata.headRows.length, days.length);
     assert.ok(Object.values(metadata.caps).every((cap) => !cap));
-    const eventNo = String(selection.pinEventNo);
+    // This is the same closed, qualifying receipt shape used by the kernel-28
+    // compatibility test. Bind each equivalence to the actual physical head
+    // and saved-source fingerprint, so both historical lanes can qualify.
     await transaction(async (tx) => {
-      for (const day of days.slice(0, -1)) {
+      const runId = randomUUID(), planSha256 = hash("synthetic-kernel-28-overlap-plan");
+      await insert(tx, schema, "analytics_v2_reprice_runs", { run_id: runId, plan_sha256: planSha256,
+        kernel_id: 28, manifest_version: 1, registry_sha256: kernel28.kernel.priceRegistrySha256,
+        pricing_method_version: "server-api-price-equivalent-v0.6",
+        bounds: JSON.stringify(bounds({ fromDay: days[0], throughDay: days[6], maxDays: 7 })),
+        finished_at: RELEASED, receipt: JSON.stringify({
+          schema: "analytics-v2-reprice-execution-v1", status: "complete", replayed: false, planSha256,
+          counts: { planned: 3, changed: 0, equivalent: 3, unchanged: 0, refused: 0, contributionVersions: 0 },
+          refusals: { contribution_invalid: 0, member_link_unavailable: 0, owner_set_unavailable: 0,
+            price_input_association_unproven: 0, price_inputs_corrupt: 0, price_inputs_unavailable: 0,
+            reprice_membership_or_evidence_drift: 0 },
+        }) });
+      for (const head of metadata.headRows.filter((row) => overlappingDays.includes(row.day))) {
+        await insert(tx, schema, "analytics_v2_price_equivalences", { day: head.day, revision: head.revision,
+          payload_sha256: head.payload_sha256, source_sha256: metadata.sourceSha256.get(head.day),
+          exclusions_sha256: metadata.exclusionsSha256, kernel_id: 28, manifest_version: 1,
+          registry_sha256: kernel28.kernel.priceRegistrySha256,
+          pricing_method_version: "server-api-price-equivalent-v0.6", run_id: runId });
+      }
+    });
+    const eventNo = String(selection.pinEventNo);
+    const proofDays = [...days.slice(0, 6), days[7], days[8]];
+    await transaction(async (tx) => {
+      for (const day of proofDays) {
         await tx.query(`INSERT INTO ${q(schema, "catalog_recompute_days")}(event_no,day) VALUES ($1,$2)`, [eventNo, day]);
       }
-      const proofs = metadata.headRows.filter((h) => h.day !== days.at(-1)).map((h, i) => ({
+      const proofs = metadata.headRows.filter((h) => proofDays.includes(h.day)).map((h, i) => ({
         day: h.day, revision: h.revision,
-        payloadSha256: i === 1 ? hash("wrong-payload") : h.payload_sha256,
+        payloadSha256: i === 1 || h.day === days[8] ? hash("wrong-payload") : h.payload_sha256,
         sourceSha256: i === 2 ? hash("wrong-source") : metadata.sourceSha256.get(h.day),
         exclusionsSha256: i === 3 ? hash("wrong-exclusions") : metadata.exclusionsSha256,
         registrySha256: i === 4 ? hash("wrong-registry") : previous.kernel.priceRegistrySha256,
         pricingMethodVersion: i === 5 ? "wrong-method" : "server-api-price-equivalent-v0.6",
       }));
-      await recorder.recordAnalyticsV2CatalogRecompute(tx, schema, { eventNo, days: days.slice(0, -1) },
-        proofRun.runId, days.slice(0, -1), proofs);
+      await recorder.recordAnalyticsV2CatalogRecompute(tx, schema, { eventNo, days: proofDays },
+        proofRun.runId, proofDays, proofs);
     });
     await openSyntheticPublication(schema);
     const binding = origin.createOriginCatalogBinding({
@@ -1251,8 +1295,25 @@ test("PG: signed catalog public registry continuity across forward kernels", { s
       assert.deepEqual(beforeForwardWrite[0].payload.apiEquivalentSpend, expectedSpend,
         "the 39 origin serves the completed 37 proof before any 39 writer runs");
       assert.deepEqual(beforeForwardWrite[0].payload.totals, original.payload.totals);
-      assert.ok(beforeForwardWrite.slice(1).every((row) => row.payload.apiEquivalentSpend === undefined),
-        "wrong payload, source, exclusions, registry, method or missing proof must fail closed");
+      const lone = await headRow(schema, days[7]);
+      assert.deepEqual(beforeForwardWrite[7].payload.apiEquivalentSpend, { ...lone.payload.apiEquivalentSpend,
+        registrySha256: current.kernel.priceRegistrySha256 }, "a lone 37 proof remains usable");
+      for (const i of [1, 6]) {
+        const stored = await headRow(schema, days[i]);
+        assert.deepEqual(beforeForwardWrite[i].payload.apiEquivalentSpend, { ...stored.payload.apiEquivalentSpend,
+          registrySha256: kernel28.kernel.priceRegistrySha256 },
+          "invalid or missing 37 proof falls back to the independently valid 28 proof");
+      }
+      assert.ok(beforeForwardWrite.slice(2, 6).every((row) => row.payload.apiEquivalentSpend === undefined),
+        "wrong source, exclusions, registry or method must fail closed");
+      assert.ok(beforeForwardWrite.slice(8).every((row) => row.payload.apiEquivalentSpend === undefined),
+        "wrong payload or missing proof without a fallback must fail closed");
+      const narrow = await route.createAnalyticsV2CommunityDailyRoute({ pool, schema, clock: () => nowMs,
+        originMode: "fastpath-test", catalogBinding: binding }).handler(
+        new Request(`http://127.0.0.1/api/v1/community/daily?from=${days[0]}&to=${days[0]}`));
+      assert.equal(narrow.status, 200);
+      assert.deepEqual((await narrow.json()).days, [beforeForwardWrite[0]],
+        "the valid 37 proof takes precedence over 28 in both narrow and wide reads");
       assert.equal((await write(current)).state, "complete");
       assert.deepEqual(await read(), beforeForwardWrite, "the first 39 write preserves the public result");
       const head = metadata.headRows[0];
@@ -1296,7 +1357,17 @@ test("PG: signed catalog public registry continuity across forward kernels", { s
           "revocation does not restore the original fingerprint");
       }, { rollback: true });
       assert.deepEqual(await read(), beforeForwardWrite, "rolled-back evidence changes leave the proof intact");
-      const noSpend = async (message) => assert.ok((await read()).every((row) => row.payload.apiEquivalentSpend === undefined), message);
+      const noRetainedSpend = async (message) => {
+        const served = await read();
+        assert.deepEqual(served.map((row) => row.day), days);
+        for (const row of served) {
+          if (overlappingDays.includes(row.day)) {
+            const stored = await headRow(schema, row.day);
+            assert.deepEqual(row.payload.apiEquivalentSpend, { ...stored.payload.apiEquivalentSpend,
+              registrySha256: kernel28.kernel.priceRegistrySha256 }, message);
+          } else assert.equal(row.payload.apiEquivalentSpend, undefined, message);
+        }
+      };
       const pin = async (version, reason) => {
         const tx = await pool.connect();
         try { await catalogStore.setCatalogPin({ client: tx, schema, mode: "pinned", version, reason }); }
@@ -1304,9 +1375,9 @@ test("PG: signed catalog public registry continuity across forward kernels", { s
       };
       // Keep the origin snapshot deliberately stale across both pin transitions.
       await pin(1, "rollback");
-      await noSpend("a rollback invalidates the proof before the binding refreshes");
+      await noRetainedSpend("a rollback invalidates the 37 proof before the binding refreshes");
       await pin(3, "advance");
-      await noSpend("re-pinning the same version cannot revive a proof for the earlier event");
+      await noRetainedSpend("re-pinning cannot revive the 37 proof for the earlier event");
     } finally { binding.close(); }
   });
 });
