@@ -69,7 +69,9 @@ covered the application runtime.
 The independent check began at 06:23 UTC. It downloaded all six feeds,
 ten Electron download objects and both native Mac installers and manifests.
 Their sizes and SHA-256 digests matched the accepted release files.
-The updater operations finished with both locks released.
+The updater operations finished with both locks released. At 08:50 UTC
+a repeat check matched all six feed digests, the 20 GitHub asset digests
+and both installer checksums in the Homebrew cask.
 
 | Public feed | SHA-256 | Verified downloads |
 | --- | --- | --- |
@@ -171,6 +173,40 @@ checks found all three queue entries complete, including the original
 activation. Both replays retained the one existing daily aggregate.
 The owner-day, price and preview records used kernel 39 and v3. The
 temporary verification job was removed.
+
+### Retaining historical pricing evidence
+
+At 08:12 UTC the [first kernel 39 deployment](https://github.com/adamallcock/tibotattle/commit/986335b2a67b6a6ea85949ee68adf2bdbcc0e022)
+reached production. Before resuming scheduled analytics, we compared all
+456 public days with the last successful replay. The 63 days from
+September 19 through November 20, 2025 showed their older catalog labels
+again. Their amounts, usage, coverage, revisions and publication times
+were unchanged. The completion ledger still counted all 64 days.
+
+[The reader correction](https://github.com/adamallcock/tibotattle/pull/350)
+lets kernel 39 verify the existing kernel 37 evidence for this signed v3
+catalog. It checks the active pin, the original run, the pricing rules,
+the current published revision, its saved inputs and the exclusions.
+It cannot mark a date complete. A new pin or a different kernel needs
+its own evidence.
+
+In private staging, another full refresh processed one synthetic owner-day
+without refusals. No dates were queued. A database readback found one
+additional completed run, the same stored day, all three existing replay
+entries complete and the same signed selection.
+
+At 09:18 UTC [the updated reader](https://github.com/adamallcock/tibotattle/commit/313817df47028d6f5d5b19d5999c2516f1e9687f)
+reached production. The same 63 days still showed the older labels.
+A read-only count confirmed that every one of those days had two valid
+records against the same published revision. The reader had selected an
+earlier kernel 28 repricing before checking the signed kernel 37 result.
+
+[The ordering change](https://github.com/adamallcock/tibotattle/pull/351)
+checks current evidence first, then the compatible signed result, then
+the older repricing. A PostgreSQL regression test reproduced the overlap
+on the deployed code. It also checked how the reader handles a changed
+source, a missing proof, rollback and a new pin. The change leaves the
+price calculation, the stored evidence and the refresh job unchanged.
 
 [Catalog publication](../runbooks/2026-12-20-catalog-publication.md) ·
 [Hosted activation and recovery](../runbooks/2026-12-21-hosted-catalog-activation.md)
