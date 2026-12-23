@@ -199,6 +199,95 @@ test("catalog replay ignores an erased identity outside the fresh eligible roste
     }
   });
 
+test("catalog replay distinguishes read budget expiry from locked and source failures",
+  { skip: SKIP, timeout: 120_000 }, async (t) => {
+    const ctx = context("active"), client = await pool.connect();
+    const options = { schema: ctx.schema, nowMs: ctx.nowMs, days: [D1, D2] };
+    let clock = 0;
+    const dateNow = t.mock.method(Date, "now", () => clock);
+    const at = (elapsed) => ({
+      query(sql, binds) {
+        clock = elapsed;
+        return client.query(sql, binds);
+      },
+    });
+    try {
+      await client.query("BEGIN");
+      assert.match(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(at(60_000), options), /^[a-f0-9]{64}$/u);
+      clock = 0;
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(at(60_001), options),
+        (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET");
+      clock = 0;
+      assert.match(await modules.catalogReplay.readAnalyticsV2CatalogReplaySource(at(120_000),
+        { ...options, days: [D1] }), /^[a-f0-9]{64}$/u);
+      clock = 0;
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(at(120_001),
+        { ...options, days: [D1] }), (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET");
+      clock = 0;
+      assert.match((await modules.catalogReplay.readAnalyticsV2CatalogReplayProof(at(120_000), options)).digest, /^[a-f0-9]{64}$/u);
+      clock = 0;
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplayProof(at(120_001), options),
+        (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE");
+      clock = 0;
+      const sqlFailure = Object.assign(new Error("synthetic SQL failure"), { code: "57014" });
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource({
+        query() { throw sqlFailure; },
+      }, options), (error) => error === sqlFailure);
+      const contradictory = { query: (sql, binds) => sql.includes("storage_owner_erasure_receipts")
+        ? Promise.resolve({ rows: [{ "?column?": 1 }] }) : client.query(sql, binds) };
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(contradictory, options),
+        (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE");
+      // Expire after the fingerprint reader changes transaction-local settings.
+      // Its finally block must restore all three settings before returning.
+      const settings = async () => (await client.query("SELECT current_setting('plan_cache_mode') AS plan, "
+        + "current_setting('jit') AS jit, current_setting('work_mem') AS mem")).rows[0];
+      const beforeSettings = await settings();
+      let changed = false, restored = false;
+      const expiresInFingerprint = {
+        async query(sql, binds) {
+          const text = typeof sql === "string" ? sql : sql.text;
+          const result = await client.query(sql, binds);
+          if (text.includes("snapshot.plan_cache") && text.includes("current_setting('plan_cache_mode')")) {
+            changed = true;
+            clock = 60_001;
+          }
+          if (text.includes("snapshot.plan_cache") && text.includes("SELECT set_config(")) restored = true;
+          return result;
+        },
+      };
+      clock = 0;
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(expiresInFingerprint, options),
+        (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET");
+      assert.equal(changed, true);
+      assert.equal(restored, true);
+      assert.deepEqual(await settings(), beforeSettings);
+      clock = 0;
+      let inFingerprint = false, injected = false;
+      const failureDuringFingerprint = {
+        async query(sql, binds) {
+          const text = typeof sql === "string" ? sql : sql.text;
+          if (inFingerprint && !injected && !text.includes("snapshot.")) {
+            injected = true;
+            clock = 60_001;
+            throw sqlFailure;
+          }
+          const result = await client.query(sql, binds);
+          if (text.includes("snapshot.plan_cache") && text.includes("current_setting('plan_cache_mode')"))
+            inFingerprint = true;
+          return result;
+        },
+      };
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(failureDuringFingerprint, options),
+        (error) => error === sqlFailure);
+      assert.equal(injected, true);
+      assert.deepEqual(await settings(), beforeSettings);
+    } finally {
+      dateNow.mock.restore();
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
 test("catalog replay evidence changes when retained exclusions change under the source locks",
   { skip: SKIP, timeout: 120_000 }, async () => {
     const ctx = context("active"), client = await pool.connect();
@@ -1166,6 +1255,38 @@ test("READ-EXPANSION: base/candidate Maps and fingerprints match on one snapshot
     for (const ordinal of new Set(facts[0].rows.map((row) => row.sub_batch))) {
       const ids = facts[0].rows.filter((row) => row.sub_batch === ordinal).map((row) => row.fact_id);
       assert.deepEqual(ids, [...ids].sort((a, b) => a - b), "facts keep their physical id order within each batch");
+    }
+    // A recoverable grouped SQL failure must finish rollback/release, then
+    // enforce the replay budget before retrying at single-batch granularity.
+    let replayClock = 0, inReplayGroup = false, injectedReplayError = false, releasedReplayGroup = false, retriedReplay = false;
+    const replayNow = Date.now;
+    Date.now = () => replayClock;
+    try {
+      const replayClient = { query: async (...args) => {
+        const sql = typeof args[0] === "string" ? args[0] : args[0].text;
+        if (!injectedReplayError && inReplayGroup && sql.includes("occurrences.legacy_sources") && sql.includes("WITH ORDINALITY")) {
+          injectedReplayError = true;
+          return client.query("SELECT 1/0");
+        }
+        if (injectedReplayError && sql.includes("occurrences.legacy_sources")) retriedReplay = true;
+        const result = await client.query(...args);
+        if (sql.includes("SAVEPOINT analytics_v2_expansion") && !sql.includes("RELEASE") && !sql.includes("ROLLBACK")) inReplayGroup = true;
+        if (sql.includes("RELEASE SAVEPOINT analytics_v2_expansion")) inReplayGroup = false;
+        if (injectedReplayError && sql.includes("RELEASE SAVEPOINT analytics_v2_expansion")) {
+          releasedReplayGroup = true;
+          replayClock = 60_001;
+        }
+        return result;
+      } };
+      await assert.rejects(modules.catalogReplay.readAnalyticsV2CatalogReplaySource(replayClient,
+        { schema, nowMs: NOW_MS, days: [D1, D2] }),
+      (error) => error.code === "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET");
+      assert.equal(injectedReplayError, true);
+      assert.equal(releasedReplayGroup, true);
+      assert.equal(retriedReplay, false);
+      await client.query("SELECT 1");
+    } finally {
+      Date.now = replayNow;
     }
     const factSamples = facts[0].rows;
     const target = (index) => `event:readexp:${String(index).padStart(5, "0")}`;

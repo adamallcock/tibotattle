@@ -839,6 +839,8 @@ export interface WriteAnalyticsV2RunOptions {
   readonly catalogRecomputeDays?: { readonly eventNo: string; readonly days: readonly string[] };
   /** Snapshot identity of the retained evidence for a nonempty catalog replay. */
   readonly catalogReplaySourceSha256?: string;
+  /** A single queue head whose read budget expired before an exact proof existed. */
+  readonly catalogReplayBudgetBlockedDay?: string;
   /** The runtime (primary) schema holding the analytics_v2 tables. */
   readonly schema: string;
   /** Lowercase UUID naming this run (analytics_v2_runs.run_id). */

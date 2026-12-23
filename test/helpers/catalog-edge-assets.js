@@ -58,6 +58,7 @@ export async function createCatalogAssetSite(t, edge, trustedKeys) {
     let outbound = 0;
     const mf = new Miniflare({
       ip: "127.0.0.1", port: 0, modules: true, scriptPath: bundle.modulePath, modulesRoot: bundle.directory,
+      modulesRules: bundle.wasmModules.map((name) => ({ type: "CompiledWasm", include: [name] })),
       log: new Log(LogLevel.ERROR), cf: false,
       compatibilityDate: config.compatibility_date, compatibilityFlags: config.compatibility_flags,
       bindings: {

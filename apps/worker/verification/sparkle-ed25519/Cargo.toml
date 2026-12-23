@@ -1,0 +1,19 @@
+[package]
+name = "sparkle-ed25519-stream"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["hazmat"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

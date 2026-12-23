@@ -140,7 +140,7 @@ test("unavailable initial timing omits successful observations rather than fabri
 });
 
 function runFixture(stage, { noReadFailure = false, success = false, catalogModules = catalogModulesStub(),
-  catalogDays, events = [] } = {}) {
+  catalogDays, selectedDays = catalogDays, blockedDay, replayProof, events = [] } = {}) {
   const raw = failure();
   let closed = false;
   const pool = poolFor(async text => {
@@ -167,6 +167,7 @@ function runFixture(stage, { noReadFailure = false, success = false, catalogModu
     readAnalyticsV2CatalogReplaySource: async (_client, options) => {
       assert.equal(options.schema, "synthetic");
       assert.ok(Number.isSafeInteger(options.nowMs));
+      if (replayProof) return replayProof(_client, options);
       assert.deepEqual(options.days, [...catalogDays].sort());
       return "a".repeat(64);
     },
@@ -179,8 +180,10 @@ function runFixture(stage, { noReadFailure = false, success = false, catalogModu
       assert.equal(success, true, "failed reads must never write");
       assert.deepEqual(options.catalogGuard, { manifestVersion: 1, manifestDigest: null }, "the write names the bound catalog");
       if (catalogDays !== undefined) {
-        assert.deepEqual(options.catalogRecomputeDays, { eventNo: "5", days: [...catalogDays].sort() });
-        assert.equal(options.catalogReplaySourceSha256, catalogDays.length ? "a".repeat(64) : undefined);
+        assert.deepEqual(options.catalogRecomputeDays, { eventNo: "5", days: [...selectedDays].sort() });
+        assert.equal(options.catalogReplaySourceSha256, selectedDays.length ? "a".repeat(64) : undefined);
+        assert.equal(options.catalogReplayBudgetBlockedDay, blockedDay);
+        if (blockedDay !== undefined) assert.equal(Object.hasOwn(options, "catalogReplaySourceSha256"), false);
       }
       return { state: "complete", runId: "synthetic-run", owners: 0, ownerDays: 0, retainedOwners: 0, refusals: 0,
         publication: { published: 0, unchanged: [], stampOnlyKept: 0, blocked: 0, ownerSets: null }, cursor: null,
@@ -189,7 +192,7 @@ function runFixture(stage, { noReadFailure = false, success = false, catalogModu
   };
   const pipeline = {
     read: async ({ pool, catalogDays: days }) => {
-      if (catalogDays !== undefined) assert.deepEqual(days, [...catalogDays].sort());
+      if (catalogDays !== undefined) assert.deepEqual(days, [...selectedDays].sort());
       return stage === "read" ? readCall(pool) : { pool };
     },
     compute: async (inputs, options) => {
@@ -362,4 +365,55 @@ test("a pinned catalog requeues its reviewed days and records the exact event on
   const receipt = await fixture.run();
   assert.equal(receipt.status, "ok");
   assert.equal(receipt.catalog.pinEventNo, 5);
+});
+
+const replaySelection = { ...COMPILED_SELECTION, pinEventNo: 5, pin: { mode: "pinned", version: 1 } };
+const fairDays = ["2026-09-29", "2026-09-25", "2026-09-28", "2026-09-24", "2026-09-27"];
+const budget = () => Object.assign(new Error("synthetic budget"), { code: "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET" });
+
+test("catalog proof retries only fair prefixes and writes the matching selected digest", async () => {
+  const calls = [];
+  let snapshot;
+  const fixture = runFixture("compute", { success: true, catalogModules: catalogModulesStub({ selection: replaySelection }),
+    catalogDays: fairDays, selectedDays: fairDays.slice(0, 2), replayProof: async (client, options) => {
+      snapshot ??= client;
+      assert.equal(client, snapshot);
+      calls.push([...options.days]);
+      if (options.days.length > 2) throw budget();
+      return "a".repeat(64);
+    } });
+  assert.equal((await fixture.run()).status, "ok");
+  assert.deepEqual(calls, [5, 2].map(n => fairDays.slice(0, n).sort()));
+});
+
+for (const size of [1, 5, 64]) test(`catalog proof blocks only the fair head after exhausting ${size} dates`, async () => {
+  const days = Array.from({ length: size }, (_, i) => new Date(Date.UTC(2026, 0, 1 + size - i)).toISOString().slice(0, 10));
+  const calls = [];
+  const fixture = runFixture("compute", { success: true, catalogModules: catalogModulesStub({ selection: replaySelection }),
+    catalogDays: days, selectedDays: [], blockedDay: days[0],
+    replayProof: async (_client, options) => { calls.push([...options.days]); throw budget(); } });
+  assert.equal((await fixture.run()).status, "ok");
+  const counts = [];
+  for (let n = size;; n = Math.max(1, Math.floor(n / 2))) {
+    counts.push(n);
+    if (n === 1) break;
+  }
+  assert.deepEqual(calls, counts.map(n => days.slice(0, n).sort()));
+  assert.equal(fixture.closed(), true);
+});
+
+for (const fault of [
+  Object.assign(new Error("synthetic source"), { code: "ANALYTICS_V2_CATALOG_REPLAY_SOURCE_UNAVAILABLE" }),
+  Object.assign(new Error("synthetic SQL"), { code: "57014", sqlState: "57014" }),
+  Object.assign(new Error("synthetic budget"), { code: "ANALYTICS_V2_CATALOG_REPLAY_READ_BUDGET", sqlState: "57014" }),
+]) test(`catalog proof propagates nonbudget or SQL failure ${fault.code}`, async () => {
+  let calls = 0;
+  const fixture = runFixture("compute", { success: true, catalogModules: catalogModulesStub({ selection: replaySelection }),
+    catalogDays: fairDays, replayProof: async () => { calls++; throw fault; } });
+  await assert.rejects(fixture.run(), error => {
+    assert.equal(error.phase, "read");
+    assert.equal(error.code, fault.code === "57014" ? "ANALYTICS_V2_REFRESH_FAILED" : fault.code);
+    return true;
+  });
+  assert.equal(calls, 1);
 });

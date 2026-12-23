@@ -68,6 +68,25 @@ export function bundleExportNames(source) {
     .map((entry) => entry.split(/\s+as\s+/u).at(-1)).sort();
 }
 
+/** Validate the only static WASM import accepted by the local Worker harness. */
+export async function validateSparkleWasmModules(source, outdir, tree) {
+  // Wrangler emits the static Sparkle import as <sha1>-sparkle-ed25519.wasm.
+  // Only this reviewed module may be loaded by the local workerd harness.
+  const wasmImports = [...source.matchAll(/\bfrom\s+["'](\.\/[^"']+\.wasm)["']/gu)].map((match) => match[1]);
+  const wasmModules = [];
+  for (const specifier of new Set(wasmImports)) {
+    const match = /^\.\/([a-f0-9]{40})-sparkle-ed25519\.wasm$/u.exec(specifier);
+    if (match === null) throw bundleError("EDGE_BUNDLE_WASM_UNEXPECTED");
+    const bytes = await readFile(join(outdir, specifier));
+    const expected = await readFile(join(tree, "src", "sparkle-ed25519.wasm"));
+    if (!bytes.equals(expected) || createHash("sha1").update(bytes).digest("hex") !== match[1]) {
+      throw bundleError("EDGE_BUNDLE_WASM_DRIFT");
+    }
+    wasmModules.push(specifier.slice(2));
+  }
+  return Object.freeze(wasmModules);
+}
+
 /**
  * Builds one bundle and returns {directory, modulePath, main, sha256,
  * contractSha256, exports, cleanup}. The caller disposes it with cleanup().
@@ -108,9 +127,11 @@ export async function buildEdgeBundle({
     const modulePath = join(outdir, entryName);
     if (!existsSync(modulePath)) throw bundleError("EDGE_BUNDLE_OUTPUT_MISSING", { entryName });
     const source = await readFile(modulePath, "utf8");
+    const wasmModules = await validateSparkleWasmModules(source, outdir, tree);
     return Object.freeze({
       directory: outdir,
       modulePath,
+      wasmModules: Object.freeze(wasmModules),
       main,
       tree,
       sha256: createHash("sha256").update(source).digest("hex"),

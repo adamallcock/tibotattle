@@ -141,13 +141,22 @@ class FakeR2Bucket {
     }
     return {
       ...metadata,
-      arrayBuffer: async () => object.bytes.slice().buffer,
+      arrayBuffer: async () => {
+        // A production Intel disk image exceeded the Worker buffer limit.
+        if (key.endsWith(".dmg")) throw new Error("Disk images require streaming");
+        return object.bytes.slice().buffer;
+      },
       bytes: async () => object.bytes.slice(),
       text: async () => new TextDecoder().decode(object.bytes),
       blob: async () => new Blob([object.bytes]),
       json: async () => JSON.parse(new TextDecoder().decode(object.bytes)),
       get body() {
-        return new ReadableStream<Uint8Array>();
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(object.bytes.slice());
+            controller.close();
+          },
+        });
       },
       bodyUsed: false,
       writeHttpMetadata: metadata.writeHttpMetadata,

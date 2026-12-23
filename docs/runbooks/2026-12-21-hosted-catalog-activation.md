@@ -21,7 +21,7 @@ digests before planning any change. Match them to the reviewed sources.
 | Surface | Integration base | What to check before the first update |
 | --- | --- | --- |
 | Desktop and main | `cec142203` | Ship a compatible app with the pinned v3 digest. Released 0.1.33 retains eligible names and does not poll. |
-| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 37 and the 80 primary plus seven catalog migrations. |
+| Serving API | `2272e70e7` | Use the API integration with the existing correction and performance paths. Verify analytics kernel 39 for the replay repair and the 80 primary plus seven catalog migrations. |
 | Website and edge | `3358cc6fb` | Use the edge integration, including the typed GCP proxy, new comparison readers and monotonic feed checks. Preserve the coordinated installer descriptor. |
 
 ### Catalog first, then the optional refresh change
@@ -30,22 +30,25 @@ digests before planning any change. Match them to the reviewed sources.
    Reconcile duplicate occurrences before looking up a reviewed model.
    A name or a new price cannot fill in missing effort or add an event.
 2. Compare every stored kernel and digest with the serving registry before
-   rollout. The catalog API preserves the released entries through 34,
-   includes the desktop entries 35 and 36 and uses 37 for the service.
-   Apply the matching migrations and grants. Qualify the origin, jobs and
-   public readers together. Complete the baseline replay below before
-   promoting a price change.
+   rollout. The service first used kernel 37 for the signed catalog. The
+   replay repair retains the exact catalog-first rehearsal entry 38 from
+   `c0846357c` and runs kernel 39. A database can advance directly from
+   37 to 39. Registering the earlier identity does not enable the optional
+   refresh code. The changed archive selection in `store-owner-sets.ts`
+   requires a new identity even though the pricing method is unchanged.
+   Check both refresh and reprice writers against the highest stored run.
+   Apply matching migrations and grants and verify the origin, jobs and
+   readers together. Complete baseline replay before a new price change.
 3. Integrate any scoped historical recovery after the catalog service.
-   The rehearsal with `e69af3dc2` needs the same database history and
-   kernel 37. Keep the owner's existing preview, confirmation and retry
-   checks. Regenerate the preview under the active catalog and verify the
-   exact affected days. A catalog rollout alone authorizes no recovery.
+   The rehearsal with `e69af3dc2` predates the repair. Rebuild on the
+   repaired service and retain the owner's preview, confirmation and
+   retry checks. Regenerate the preview under the active catalog and
+   verify the exact affected days. Catalog rollout authorizes no recovery.
 4. Keep the refresh optimization separate until its performance and parity
-   checks pass on the chosen source. The catalog-first rehearsal retains
-   1 through 37 and assigns the combined calculation 38. It keeps both
-   migration histories. The original experiment at `fdc4287c2` and the
-   reverse-order rehearsal at `4ac10aabb` use different identities from
-   36 onward. Never mix those histories.
+   checks pass on the repaired source. Preserve the catalog-first registry
+   through 39 and the main entry 40. Append a new identity for a changed
+   combined build. The original experiment at `fdc4287c2` and the reverse
+   rehearsal at `4ac10aabb` diverge at 36. Never mix those histories.
 
 If a source or stored digest differs, stop and rebuild on the actual
 history. Append any new identity and repeat the upgrade, replay and stale
@@ -53,8 +56,8 @@ writer checks. Once a newer kernel has written a run, an older image may
 no longer write. Recover with compatible forward code. A catalog rollback
 selects earlier signed data or built-in pricing through the current code.
 
-The main-only rehearsal uses kernel 36, 78 primary migrations and six
-catalog migrations. The API's extra catalog migration covers performance
+The main-only rehearsal advances from kernel 36 to 40 and retains
+78 primary migrations and six catalog migrations. The API's extra catalog migration covers performance
 stamps. The two database histories are distinct. The production migration
 job verifies and applies the primary series first, then the catalog series,
 and verifies their separate histories and grants. Use the reviewed image
@@ -396,18 +399,44 @@ together. A successful pin does not establish completed replay.
 ## Verify replay and promote
 
 Run the normal full refresh with the reviewed image and job settings.
-Verify the expected kernel, manifest version and completed full run in the
-terminal receipt. A successful process exit with `LOCK_HELD` means the job
-did no work. A refresh attempts at most 64 queued dates. Budget at least
-one full run per 64 dates, rounded up, using observed full-run durations.
+Keep runs serial and check `run_catalog_operator --execute -- status`
+between runs. Verify the kernel, selected version and completed full run
+in the terminal receipt. A successful process exit with `LOCK_HELD`
+means the job did no work.
 
-Keep the runs serial. Use `run_catalog_operator --execute -- status` to
-verify progress before each additional run. `recompute.days` equals
-`completed` plus `pending`. `attemptedPending` counts outstanding dates the
-job already tried. A missing summary cannot establish completion.
-Investigate persistent pending work before promotion.
+A refresh attempts at most 64 queued dates. Forecast progress from the
+observed time per run, the number of dates actually completed and the
+remaining workload. Dividing the queue by 64 gives only a lower bound
+on the number of runs. Take unattempted dates first, followed
+by the least recently attempted. The refresh stops the initial batch before
+a calendar gap or when another day would take the published usage estimate
+above 40,000 events. Even a larger first day gets its own check. Earlier
+public counts only estimate work. Missing counts do not remove a date
+from consideration.
 
-A missing source, exclusion change or erasure must never
+If a multi-day source check takes more than 60 seconds, the refresh
+halves the batch in queue order and checks that prefix again in the same
+snapshot. A single date and the locked recheck retain their 120-second
+limit. The reader checks elapsed time between queries and expansion
+groups. If even one day exceeds the initial read budget, the full refresh
+can publish other eligible work. It lists that date as blocked and keeps
+the prior head, contributions, owner data, archived price inputs and
+cache entries for that date intact. Under pin protection it verifies that the date
+still leads the queue and records only an attempt. Untried dates proceed
+first. On subsequent runs, an ordinary candidate for a previously attempted
+date cannot replace its data while that replay remains pending outside
+the selected batch. Each blocked date still needs a verified replay.
+
+The refresh compares the exact selected evidence under lock. Only the
+publication transaction records attempts and completions. A locked
+timeout, source error, conflicting erasure, database failure or changed
+evidence still stops publication. A failed read can leave all attempt
+counts unchanged. Inspect the failure phase and queue before retrying.
+
+`recompute.days` equals `completed` plus `pending`.
+`attemptedPending` counts pending days already tried. A missing
+summary is not completion evidence. Investigate persistent pending work
+before promotion. A missing source, exclusion change or erasure must never
 be replaced with a zero. Preserve earlier published amounts and their
 verified identity while replacements are pending. A retained day may name
 a prior signed manifest or the exact compiled price registry and method.
