@@ -205,6 +205,13 @@ jobs:
             --support-url https://tibotattle.com/docs.html \
             --social-image "$social_card" > /dev/null
 
+      - name: Verify the reproducible Sparkle signature verifier
+        if: matrix.shard == 'checks'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.90.0 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          RUSTUP_TOOLCHAIN=1.90.0 node apps/worker/verification/sparkle-ed25519/build.mjs --check
+
       - name: Run the canonical Worker partition
         run: node apps/worker/scripts/ci-worker-suite.mjs --shard "$WORKER_SUITE_SHARD"
 

@@ -1,8 +1,8 @@
 # Sparkle streaming signature verification
 
 This module verifies ordinary detached Ed25519 signatures over a stream of
-public installer bytes. It uses the pinned ed25519-dalek 2.2.0
-`verify_stream` API and curve25519-dalek 4.1.3. The wrapper rejects weak
+public installer bytes. It uses the pinned ed25519-dalek 3.0.0
+`verify_stream` API and curve25519-dalek 5.1.0. The wrapper rejects weak
 public keys and small-order signature points as in dalek's `verify_strict`.
 The dalek verifier checks the signature scalar and compares the computed
 encoded point. This is ordinary Ed25519, with no prehash variant.
@@ -33,3 +33,7 @@ checks the compiler version. The test compares ordinary Node Ed25519
 signatures with the module, including a synthetic 134,249,920-byte message,
 corrupted messages and signatures, weak keys, invalid lengths and state
 reset. The source and lockfile are the authority for the generated file.
+
+The Worker check runs the interop tests through `npm run sparkle:verify`.
+The hosted backend CI checks shard on the main branch also rebuilds the
+module and compares its exact bytes before running the Worker partition.

@@ -57,6 +57,12 @@ const WORKER_ZSH_STEP = Object.freeze({
   run: "set -euo pipefail\nsudo apt-get update\nsudo apt-get install --yes --no-install-recommends zsh\nzsh --version\n",
 });
 const isWorkerZshStep = (step) => JSON.stringify(step) === JSON.stringify(WORKER_ZSH_STEP);
+const WORKER_SPARKLE_BUILD_STEP = Object.freeze({
+  name: "Verify the reproducible Sparkle signature verifier",
+  if: "matrix.shard == 'checks'",
+  run: "set -euo pipefail\nrustup toolchain install 1.90.0 --profile minimal --target wasm32-unknown-unknown --no-self-update\nRUSTUP_TOOLCHAIN=1.90.0 node apps/worker/verification/sparkle-ed25519/build.mjs --check\n",
+});
+const isWorkerSparkleBuildStep = (step) => JSON.stringify(step) === JSON.stringify(WORKER_SPARKLE_BUILD_STEP);
 const WORKER_AGGREGATE_JOB = "worker-complete";
 const WORKER_AGGREGATE_CONTRACT = Object.freeze({
   name: "Worker gate",
@@ -269,13 +275,18 @@ function workerShardFailures(workflow) {
       || job?.if !== undefined || job?.["continue-on-error"] !== undefined
       || !Array.isArray(job?.steps)
       || job.steps.some((step) => step["continue-on-error"] !== undefined
-        || (step.if !== undefined && !(step.if === "always()" && step.run === STOP_POSTGRES) && !isWorkerZshStep(step)))
+        || (step.if !== undefined && !(step.if === "always()" && step.run === STOP_POSTGRES) && !isWorkerZshStep(step) && !isWorkerSparkleBuildStep(step)))
       || runs(job).filter((command) => command === WORKER_SHARD_COMMAND).length !== 1) {
     failures.push("Worker partitions must run the closed selector without conditional or tolerated failures");
   }
   const zshSteps = job?.steps?.filter(isWorkerZshStep) ?? [];
   if (zshSteps.length !== 1 || job.steps.indexOf(zshSteps[0]) >= job.steps.findIndex((step) => step.run === WORKER_SHARD_COMMAND)) {
     failures.push("Worker checks must install and verify zsh before running the canonical partition");
+  }
+  const sparkleBuildSteps = job?.steps?.filter(isWorkerSparkleBuildStep) ?? [];
+  if (sparkleBuildSteps.length !== 1
+      || job.steps.indexOf(sparkleBuildSteps[0]) >= job.steps.findIndex((step) => step.run === WORKER_SHARD_COMMAND)) {
+    failures.push("Worker checks must rebuild and compare the pinned Sparkle verifier before the canonical partition");
   }
   if (JSON.stringify(workflow.jobs[WORKER_AGGREGATE_JOB]) !== JSON.stringify(WORKER_AGGREGATE_CONTRACT)) {
     failures.push("Worker gate must always require the successful result of every partition");
@@ -423,7 +434,7 @@ test("execution jobs run every Worker and PostgreSQL partition and the unchanged
 
     const last = job.steps.at(-1);
     assert.deepEqual([last.if, last.run?.trim()], ["always()", STOP_POSTGRES], `${id} always stops PostgreSQL`);
-    assert.equal(job.steps.filter((step) => step.if !== undefined).length, id === "worker-gate" || id === "postgres-17-suite" ? 2 : 1,
+    assert.equal(job.steps.filter((step) => step.if !== undefined).length, id === "worker-gate" ? 3 : id === "postgres-17-suite" ? 2 : 1,
       `${id} has only its reviewed conditional prerequisite and cleanup steps`);
   }
   const worker = runs(workflow.jobs["worker-gate"]);
@@ -462,6 +473,29 @@ test("the Worker checks route requires a working zsh before its production-tier 
     const copy = structuredClone(workflow);
     const steps = copy.jobs["worker-gate"].steps;
     mutate(steps, steps.findIndex(isWorkerZshStep));
+    assert.ok(workerShardFailures(copy).length > 0);
+  }
+});
+
+test("the Worker checks route requires the pinned Sparkle verifier rebuild before the canonical partition", async () => {
+  const { workflow } = await loadWorkflow();
+  assert.deepEqual(workerShardFailures(workflow), []);
+  for (const mutate of [
+    (steps, index) => steps.splice(index, 1),
+    (steps, index) => steps.push(structuredClone(steps[index])),
+    (steps, index) => { delete steps[index].if; },
+    (steps, index) => { steps[index].if = "matrix.shard == 'analytics'"; },
+    (steps, index) => { steps[index]["continue-on-error"] = true; },
+    (steps, index) => { steps[index].run = steps[index].run.replace("set -euo pipefail\n", ""); },
+    (steps, index) => { steps[index].run = steps[index].run.replace("1.90.0", "stable"); },
+    (steps, index) => { steps[index].run = steps[index].run.replace("--target wasm32-unknown-unknown ", ""); },
+    (steps, index) => { steps[index].run = steps[index].run.replace("--check", "--write"); },
+    (steps, index) => { steps[index].run = steps[index].run.replace("--check", "--check || true"); },
+    (steps, index) => steps.push(...steps.splice(index, 1)),
+  ]) {
+    const copy = structuredClone(workflow);
+    const steps = copy.jobs["worker-gate"].steps;
+    mutate(steps, steps.findIndex(isWorkerSparkleBuildStep));
     assert.ok(workerShardFailures(copy).length > 0);
   }
 });
