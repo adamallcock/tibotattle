@@ -208,5 +208,36 @@ on the deployed code. It also checked how the reader handles a changed
 source, a missing proof, rollback and a new pin. The change leaves the
 price calculation, the stored evidence and the refresh job unchanged.
 
+The staging revision passed the access and readiness checks. Its full
+refresh processed the same synthetic owner-day with no blocked dates or
+refusals. A second database check found only the expected new run. The
+three existing replay entries remained complete and the saved aggregate
+was unchanged.
+
+All 14 pull request checks passed. In the [post-merge run](https://github.com/adamallcock/tibotattle/actions/runs/51302777402),
+a separate test of a census with 1,025 contributors exceeded its 30-second
+timeout. The complete test file passed three times locally. The same
+[CI partition](https://github.com/adamallcock/tibotattle/actions/runs/51302777402/job/158499267558)
+passed all 1,642 tests on the second attempt, with the original limit.
+The contributor test took 12.6 seconds. All 14 post-merge checks passed.
+
+At 10:47:54 UTC [the corrected API reader](https://github.com/adamallcock/tibotattle/commit/8a6f2b972bd3d203a91629b3ad570c38635ba550)
+reached all production traffic. Its five jobs used the same image. The
+website revision, migration manifest and refresh settings were unchanged.
+Maintenance resumed and completed a scheduled run.
+
+The signed v3 selection still had 64 completed dates and 392 pending.
+Every one of the 456 daily payloads matched the last good baseline from
+the first signed refresh. Four additional requests with different date
+ranges missed the edge cache and independently matched the same records.
+Relative to the preceding reader, the 63 dates regained the signed
+catalog label without a change to usage, amounts, coverage, pricing
+method, release time or revision. All 12 performance views reported v3.
+The allowance preview covered 66 dates.
+
+The daily refresh schedule resumed at its previous 03:00 UTC setting.
+The first full refresh on the repaired service started at 10:50 UTC
+with the same four workers and no configuration overrides.
+
 [Catalog publication](../runbooks/2026-12-20-catalog-publication.md) ·
 [Hosted activation and recovery](../runbooks/2026-12-21-hosted-catalog-activation.md)

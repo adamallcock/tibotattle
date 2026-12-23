@@ -44,7 +44,7 @@ Check the running revision and current branch before making changes.
 | Work | Branch | Verified source |
 | --- | --- | --- |
 | App, companion and shared packages | [main](https://github.com/adamallcock/tibotattle/tree/main) | [v0.1.34](https://github.com/adamallcock/tibotattle/tree/v0.1.34), same tree as [#344](https://github.com/adamallcock/tibotattle/pull/344) |
-| Production API, PostgreSQL and analytics | [codex/remote-model-catalog-api](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-api) | [7f3ff20b8](https://github.com/adamallcock/tibotattle/commit/7f3ff20b89c45aeab8174a65a635dd08de435bbb) |
+| Production API, PostgreSQL and analytics | [codex/remote-model-catalog-api](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-api) | [8a6f2b972](https://github.com/adamallcock/tibotattle/commit/8a6f2b972bd3d203a91629b3ad570c38635ba550) |
 | Website and Cloudflare edge | [codex/remote-model-catalog-edge](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-edge) | [c3334e9ac](https://github.com/adamallcock/tibotattle/commit/c3334e9aca7a5f6605cdeac8baf38d819d7486a0) |
 
 Use the [publication runbook](./runbooks/2026-12-20-catalog-publication.md)
