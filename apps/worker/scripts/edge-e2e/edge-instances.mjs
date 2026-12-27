@@ -313,6 +313,9 @@ async function startMiniflare({ bundle, bindings, d1Databases = [], r2Buckets = 
     modules: true,
     scriptPath: bundle.modulePath,
     modulesRoot: bundle.directory,
+    // The release edge imports the Wrangler-emitted Sparkle verifier.
+    // Load its real module in workerd for both proxy and reference instances.
+    modulesRules: [{ type: "CompiledWasm", include: ["**/*-sparkle-ed25519.wasm"] }],
     compatibilityDate: EDGE_E2E_COMPATIBILITY.date,
     compatibilityFlags: [...EDGE_E2E_COMPATIBILITY.flags],
     bindings,
@@ -325,8 +328,14 @@ async function startMiniflare({ bundle, bindings, d1Databases = [], r2Buckets = 
     structuredWorkerdLogs: true,
     handleStructuredLogs: ({ level, message }) => { logs.push({ level, message }); },
   });
-  await mf.ready;
-  return mf;
+  try {
+    await mf.ready;
+    return mf;
+  } catch (error) {
+    // Failed module resolution happens before the suite owns this instance.
+    await mf.dispose().catch(() => {});
+    throw error;
+  }
 }
 
 function instanceApi(mf, logs, extra) {
