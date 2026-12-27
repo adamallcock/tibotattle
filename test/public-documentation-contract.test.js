@@ -13,6 +13,17 @@ function exactStringLiterals(source) {
     .map(([, value]) => value);
 }
 
+test("both documented scale commands select the local calculator cases and JSON reporter", async () => {
+  const { scripts } = JSON.parse(await text("apps/worker/package.json"));
+  const command = scripts["test:scale"];
+  assert.match(command, /^vitest run test\/calculator-scale\.spec\.ts(?:\s|$)/u);
+  assert.match(command, /--reporter=\.\/test\/helpers\/scale-reporter\.mjs(?:\s|$)/u);
+  assert.match(await text("apps/worker/test/calculator-scale.spec.ts"), /calculatorScale/u);
+  assert.match(await text("apps/worker/test/helpers/scale-reporter.mjs"), /synthetic_calculator_scale/u);
+  assert.match(await text("apps/worker/README.md"), /`npm run test:scale`/u);
+  assert.match(await text("docs/runbooks/production-operations.md"), /`npm --prefix apps\/worker run test:scale`/u);
+});
+
 test("Mac installation guidance separates both supported cask targets from the pinned build host", async () => {
   const readme = await text("README.md");
   const guide = await text("docs/user-guide.md");

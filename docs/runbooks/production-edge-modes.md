@@ -7,18 +7,16 @@ status: maintained
 
 # Production edge modes
 
-> **Not yet operational.** This runbook becomes operational at P1, the first
-> typed worker-mode edge deploy from the edge-port line. Until then,
-> [Production service operations](./production-operations.md) governs every
-> Cloudflare operation, and its Cloudflare sections stay authoritative after P1
-> wherever this runbook does not replace them. Nothing here authorizes a deploy,
-> a secret change, a writer fence, a GCP write or a cutover; each is a separate
-> owner-authorized operation. The E10 deploy flags and the E12 commands below
-> are those merged on `claude/gcp-fp-edge`. Use a command only on a line that
-> carries the change implementing it, and take its exact flags from that
-> line's code.
+> **Check the target first.** The [release record](../current-status.md#where-to-start-after-this-release)
+> identifies separate edge and origin revisions. Use the verified serving
+> line and inspect its command flags. The P1 and edge-port steps below
+> describe the original rollout. For a site change on the deployed edge,
+> use the [typed web-only release procedure](./2026-08-17-web-only-release.md#once-production-runs-the-edge-entry).
+> [Production service operations](./production-operations.md) governs other
+> Cloudflare work. Deploys, secret changes, writer fences, GCP writes and
+> cutovers each require separate owner authorization.
 
-It covers the three modes of the production Worker's thin edge (`worker`,
+This runbook covers the three modes of the production Worker's thin edge (`worker`,
 `fenced` and `gcp`), their typed deploys, the edge secrets, the writer fence,
 the brake and the abort, the pre-gcp verifier, web-only releases in gcp mode,
 and the local proof.
@@ -58,10 +56,9 @@ Authority:
 
 ## 1. Source line and local gates
 
-- Deploy the edge only from `claude/edge-port-<date>`. The integration lead cuts
-  it from the owner-designated production release line (OD-E1). That line must
-  contain `d43c8f92` and the live `DEPLOYMENT_SOURCE_COMMIT`. The edge files on
-  it are blob-identical to the fast-path line.
+- Use the owner-designated edge release line with the live `DEPLOYMENT_SOURCE_COMMIT`
+  in its history. The initial `claude/edge-port-<date>` cut (OD-E1) also
+  required `d43c8f92` and edge files identical to the fast-path line.
 - With OD-E2, E10 refuses `EDGE_MODE_SOURCE_NOT_DESCENDANT` for a source that
   does not descend from the live commit.
 - Before any edge deploy, run on the deploy commit the local validation in

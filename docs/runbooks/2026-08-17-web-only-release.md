@@ -222,10 +222,11 @@ checkout or a previously built directory as evidence for this candidate.
 
 ## 4. Deploy only after explicit production authorization
 
-Before P1 this is the only web-only deploy entry point. It validates the
-receipt, repeat checks the candidate scope, and invokes the typed production
-immutable-snapshot safeguards. It is still a Worker deployment, so it requires
-the normal production credentials and explicit authorization.
+**For the deployed edge**, use the [edge-mode procedure below](#once-production-runs-the-edge-entry).
+Verify the [serving revision](../current-status.md#where-to-start-after-this-release)
+and live mode before selecting a command. The earlier wrapper in this section
+is for pre-edge Workers only. Both paths require production credentials,
+an exact reviewed receipt and explicit deployment authorization.
 
 The receipt's exact `baseCommit` is forwarded as the reviewed production
 predecessor. Under the shared deployment lock, live health must still name that

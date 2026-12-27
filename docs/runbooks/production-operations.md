@@ -7,8 +7,13 @@ status: operational
 
 # Production service operations
 
-This is the current service-operations runbook for the Cloudflare Worker behind
-`tibotattle.com` and `admin.tibotattle.com`. It covers observation, deployment,
+Start by matching the [service revisions](../current-status.md#where-to-start-after-this-release)
+and storage backend to the target. The Cloudflare edge and the Google Cloud
+origin have separate release histories. D1 procedures below apply only to
+the D1-backed Worker and the named Cloudflare resources. Do not use them to
+inspect or change PostgreSQL data.
+
+This runbook covers Cloudflare observation, deployment,
 schema gates, private owner erasure, incident containment, and recovery. It does
 not authorize credentials, remote writes, migrations, releases, or updater
 publication; those remain explicit owner operations.
@@ -28,9 +33,9 @@ website writes to this runbook's existing guarded deployment path.
 The production Worker's thin edge has its own runbook,
 [production edge modes](./production-edge-modes.md). It covers typed
 `--edge-mode` deploys, reconciliation and recovery, the release-guard D1, the
-edge secrets, the writer fence and the brake. That runbook is not operational
-until P1, the first typed worker-mode edge deploy. Until then this runbook
-governs every Cloudflare operation.
+edge secrets, the writer fence and the brake. Use the edge checkout for
+typed site releases and the [hosted catalog runbook](2026-12-21-hosted-catalog-activation.md#choose-the-correct-source)
+to identify the corresponding origin.
 
 
 ## Temporary migration liveness
@@ -189,9 +194,12 @@ pages, not telemetry. Capture and direct cohort readers batch payload reads
 instead of issuing one query per contributor. Final exact medians still require
 the complete captured cohort; they are not additive per-account totals.
 
-The isolated `npm --prefix apps/worker run test:scale` qualification measures
-100/500/1,000 synthetic contributors without hosted traffic. Read its receipt
-for workload-specific throughput: local drain time omits scheduled waiting and
+From the repository root, install the Worker dependencies with
+`npm --prefix apps/worker ci`, then run `npm --prefix apps/worker run test:scale`.
+The local D1 test prints one JSON record for each passing case with 100,
+500 or 1,000 synthetic contributors. It sends no hosted traffic. See the
+[workload and measurement limits](../reviews/2026-09-08-thousand-contributor-qualification.md).
+Local drain time omits scheduled waiting and
 is not production CPU or latency. The unchanged one-minute cron and shared
 mandatory-work budget limit cold-start catch-up. History still enumerates a
 bounded complete eligible cohort (at most 1,024 contributors, excluding empty
@@ -373,8 +381,9 @@ private payloads, or session content in an incident note.
 
 ## Local validation before an owner deploy
 
-From the repository root, with the pinned root and Worker dependencies already
-installed:
+Complete the [developer setup](../../CONTRIBUTING.md#developer-setup) and
+[Worker prerequisites](../../apps/worker/README.md#validation) first. Then
+run the following from the repository root.
 
 ```bash
 npm run docs:check
