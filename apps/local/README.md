@@ -74,7 +74,7 @@ not wait for it. A validated last-authoritative snapshot may supply retained
 figures, labelled with their original provenance and the current projection's
 unavailable state. Without a valid saved snapshot, missing history remains
 unavailable. Automatic lightweight refresh publishes current quota/headline
-evidence without advancing retained history. Manual **Refresh** updates quota
+evidence without advancing retained history. **Update local usage** updates quota
 and detailed accounting together, replacing retained or unavailable details
 only after its generation-bound full projection completes.
 
@@ -122,7 +122,8 @@ not a verified installed release or hosted deployment.
 ## Electron developer app
 
 The Electron shell starts this loopback companion and displays the same local
-dashboard. Build a development package with `npm run package:electron:development`.
+dashboard. Follow the [development packaging steps](../../README.md#build-from-source-developers)
+from a clean checkout with Node.js 26.2.0.
 The production release procedure and separate installed-app qualification are
 in the [macOS release runbook](../../docs/runbooks/macos-stable-release-runbook.md).
 The signed Electron app retains compatible native state and uses the ordinary
@@ -137,9 +138,10 @@ On first use:
 3. let Electron refresh after the dashboard's first paint; it
    chooses detailed ingestion when the trusted unified-index publication is
    missing, invalid, in the future or at least one hour old, and quick
-   quota/headline refresh when it is recent; or choose **Refresh** in a standalone browser
-   development session;
-4. during manual **Refresh**, keep reading as
+   quota/headline refresh when it is recent. In a standalone browser,
+   choose **Analyze local usage** for the first scan, **Continue local analysis**
+   after a bounded pause or **Update local usage** for a new pass.
+4. During a manual update, keep reading as
    TiboTattle continues bounded slices under that original action, or choose
    **Cancel** and resume later; and
 5. review the privacy-safe local results; then
@@ -282,13 +284,13 @@ USAGE_MONITOR_PORT=8791 \
 node ./apps/local/server.js
 ```
 
-Mutable installed state is confined to the owner-only
-`~/Library/Application Support/Usage Monitor` directory. The neutral machine
-identity is intentional and remains stable across display-name changes. App
-resources stay inside the bundle. Development output is ad-hoc signed; current
-public releases are separately Developer ID signed, notarized, packaged, and
-qualified through the retained release gates. A source build never inherits
-those release claims.
+Electron passes the owner-only `companion-state` directory under its user
+profile to the companion. In **Settings → Data & privacy → Local tools**,
+choose **Show local data** to locate the app's data. The older native Mac
+app used `~/Library/Application Support/Usage Monitor`. Preserve both
+locations during [recovery](../../docs/runbooks/unified-index-recovery.md#1-freeze-the-writer).
+Development packages and signed releases have separate
+[qualification requirements](../../docs/reference/platform-support.md).
 
 ## Product and contribution boundary
 
@@ -370,8 +372,9 @@ The retained legacy **Disconnect this Mac** contract asks for confirmation, revo
 authority, clears its local credential/binding, and pauses delivery. Previously
 hosted history, other devices, and local analysis remain. Browser sign-out is
 not device disconnect; private hosted erasure is an owner operation.
-Native troubleshooting-only local erase and targeted Keychain reset remain
-under **Data & Diagnostics…** and are not contribution steps.
+The older native Mac app's **Data & Diagnostics…** erase and Keychain reset
+actions are absent from Electron. Follow the [support guidance](../../SUPPORT.md#safe-recovery-boundary)
+if access to a credential fails.
 
 The incremental controller persists `paused: true`,
 `pausedReason: "device_disconnected"`, and `nextAttemptAt: null` before remote

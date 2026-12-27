@@ -93,19 +93,24 @@ Repository tooling requires Node.js ≥ 22.13 and
 supported macOS build host and Xcode command-line tools; the production
 candidate procedure is in the [macOS release runbook](docs/runbooks/macos-stable-release-runbook.md).
 
-The root workspace uses pnpm; the Worker keeps its own npm lockfile, which is
-needed only for hosted-service checks and the full gates:
+Install the desktop workspace from the repository root.
 
 ```bash
-pnpm install
-npm --prefix apps/worker ci
+pnpm install --frozen-lockfile
 ```
 
-Build and open the self-contained desktop app:
+To build an unsigned development package, use **Node.js 26.2.0** and a clean
+Git checkout. The first command previews the target and output directory.
+The second builds and verifies the package.
 
 ```bash
+npm run package:electron:development -- --dry-run
 npm run package:electron:development
 ```
+
+The build does not launch the app. Follow `DEVELOPMENT-TESTING.txt` in the
+reported output directory. For hosted-service or full repository checks,
+follow the [additional setup instructions](CONTRIBUTING.md#developer-setup).
 
 For development only, run the local dashboard in an external browser without
 building the app:
@@ -114,7 +119,7 @@ building the app:
 npm run product:local
 ```
 
-then open <http://localhost:8787>. Electron is the main app and uses this same
+then open <http://127.0.0.1:8787>. Electron is the main app and uses this same
 dashboard for local collection, Settings and accountless community sharing. A
 useful headline usually appears within seconds; the first deep pass over a
 large history is bounded, cancellable, and resumable.
@@ -127,11 +132,12 @@ The ordinary Homebrew uninstall removes the app and preserves local state:
 brew uninstall --cask tibotattle
 ```
 
-To also remove TiboTattle's Application Support data, caches, WebKit storage,
-and preferences, use `brew uninstall --cask --zap tibotattle`. The zap is
-deliberately narrow: it never touches `~/.codex` and preserves TiboTattle's
-Keychain identities and device credentials. Those credentials can be reset
-only from the app's two-confirmation **Identity & Device Reset…** flow.
+The [Homebrew cask](https://github.com/adamallcock/homebrew-tap/blob/main/Casks/tibotattle.rb)
+also supports `brew uninstall --cask --zap tibotattle`. This removes the
+listed legacy native Mac data and preferences. It leaves the Electron
+profile, migration backups, `~/.codex`, Keychain credentials and hosted
+history in place. See [local data and uninstall](docs/user-guide.md#privacy-local-data-and-uninstall)
+before choosing this option.
 
 ## Languages
 
@@ -147,9 +153,9 @@ for the provenance and future-locale policy.
 
 - Local analysis works fully offline. On a new macOS install, the first-run
   disclosure visibly preselects **Start TiboTattle at login**, but TiboTattle
-  registers the native Login Item only after the person confirms **Get
-  Started**. Settings re-reads the real macOS state after a request or return
-  from System Settings, and can remove an approval-pending request as well as
+  registers the native Login Item only after the person selects **Continue**
+  with that option checked. Settings re-reads the macOS state after a request
+  or return from System Settings, and can remove a pending request as well as
   an enabled item. This starts the normal app at login; it does not install a
   daemon, LaunchAgent, privileged helper, or separate background worker.
 - Optional macOS allowance notifications are **off by default** and local-only.
@@ -164,8 +170,8 @@ for the provenance and future-locale policy.
 - The dashboard binds to loopback only. The packaged app's network behavior is
   audited at build time (zero JavaScript and zero native network attempts in
   offline mode).
-- Manual Refresh updates quota and detailed accounting together, reusing a
-  valid generation-bound cache. Startup and frequent automatic quota checks
+- **Update local usage** refreshes quota and detailed accounting together,
+  reusing a valid generation-bound cache. Startup and frequent automatic quota checks
   stay lightweight; automatic detailed attempts are limited to once per hour.
   Detailed refresh reads more than the selected session folders. It processes
   metadata from the selected Codex `sessions` and `archived_sessions` folders;
@@ -205,7 +211,7 @@ compatibility fallback until they are explicitly migrated.
 | Path | Contents |
 | --- | --- |
 | `apps/electron`, `apps/local`, `apps/web` | Desktop app shell, loopback companion server, and browser dashboard |
-| `apps/worker` | Optional hosted contribution service (off by default) |
+| [`apps/worker`](apps/worker/README.md) | Cloudflare edge, Worker and Google Cloud origin for the optional hosted service |
 | `packages/` | Workspace packages: accounting, quota analysis, telemetry contract, identity core, and i18n |
 | `src/` | Product source: `application/`, `platform/`, `export/`, `contribution/`, `reporting/`, `providers/` owners plus compatibility roots |
 | `docs/` | Maintained references and runbooks plus retained dated decisions and evidence |
@@ -246,6 +252,9 @@ These commands are preparation evidence only. The released desktop app has
 macOS Apple silicon, macOS Intel, Windows x64 and Linux x64 installers. See the
 [current status matrix](docs/current-status.md) for the separate source, native,
 installed, release, updater and platform qualification.
+
+For the full product checks, complete the [Worker setup](apps/worker/README.md#validation)
+first. Then run the following from the repository root.
 
 ```bash
 npm run product:check

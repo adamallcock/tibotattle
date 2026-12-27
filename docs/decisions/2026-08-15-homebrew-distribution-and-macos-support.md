@@ -22,9 +22,9 @@ brew install --cask adamallcock/tap/tibotattle
 
 The cask selects the same signed, notarized architecture-specific DMG as the
 website and GitHub Release: `arm64` for Apple silicon and `x64` for Intel,
-with independent SHA-256 values. It declares `auto_updates true`, preserving the existing signed
-Sparkle feed as the installed app's update authority. Homebrew is an additional
-install and uninstall route, not a replacement release channel.
+with independent SHA-256 values. The cask declares `auto_updates true`.
+Electron checks its own update feed. The retained Sparkle feeds serve older
+native Mac installations. See the [update paths](../user-guide.md#updates-and-help).
 
 The public support floor is macOS 14 (Sonoma) on Apple silicon and Intel. The app bundle,
 Swift compiler target, public release-site metadata, release runbook, and cask
@@ -36,7 +36,7 @@ does not restrict which published installer they can use.
 
 Ordinary `brew uninstall --cask tibotattle` removes only the application.
 `brew uninstall --cask --zap tibotattle` may additionally remove only these
-app-owned paths:
+legacy native Mac paths:
 
 - `~/Library/Application Support/Usage Monitor`
 - `~/Library/Caches/com.usagemonitor.local`
@@ -46,19 +46,18 @@ app-owned paths:
 - `~/Library/Saved Application State/com.usagemonitor.local.savedState`
 - `~/Library/WebKit/com.usagemonitor.local`
 
-The zap must never target `~/.codex`, Claude data, arbitrary logs, home-wide
-globs, Login Items, or Keychain entries. TiboTattle's four fixed Keychain
-services remain because ordinary uninstall is reversible and those credentials
-have different hosted and local consequences. The app's explicit,
-two-confirmation **Identity & Device Reset…** flow remains the only supported
-credential reset.
+The [cask](https://github.com/adamallcock/homebrew-tap/blob/main/Casks/tibotattle.rb)
+leaves the Electron profile and migration backups intact. The zap must never
+target `~/.codex`, Claude data, arbitrary logs, home-wide globs, Login Items
+or Keychain entries. **Identity & Device Reset…** was a native Mac control.
+Electron users should [preserve credentials during recovery](../../SUPPORT.md#safe-recovery-boundary).
 
 ## Tap automation
 
-The tap owns an hourly and manually dispatchable GitHub Actions workflow. It
-reads the latest immutable, non-draft, non-prerelease `adamallcock/tibotattle`
-release and requires both exact `TiboTattle-X.Y.Z-macOS-arm64.dmg` and
-`TiboTattle-X.Y.Z-macOS-x64.dmg` assets. Independent native Apple silicon and
+The tap's [update workflow](https://github.com/adamallcock/homebrew-tap/blob/main/.github/workflows/update-tibotattle.yml)
+runs hourly and on manual dispatch. For Electron releases it checks both
+`TiboTattle-X.Y.Z-mac-arm64.dmg` and `TiboTattle-X.Y.Z-mac-x64.dmg`
+against the latest stable release. Independent native Apple silicon and
 Intel jobs verify each HTTPS download's size, SHA-256, architecture, signature
 and stapled notarization ticket, then run Homebrew style, online audit,
 installation and uninstall checks. Both jobs must pass before the main-branch

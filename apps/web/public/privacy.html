@@ -71,8 +71,11 @@
               </ul>
             </li>
             <li>
-              <span data-i18n="privacy.app.lineage">Rollout lineage:</span>
-              <code>state_5.sqlite</code>
+              <span data-i18n="privacy.app.lineage">Rollout lineage and local thread display names</span>
+              <ul>
+                <li><code>state_5.sqlite</code></li>
+                <li><code>session_index.jsonl</code></li>
+              </ul>
             </li>
             <li>
               <span data-i18n="privacy.app.serviceTier">Service-tier settings:</span>
@@ -91,9 +94,8 @@
         <article class="resource-card" id="local-processing">
           <h2 data-i18n="privacy.localProcessing.heading">Local processing and storage</h2>
           <p>
-            <span data-i18n="privacy.localProcessing.stores">Source records are parsed on your Mac. Prompts and response text may exist in Codex's own rollout files, but TiboTattle does not retain them in derived state. It stores content-free indexes, settings, cached calculations, checkpoints, and prepared contributions in the owner-only</span>
-            <code>Usage Monitor</code>
-            <span data-i18n="privacy.localProcessing.keychain">Application Support root. Pseudonymous identity and device credentials use the macOS Keychain.</span>
+            <span data-i18n="privacy.localProcessing.stores">Source records are parsed on your device. Prompts and response text may exist in Codex's own rollout files, but TiboTattle does not retain them in derived state. Electron stores content-free indexes, settings, cached calculations, checkpoints and prepared contributions in private application folders.</span>
+            <span data-i18n="privacy.localProcessing.keychain">On macOS, the Keychain protects pseudonymous identity and device credentials. The older native Mac app used a separate data folder.</span>
           </p>
         </article>
         <article class="resource-card" id="network">
@@ -214,7 +216,7 @@
         <article class="resource-card" id="retention-deletion">
           <h2 data-i18n="privacy.retention.heading">Retention and deletion</h2>
           <p data-i18n="privacy.retention.local">
-            The local display window is not a retention limit: accumulated owner-only evidence remains until you run an explicit local erase. Local erase and Keychain identity reset have separate consequences. Turning sharing off stops future automatic delivery; a request already sent may have reached the service. It does not delete previously accepted hosted history or local analysis, and after the move to Google Cloud it does not change published figures (for sharing turned off before the move, see Recalculated history). In the older sign-in flow, Disconnect this Mac stops that device's uploads; signing out only ends the hosted session and does not disconnect the upload device.
+            The local display window is not a retention limit. Older evidence stays on your device. Turning sharing off stops future automatic delivery. A request already sent may have reached the service. It does not delete previously accepted hosted history or local analysis, and after the move to Google Cloud it does not change published figures (for sharing turned off before the move, see Recalculated history). In the older sign-in flow, Disconnect this Mac stops that device's uploads. Signing out only ends the hosted session and does not disconnect the upload device.
           </p>
           <p data-i18n="privacy.retention.hosted">
             Accepted hosted contributions and the figures calculated from them have no blanket short retention limit. Hosted erasure is handled by the service owner, not an in-app deletion control, and there is no hosted data export.
@@ -232,7 +234,7 @@
             <span data-i18n="privacy.retention.replayRecords">Participants erased on the earlier service before the move are not carried over as active participants or as contribution records. Minimal pseudonymous records needed for ordered delivery, such as delivery cursors and erasure receipts, can remain. They are not claimed to be erased, anonymous or unlinkable.</span>
           </p>
           <p data-i18n="privacy.retention.requests">
-            How privacy and erasure requests for hosted data are handled will be decided after the move to Google Cloud. Until a procedure is documented here, we make no commitment about a channel or a deadline.
+            There is no published channel or completion deadline for hosted privacy or erasure requests.
           </p>
           <p>
             <span data-i18n="privacy.retention.supportPointer">For privacy, rights, or erasure requests, see the project support guidance:</span>
@@ -248,13 +250,13 @@
             <span data-i18n="privacy.uninstall.ordinary">Ordinary app or Homebrew uninstall preserves local analysis state.</span>
             <span data-i18n="privacy.uninstall.zapLead">Uninstalling with Homebrew's</span>
             <code>--zap</code>
-            <span data-i18n="privacy.uninstall.zapRemoves">option removes the app's Application Support, cache, WebKit, and preference state.</span>
+            <span data-i18n="privacy.uninstall.zapRemoves">option removes the listed data and preferences of the older native Mac app. It leaves the Electron profile and migration backups in place.</span>
             <span data-i18n="privacy.uninstall.zapKeepsLead">It does not remove the Codex folder</span>
             <code>~/.codex</code>
             <span data-i18n="privacy.uninstall.zapKeeps">or Keychain identities, and it does not remove data already contributed.</span>
           </p>
           <p data-i18n="privacy.uninstall.hosted">
-            Use the explicit local identity controls for Keychain state. For hosted data, see Retention and deletion. Uninstalling or disconnecting does not erase hosted history.
+            Electron has no identity reset button. Uninstalling or disconnecting does not erase hosted history. See Retention and deletion for details.
           </p>
         </article>
         <article class="resource-card wide" id="excluded-content">

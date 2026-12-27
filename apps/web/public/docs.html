@@ -44,8 +44,7 @@
         <p class="eyebrow">Docs</p>
         <h1>TiboTattle, from download to dashboard.</h1>
         <p class="resource-lede">
-          TiboTattle is a local-first Mac app for understanding personal Codex
-          usage. It estimates your seven-day allowance in API-equivalent terms,
+          TiboTattle is a desktop app for understanding personal Codex usage. It estimates your seven-day allowance in API-equivalent terms,
           keeps its reset history, and shows uncertainty instead of filling gaps
           with guesses.
         </p>
@@ -67,7 +66,7 @@
             </li>
             <li>
               <strong>Signed for the platform</strong>
-              <span>A published direct macOS download is Developer ID signed and notarized. Store subjects use their own signing and acceptance evidence. Other platforms appear here only after their own native release gates pass.</span>
+              <span>The macOS installers are Developer ID signed and notarized. The Windows installer is signed. Compare the Linux AppImage with its published checksum.</span>
             </li>
             <li>
               <strong>Exact bytes</strong>
@@ -110,16 +109,15 @@
               that software is vulnerability-free.
             </p>
             <p>
-              macOS is the currently available lane. Windows and Linux become
-              official only when their final native artifact and v1 manifest
-              entry are listed in that release. A complete non-null evidence set
-              is the attested path; provenance is never inferred from a public
-              repository or a checksum.
+              Check the manifest for your exact release and platform.
+              A complete non-null evidence set lets you verify the build.
+              A public repository or a checksum alone cannot establish which
+              source produced the download.
             </p>
           </aside>
 
           <p class="verification-guide-link">
-            <a href="https://github.com/adamallcock/tibotattle/blob/v0.1.31/docs/verify-release.md" target="_blank" rel="noreferrer">Read the full verification guide on GitHub</a>
+            <a href="https://github.com/adamallcock/tibotattle/blob/main/docs/verify-release.md" target="_blank" rel="noreferrer">Read the full verification guide on GitHub</a>
             for exact commands, release-manifest fields, direct-download versus
             Store distribution, and authoritative platform documentation.
           </p>
@@ -129,7 +127,7 @@
           </p>
         </article>
         <article class="resource-card" id="start">
-          <h2>Start on your Mac</h2>
+          <h2>Install TiboTattle</h2>
           <p>
             TiboTattle supports macOS 14 or later on Apple silicon and Intel.
             If you use <a href="https://brew.sh/" target="_blank" rel="noreferrer">Homebrew</a>,
@@ -144,24 +142,34 @@
             its runtime; installing it does not require Node.js, pnpm, or Xcode.
           </p>
           <p>
-            On first launch, read the complete
-            local-source disclosure, choose whether TiboTattle starts at login,
-            and select <strong>Get Started</strong>. The app hosts its private
-            dashboard in its own window; this public website never scans local
-            files or accepts contributions.
+            To update an existing Mac installation, quit TiboTattle, replace
+            it in Applications and open the new app. TiboTattle automatically transfers retained history and settings
+            while preserving existing data and credentials.
+          </p>
+          <p>
+            On Windows x64, run the signed installer. On Linux x86_64,
+            install FUSE 2 if needed and allow execution in the AppImage’s
+            file properties.
+          </p>
+          <p>
+            On first launch, review the local sources and automatic sharing
+            choice, choose whether to start at login and select <strong>Continue</strong>.
+            You can turn sharing off and keep using the app offline. This
+            website never scans local files or accepts contributions.
           </p>
         </article>
         <article class="resource-card" id="local-sources">
-          <h2>What Refresh reads</h2>
+          <h2>What local analysis reads</h2>
           <p>
-            Refresh processes usage metadata from the selected Codex
+            TiboTattle processes usage metadata from the selected Codex
             <code>sessions</code> and <code>archived_sessions</code> folders. It
             also reads <code>state_5.sqlite</code> for rollout lineage,
-            <code>config.toml</code> for service-tier settings, the installed
+            <code>session_index.jsonl</code> for local thread names,
+            <code>config.toml</code> for service-tier settings and the installed
             Codex app-server <code>account/read</code>,
             <code>account/rateLimits/read</code>, and
             <code>account/usage/read</code> methods. Processing and derived
-            personal results stay on this Mac.
+            personal results stay on your device.
           </p>
         </article>
         <article class="resource-card" id="weekly-value">
@@ -172,11 +180,10 @@
             <li>Allowance metadata and uncertainty when the evidence supports it.</li>
           </ul>
           <p>
-            Version 0.1.24 includes GPT-6 Sol and GPT-6 Luna in API-equivalent
-            estimates using <a href="https://openai.com/index/introducing-gpt-6-sol-and-luna/" target="_blank" rel="noreferrer">OpenAI’s published pricing</a>.
-            Rates depend on the recorded service tier, context length and cache
-            usage. These estimates describe API-equivalent value, not charges
-            to your ChatGPT subscription; missing pricing evidence stays unknown.
+            Estimates use the price for the date of the activity and depend
+            on the model, service tier, context length and cache usage.
+            Missing prices leave usage visible and the estimate unavailable.
+            Your subscription charge may differ from the API-equivalent value.
           </p>
         </article>
         <article class="resource-card" id="evidence-states">
@@ -192,7 +199,9 @@
         <article class="resource-card" id="refresh-recovery">
           <h2>Refresh and recovery</h2>
           <p>
-            The first deep pass is bounded, cancellable, and resumable. Closing
+            Choose <strong>Analyze local usage</strong> to start, <strong>Continue
+            local analysis</strong> to resume a paused scan or <strong>Update
+            local usage</strong> to collect new activity. Closing
             the window keeps the app and companion running; quitting stops the
             pass and preserves completed checkpoints. If indexing reports an
             incompatible schema or integrity problem, preserve the original
@@ -203,13 +212,11 @@
         <article class="resource-card" id="local-first">
           <h2>Local state and uninstall</h2>
           <p>
-            Personal indexes, settings, cached calculations, and prepared
-            contributions live in the owner-only
-            <code>~/Library/Application Support/Usage Monitor</code> state root.
-            Ordinary uninstall preserves that state. Homebrew
-            <code>--zap</code> removes the app's local state and preferences but
-            deliberately leaves Codex data and TiboTattle Keychain identities
-            alone; identity reset and hosted deletion are separate actions.
+            Electron keeps indexes, settings and prepared contributions in
+            your private application data. Ordinary uninstall preserves these
+            files. Homebrew <code>--zap</code> removes the listed native Mac
+            data and preferences. It keeps the Electron profile, migration
+            backups, Codex data, Keychain credentials and hosted history.
           </p>
         </article>
         <article class="resource-card" id="sharing-lifecycle">
@@ -237,12 +244,11 @@
           <p>
             The public site is read-only and does not enroll contributors.
             Switch the allowance chart between Aggregate, By plan, and By model.
-            Aggregate and By model use a Pro 10x-equivalent week at API prices.
-            By plan charts each plan's own estimated week on its own scale,
-            with the Pro 10x equivalent shown below each card. The plan
-            comparison includes a Pro Max 25x tier using a 0.4
-            conversion factor pending provider confirmation. These are
-            estimates of API value, not subscription prices. Model
+            Aggregate and By model use the reference week named on the chart.
+            By plan shows each plan’s estimated week at API prices and its
+            equivalent on the reference scale. Check the reference before
+            comparing results from different releases. These estimates do
+            not determine what you pay for a subscription. Model
             estimates appear only when the evidence identifies a model's rate;
             missing or unstable history remains a gap. Sample counts can be as
             small as one contribution source; see the
@@ -253,16 +259,19 @@
         <article class="resource-card" id="updates">
           <h2>Updates and channels</h2>
           <p>
-            Signed releases use the Sparkle feed at
-            <code>updates.tibotattle.com</code>. Manual checks are always under
-            <strong>Settings → About</strong>; automatic downloads can also be
-            changed there. Development builds have no updater and preview
-            builds use manual checks only. A source build, preview, installed
-            release, and published update are separate evidence gates.
+            In Electron, open <strong>Settings → About</strong> to check
+            for updates. In the older native Mac version 0.1.18, choose
+            <strong>Check for Updates</strong> to install the Electron app.
           </p>
         </article>
         <article class="resource-card" id="support">
           <h2>Get support safely</h2>
+          <p>
+            Open <strong>Settings → Data &amp; privacy → Local tools → Show diagnostics</strong>
+            and review the report before sharing it. See the
+            <a href="https://github.com/adamallcock/tibotattle/blob/main/SUPPORT.md" target="_blank" rel="noreferrer">support guide</a>
+            if the app will not open.
+          </p>
           <p>
             Use <a href="https://github.com/adamallcock/tibotattle/issues" target="_blank" rel="noreferrer">GitHub Issues</a>
             for ordinary bugs and the repository's private Security Advisory
@@ -274,11 +283,10 @@
         <article class="resource-card" id="platforms">
           <h2>Platform support</h2>
           <p>
-            The published product currently supports macOS 14 or later on Apple
-            silicon and Intel. Windows and Linux source, contract, container, or native
-            experiments are preparation evidence only; neither platform is a
-            supported install until a release lists and qualifies its own final
-            artifact.
+            Electron downloads are available for macOS 14 or later on Apple
+            silicon and Intel, Windows 10 or later on x64 and Linux x86_64
+            as an AppImage. Check the <a href="./community.html#download">download page</a>
+            for the installer matching your device.
           </p>
         </article>
       </div>

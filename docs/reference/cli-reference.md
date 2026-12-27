@@ -14,6 +14,10 @@ these commands. Command coverage is checked against `src/cli.js` by
 `test/cli-reference.test.js`; the CLI's own usage output remains the authority
 for exact flags.
 
+After [developer setup](../../CONTRIBUTING.md#developer-setup), run
+`node ./src/cli.js --help` from the repository root. In the examples below,
+replace `usage-monitor` with `node ./src/cli.js` to use this checkout.
+
 The separate `npm run diagnose:desktop-crash -- --hours 72` source command is a
 read-only macOS support tool for an app that will not open. It does not run
 Electron or the `usage-monitor doctor` command. See [support](../../SUPPORT.md)

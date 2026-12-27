@@ -23,7 +23,7 @@ in the [current status matrix](docs/current-status.md).
 
 Two distinct surfaces share this repository:
 
-- **Local macOS app** (`apps/electron`, `apps/local`, `apps/web`, `src/`,
+- **Local desktop app for macOS, Windows and Linux** (`apps/electron`, `apps/local`, `apps/web`, `src/`,
   `packages/`): runs entirely on your machine, binds to loopback only, and
   works fully offline. Issues that break the privacy model — uploads that
   bypass the applicable sharing policy, prompts/responses/paths entering derived
@@ -35,13 +35,15 @@ Two distinct surfaces share this repository:
   are in scope. Please do not run disruptive
   testing (load, enumeration, or exhaustion) against the live service.
 
-Current source retires self-service `DELETE /api/v1/me`: it must return
+The D1-backed Worker retires self-service `DELETE /api/v1/me`. It must return
 `404 NOT_FOUND` without participant mutation. Private participant erasure is
 confined to the existing Access-owner and CSRF-protected admin maintenance
 boundary. Ordinary maintenance must not start erasure without its explicit
 target and confirmation. A bypass of either boundary, raw identifiers in the
 audit, or resurrection after restore is a security issue. This source contract
 does not establish deployment or a new privacy-request reporting channel.
+The [Google Cloud service](docs/decisions/2026-09-26-append-only-contributions.md)
+uses a separate offline owner erasure procedure.
 
 The local refresh reads selected Codex session folders, local Codex
 configuration and lineage state, the installed Codex app-server account/quota

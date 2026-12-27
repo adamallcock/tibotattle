@@ -23,6 +23,7 @@ body:
       label: Install channel
       options:
         - Release download (tibotattle.com / TiboTattle GitHub releases)
+        - Homebrew cask
         - Built from source
         - Preview / development build
     validations:
@@ -86,8 +87,9 @@ body:
     attributes:
       label: Actual behavior
       description: |
-        What happened instead. If relevant, include output from the built-in
-        diagnostics: `npm run diagnose:dashboard` from a source checkout.
+        Describe what happened. In Electron, open Settings → Data & privacy →
+        Local tools → Show diagnostics. From a source checkout you can also run
+        `npm run diagnose:dashboard`.
         If startup shows a fixed support code, include that code. Review all
         diagnostics and screenshots for private data before sharing.
     validations:
