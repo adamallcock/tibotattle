@@ -741,6 +741,49 @@ function newGeneration(result, previousGenerationId) {
   return result;
 }
 
+for (const scenario of ["current", "new-revision", "expired-device"]) {
+  test(`lost activation COMMIT response rechecks current head and authority: ${scenario}`, {
+    skip: !PG_TEST_SOCKET,
+    timeout: 180_000,
+  }, async () => {
+    await withSchema("v12lostack", async (context) => {
+      const participant = await seedParticipant(context, "lost-ack");
+      const principal = await seedDevice(context, participant, "lost-ack");
+      const day = await registerEmptyDay(context, principal, DAY_ONE);
+      const manifest = domainManifest(await context.domain.createPredecessor(principal), [day]);
+      const before = await maxSequence(context);
+      const nowEpoch = Date.now();
+      const interrupted = interposeAfterQuery(pool, text => text === "COMMIT", async () => {
+        if (scenario === "new-revision") {
+          await pool.query(`UPDATE ${context.table("community_analytical_input_versions")}
+            SET revision = revision + 1 WHERE participant_id=$1`, [principal.participantId]);
+        } else if (scenario === "expired-device") {
+          // Valid at request entry, expired by the time the readback lock is held.
+          await pool.query(`UPDATE ${context.table("device_credentials")}
+            SET expires_at=clock_timestamp() WHERE id=$1`, [principal.deviceId]);
+        }
+        throw new Error("synthetic lost commit response");
+      });
+      const domain = modules.createPostgresTypedV12Domain(interrupted.pool, context.options);
+      const attempt = domain.activate(principal, manifest, nowEpoch);
+      if (scenario === "current") {
+        const receipt = await attempt;
+        assert.equal(receipt.replay, true);
+        assert.equal(receipt.manifestDigest, manifest.manifestDigest);
+        assert.equal(receipt.generationId, (await head(context, principal.participantId)).generation_id);
+        const unchanged = await snapshot(context);
+        assert.deepEqual(await context.domain.activate(principal, manifest), receipt);
+        assert.deepEqual(await snapshot(context), unchanged);
+      } else {
+        await assert.rejects(attempt, { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" });
+      }
+      assert.equal(interrupted.wasInjected(), true);
+      assert.equal((await head(context, principal.participantId)).revision, 1);
+      assert.equal(await maxSequence(context), before + 1);
+    });
+  });
+}
+
 test("an identical second pass returns the unchanged receipt and writes nothing", {
   skip: !PG_TEST_SOCKET,
   timeout: 180_000,

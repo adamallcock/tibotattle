@@ -631,7 +631,18 @@ export function createPostgresTypedV12Domain(
       let transactionQueryStage: TelemetryActivationFailureStage = "activation_preflight";
       let preciseQueryStageActive = false;
       const operation = ownerRecovery ? "telemetry.v12.owner_recovery.activate" : "telemetry.v12.domain.activate";
-      let authorized = false;
+      const readReplay = async (client: PostgresClient, state: StateRow): Promise<ActiveDomainRow | null> => {
+        const current = await replayCurrentDomain(client, schema, principal, state, manifest);
+        if (!current) return null;
+        // Locks serialize mutations but do not freeze credential expiry. A
+        // delayed receipt is valid only for a device still authorized now.
+        const clock = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+        const at = new Date(clock.rows[0]?.now ?? NaN).getTime();
+        if (!Number.isFinite(at)) throw conflict("state");
+        await assertPostgresTypedV12WriteAllowed(client, principal, at, authorityOptions);
+        return current;
+      };
+      let preparedPublication = false;
       const result = await withPostgresMutation(pool, async (connection) => {
         const client = trackActivationQueryFailures(connection, () => transactionQueryStage,
           () => !preciseQueryStageActive, (stage) => { classificationFailureStage ??= stage; });
@@ -639,10 +650,9 @@ export function createPostgresTypedV12Domain(
           await assertPostgresCollectionControl(client, config.primarySchema, "processing", { forShare: true });
         }
         await assertPostgresTypedV12WriteAllowed(client, principal, nowEpoch, authorityOptions);
-        authorized = true;
         const state = await stateRow(client, schema, principal.participantId);
         if (ownerRecovery && state.generation_id !== (history?.generationId ?? null)) throw conflict("state");
-        const replay = await replayCurrentDomain(client, schema, principal, state, manifest);
+        const replay = await readReplay(client, state);
         if (replay) return activationResult(replay, true);
         const predecessorResult = await client.query<PredecessorRow>(
           `SELECT input_revision, to_char(from_day, 'YYYY-MM-DD') AS from_day,
@@ -882,6 +892,7 @@ export function createPostgresTypedV12Domain(
         );
         if (consumed.rowCount !== 1) throw conflict("state");
         if (!history) await clearCoveredRekey(client, schema, principal, manifest.fromDay, manifest.throughDay);
+        preparedPublication = true;
         return activationResult({
           id: generationId,
           manifest_digest: manifest.manifestDigest,
@@ -893,19 +904,20 @@ export function createPostgresTypedV12Domain(
         statementTimeoutMilliseconds: ACTIVATION_STATEMENT_TIMEOUT_MS,
         preserveSafeError,
       }).catch(async (error) => {
-        // A concurrent replay or an uncertain commit can leave a matching
-        // active head. Re-prove it after rollback, without
-        // treating any other storage failure as a successful activation.
-        const replay = authorized ? await withPostgresMutation(pool, async (client) => {
+        const lifecycle = transactionFailureStage(error, operation);
+        // Concurrent submissions already serialize before the first read.
+        // Only a lost COMMIT response can have published this transaction.
+        // A definite failure (including a lock timeout) must not wait again.
+        const uncertain = preparedPublication && lifecycle.matched && lifecycle.stage === "transaction_finalization";
+        const replay = uncertain ? await withPostgresMutation(pool, async (client) => {
           if (ownerRecovery) {
             await assertPostgresCollectionControl(client, config.primarySchema, "processing", { forShare: true });
           }
           await assertPostgresTypedV12WriteAllowed(client, principal, nowEpoch, authorityOptions);
           const state = await stateRow(client, schema, principal.participantId);
-          return replayCurrentDomain(client, schema, principal, state, manifest);
+          return readReplay(client, state);
         }, { operation: "telemetry.v12.domain.replay", preserveSafeError }).catch(() => null) : null;
         if (replay) return activationResult(replay, true);
-        const lifecycle = transactionFailureStage(error, operation);
         const failureStage = lifecycle.matched ? lifecycle.stage : classificationFailureStage;
         const safeError = postgresTelemetryV12StorageFailure(error);
         throw failureStage === null ? safeError : markTelemetryActivationFailureStage(safeError, failureStage);
