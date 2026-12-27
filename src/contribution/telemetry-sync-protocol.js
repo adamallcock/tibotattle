@@ -199,7 +199,7 @@ function transport(options, maxDurationMs) {
     }
   }
   async function request(path, { body, authorization = deviceAuthorization, maximumBytes = MAX_RESPONSE_BYTES,
-    planHeaders = false, recognizeRekeyHold = false, timeoutMs = requestTimeoutMs } = {}) {
+    planHeaders = false, recognizeRekeyHold = false, allowHeadRecheck = false, timeoutMs = requestTimeoutMs } = {}) {
     return bounded(async (requestSignal) => {
       let response;
       try {
@@ -240,6 +240,11 @@ function transport(options, maxDurationMs) {
             && value?.error?.code === "TELEMETRY_MANIFEST_CONFLICT"
             && response.headers.get("x-tibotattle-sync-hold") === "rekey") {
           stop("history_conflict", { retryable: true });
+        }
+        if (allowHeadRecheck && response.status === 409 && value?.error?.code === "TELEMETRY_MANIFEST_CONFLICT") {
+          const error = new SyncFailure("revision_conflict", { retryable: true });
+          error.recheckHead = true;
+          throw error;
         }
         classifyResponse(response, value, clock, authorization === deviceAuthorization);
       }
@@ -399,8 +404,15 @@ function syncPlan(value, { before, vector, fromDay, throughDay, daysDigest, cloc
       || value.daysDigest !== daysDigest) stop("response_invalid");
   if (value.state === "full") {
     if (!exact(value, ["schemaVersion", "state", "daysDigest", "predecessor"])) stop("response_invalid");
-    return { before: renewedPredecessor(value.predecessor, before, fromDay, throughDay, clock),
-      fromDay, throughDay, days: vector, pending: 0 };
+    // Unlike the discovery token, this one authorizes exactly the staged
+    // vector. The server checks the registration again under the write lock.
+    const renewed = predecessor(value.predecessor, clock);
+    const fingerprint = hash(JSON.stringify(["v12-participant-full-1", before.legacyFingerprint, daysDigest]));
+    if (renewed.previousGenerationId !== before.previousGenerationId
+        || renewed.legacyFingerprint !== fingerprint || renewed.fromDay !== fromDay || renewed.throughDay !== throughDay) {
+      stop("response_invalid");
+    }
+    return { before: renewed, fromDay, throughDay, days: vector, pending: 0 };
   }
   if (value.state === "held") {
     if (!exact(value, ["schemaVersion", "state", "daysDigest", "heldThroughDay"])
@@ -618,6 +630,7 @@ async function runSync({
   let recordsUploaded = 0;
   let active = null;
   let scopedPending = 0;
+  let conflictDiscovery = null;
   async function progressOperation(operation) {
     try { return await client.bounded(operation); }
     catch (error) {
@@ -782,12 +795,16 @@ async function runSync({
     // this also renews the short-lived token without persisting a capability.
     let selected = { fromDay, throughDay, days: vector, pending: 0 };
     if (negotiated) {
+      // Only conflicts while planning or activating this negotiated vector
+      // can be retried against a newly proven head. Keep the original
+      // discovery state, since a scoped predecessor has a different digest.
+      conflictDiscovery = before;
       const daysDigest = hash(contract.canonicalJson(vector));
       const response = await client.request(contract.predecessorPath, {
         body: { schemaVersion: "telemetry-sync-plan-request-v1.2",
           previousGenerationId: before.previousGenerationId, legacyFingerprint: before.legacyFingerprint,
           fromDay, throughDay, daysDigest },
-        maximumBytes: MAX_VECTOR_RESPONSE_BYTES,
+        maximumBytes: MAX_VECTOR_RESPONSE_BYTES, allowHeadRecheck: true,
       });
       selected = syncPlan(response, { before, vector, fromDay, throughDay, daysDigest, clock });
       before = selected.before;
@@ -804,8 +821,9 @@ async function runSync({
     // A full proof can outlast an ordinary request. Its own deadline is
     // still capped by the remaining pass and the caller's cancellation.
     active = activation(await client.request(contract.activationPath, {
-      body: manifest, recognizeRekeyHold: negotiated, timeoutMs: activationTimeoutMs,
+      body: manifest, recognizeRekeyHold: negotiated, allowHeadRecheck: negotiated, timeoutMs: activationTimeoutMs,
     }), manifest);
+    conflictDiscovery = null;
     scopedPending = selected.pending;
     if (progressStore !== null && scopedPending === 0) {
       // The verified server receipt is authoritative even if cleanup fails.
@@ -815,8 +833,21 @@ async function runSync({
     }
     return outcome();
   } catch (error) {
+    let changedHead = false;
+    if (progressStore !== null && conflictDiscovery !== null && error instanceof SyncFailure
+        && error.failureCode === "revision_conflict" && error.recheckHead === true) {
+      try {
+        const fresh = await client.request(contract.predecessorPath, { body: {}, planHeaders: true });
+        if (fresh.supported) {
+          const current = predecessor(fresh.value, clock);
+          changedHead = current.previousGenerationId !== conflictDiscovery.previousGenerationId
+            || current.legacyFingerprint !== conflictDiscovery.legacyFingerprint;
+        }
+      } catch { /* An unproven change cannot preserve a conflicting cursor. */ }
+    }
     if (progressStore !== null && error instanceof SyncFailure
-        && ["local_index_changed", "revision_conflict"].includes(error.failureCode)) {
+        && (error.failureCode === "local_index_changed"
+          || (error.failureCode === "revision_conflict" && !changedHead))) {
       try { await progressOperation(() => progressStore.write(null)); } catch { /* The next read revalidates its scope. */ }
     }
     if (error instanceof PassBudgetReached || error instanceof SyncFailure) return outcome(error);
