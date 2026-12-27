@@ -42,8 +42,9 @@ remains accountable for release wording, validation, signing, and publication.
 - Give detailed refreshes of large local histories time to finish, show
   discovery progress and resume verified work after an interruption.
 - With sharing enabled and a compatible service, sync verified newer days
-  while earlier changes wait for review. Show how much is still pending and
-  check what reached the service after a connection drops.
+  while earlier changes wait for review. Community and Settings show when
+  earlier activity is on hold. After a connection drops, TiboTattle checks
+  what the service accepted before reporting a completed sync.
 
 ## [0.1.34](./release-notes/0.1.34.md) - 2026-12-23
 
