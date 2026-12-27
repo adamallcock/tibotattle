@@ -225,3 +225,24 @@ test("the pass-through day is part of the resumable projection identity", async 
   assert.equal(after.length, 1);
   assert.notEqual(after[0], before[0]);
 });
+
+test("only the activation request receives the extended local v1.2 proof deadline", async (t) => {
+  const { options } = await fixture(t);
+  const observed = [];
+  const runV12Sync = async ({ requestTimeoutMs, activationTimeoutMs, maxDurationMs }) => {
+    observed.push({ requestTimeoutMs, activationTimeoutMs, maxDurationMs });
+    return { status: "partial", daysTotal: 1, daysSynced: 0, daysPending: 1, chunksUploaded: 0 };
+  };
+  const input = { ...options, runV12Sync, requestTimeoutMilliseconds: 15_000, maximumDurationMilliseconds: 150_000 };
+  await runIncrementalContributionSyncOnce({ ...input, activationTimeoutMilliseconds: 105_000 });
+  await runIncrementalContributionSyncOnce(input);
+  assert.deepEqual(observed, [
+    { requestTimeoutMs: 15_000, activationTimeoutMs: 105_000, maxDurationMs: 150_000 },
+    { requestTimeoutMs: 15_000, activationTimeoutMs: 15_000, maxDurationMs: 150_000 },
+  ]);
+  for (const activationTimeoutMilliseconds of [999, 300_001, null, "1000"]) {
+    await assert.rejects(runIncrementalContributionSyncOnce({ ...input, activationTimeoutMilliseconds }),
+      error => error.code?.endsWith("invalid_configuration"));
+  }
+  assert.equal(observed.length, 2);
+});

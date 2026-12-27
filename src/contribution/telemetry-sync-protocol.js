@@ -172,10 +172,10 @@ function transport(options, maxDurationMs) {
     if (left <= 0) throw new PassBudgetReached();
     return left;
   }
-  async function bounded(operation, request = false) {
+  async function bounded(operation, timeoutMs = null) {
     const left = remaining();
-    const limit = Math.max(1, Math.ceil(Math.min(left, request ? requestTimeoutMs : left)));
-    const passDeadline = !request || left <= requestTimeoutMs;
+    const limit = Math.max(1, Math.ceil(Math.min(left, timeoutMs ?? left)));
+    const passDeadline = timeoutMs === null || left <= timeoutMs;
     const controller = new AbortController();
     let timer;
     let abort;
@@ -199,7 +199,7 @@ function transport(options, maxDurationMs) {
     }
   }
   async function request(path, { body, authorization = deviceAuthorization, maximumBytes = MAX_RESPONSE_BYTES,
-    planHeaders = false, recognizeRekeyHold = false } = {}) {
+    planHeaders = false, recognizeRekeyHold = false, timeoutMs = requestTimeoutMs } = {}) {
     return bounded(async (requestSignal) => {
       let response;
       try {
@@ -244,7 +244,7 @@ function transport(options, maxDurationMs) {
         classifyResponse(response, value, clock, authorization === deviceAuthorization);
       }
       return planHeaders ? { value, supported: response.headers.get("x-tibotattle-sync-plan") === "v1" } : value;
-    }, true);
+    }, timeoutMs);
   }
   return { origin, request, bounded, remaining, clock, networkActivity: () => networkActivity };
 }
@@ -594,12 +594,13 @@ async function runSync({
   serverBaseUrl, deviceAuthorization, consent, authorization = undefined, laboratory = undefined, rehearsal = false, production = false, days, readDay, createEnvelope,
   fetchImpl = globalThis.fetch, signal, clock = Date.now,
   maxChunks = 500, maxDurationMs = 60_000, requestTimeoutMs = 30_000,
-  maxDays = contract.maximumDomainDays,
+  activationTimeoutMs = requestTimeoutMs, maxDays = contract.maximumDomainDays,
   progressStore = null, sourcePublication = null, revalidateProgress = false,
   preparePublication = null,
 } = {}) {
   const selectedAuthorization = transportAuthorization({ consent, authorization, laboratory, rehearsal, production, serverBaseUrl });
   if (!integer(maxChunks, 2_000) || maxChunks < 1 || !integer(maxDurationMs, 300_000) || maxDurationMs < 1
+      || !integer(activationTimeoutMs, 300_000) || activationTimeoutMs < 1
       || !integer(maxDays, contract.maximumDomainDays) || maxDays < 1
       || !Array.isArray(days) || days.length > maxDays || typeof readDay !== "function" || typeof createEnvelope !== "function"
       || days.some((day, index) => !dayValid(day) || (index > 0 && day <= days[index - 1]))) invalidConfiguration();
@@ -790,7 +791,7 @@ async function runSync({
       });
       selected = syncPlan(response, { before, vector, fromDay, throughDay, daysDigest, clock });
       before = selected.before;
-    } else if (progressStore !== null || Date.parse(before.expiresAt) <= clock() + requestTimeoutMs) {
+    } else if (progressStore !== null || Date.parse(before.expiresAt) <= clock() + activationTimeoutMs) {
       before = renewedPredecessor(await client.request(contract.predecessorPath, { body: {} }), before, fromDay, throughDay, clock);
     }
     const manifest = {
@@ -800,7 +801,11 @@ async function runSync({
     };
     manifest.manifestDigest = hash(contract.domainManifestDigestInput(manifest));
     try { contract.parseDomainManifest(manifest); } catch { stop("response_invalid"); }
-    active = activation(await client.request(contract.activationPath, { body: manifest, recognizeRekeyHold: negotiated }), manifest);
+    // A full proof can outlast an ordinary request. Its own deadline is
+    // still capped by the remaining pass and the caller's cancellation.
+    active = activation(await client.request(contract.activationPath, {
+      body: manifest, recognizeRekeyHold: negotiated, timeoutMs: activationTimeoutMs,
+    }), manifest);
     scopedPending = selected.pending;
     if (progressStore !== null && scopedPending === 0) {
       // The verified server receipt is authoritative even if cleanup fails.

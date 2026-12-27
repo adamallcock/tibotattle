@@ -880,3 +880,46 @@ test("a malformed scoped activation receipt cannot acknowledge any day", async (
   assert.deepEqual([result.daysSynced, result.acknowledgedThroughDay, result.domainGenerationId], [0, null, null]);
   assert.equal(journal.current().days.length, 3);
 });
+
+test("a slow v1.2 proof has a separate deadline bounded by the pass and cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempt = async ({ elapsed, at = "domain-activate", pass = 150_000, cancel = false }) => {
+    const controller = new AbortController();
+    const fixture = server();
+    let aborted;
+    const result = await runTelemetryV12Sync({
+      ...fixture.options, requestTimeoutMs: 15_000, activationTimeoutMs: 105_000,
+      maxDurationMs: pass, signal: controller.signal,
+      fetchImpl: async (url, options) => {
+        if (new URL(url).pathname.endsWith("/" + at)) {
+          if (cancel) controller.abort();
+          t.mock.timers.tick(elapsed);
+          aborted = options.signal.aborted;
+          if (aborted) throw new Error("Synthetic deadline reached");
+        }
+        return fixture.options.fetchImpl(url, options);
+      },
+    });
+    return { aborted, result, active: fixture.active() };
+  };
+  const slow = await attempt({ elapsed: 69_000 });
+  assert.equal(slow.aborted, false);
+  assert.equal(slow.result.status, "complete");
+  assert.equal(slow.result.domainGenerationId, slow.active.generationId);
+  for (const item of [
+    { elapsed: 106_000 }, { elapsed: 60_000, pass: 40_000 },
+    { elapsed: 100, cancel: true }, { elapsed: 16_000, at: "domain-predecessor" },
+  ]) {
+    const { aborted, result, active } = await attempt(item);
+    assert.equal(aborted, true, JSON.stringify(item));
+    assert.equal(active, null);
+    assert.equal(result.domainGenerationId, null);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(result.daysSynced, 0);
+    assert.equal(result.daysPending, 1);
+    if (!item.pass) assert.equal(result.failure.retryable, true);
+  }
+  for (const activationTimeoutMs of [-1, 0, 1.5, 300_001, null]) {
+    await assert.rejects(runTelemetryV12Sync({ ...server().options, activationTimeoutMs }), TypeError);
+  }
+});
