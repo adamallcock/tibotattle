@@ -471,6 +471,7 @@ export async function ingestLocalUnifiedIndexIncrement({
   attemptToken = null,
   signal = null,
   onProgress = null,
+  onDiscoveryProgress = null,
   discoveryLimits = null,
 } = {}) {
   if (typeof codexHome !== "string" || codexHome.length < 1) {
@@ -489,6 +490,9 @@ export async function ingestLocalUnifiedIndexIncrement({
   }
   if (typeof coldRebuildIfMissing !== "boolean") {
     throw new TypeError("coldRebuildIfMissing must be a boolean");
+  }
+  if (onDiscoveryProgress !== null && typeof onDiscoveryProgress !== "function") {
+    throw new TypeError("onDiscoveryProgress must be a function or null");
   }
   validateLocalUnifiedIndexAttemptToken(attemptToken);
   const startedAt = performance.now();
@@ -562,12 +566,24 @@ export async function ingestLocalUnifiedIndexIncrement({
   const modelTokenEpochSettled = modelTokenEpochPlan.mint === false
     && (modelTokenEpochPlan.stamp === null
       || modelTokenEpochLive.meta?.state === "valid");
+  const publishDiscoveryProgress = onDiscoveryProgress === null ? null : async (counts) => {
+    await onDiscoveryProgress({
+      kind: "unified_index",
+      status: "scanning",
+      phase: "rollout_discovery",
+      filesDiscovered: counts.filesDiscovered,
+      filesSelected: counts.filesDiscovered,
+      filesProcessed: counts.filesProcessed,
+      recordsWritten: 0,
+    });
+  };
   const infos = await discoverCodexRolloutInfos({
     codexHome,
     startAt,
     endAt,
     signal,
     discoveryLimits,
+    onDiscoveryProgress: publishDiscoveryProgress,
   });
   const discovery = codexRolloutDiscoveryReceipt(infos);
   const discoveredAt = performance.now();
@@ -849,6 +865,7 @@ export async function ingestLocalUnifiedIndexIncrement({
         attemptToken,
         signal,
         onProgress,
+        onDiscoveryProgress: publishDiscoveryProgress,
         discoveryLimits,
       });
       await pruneObsoleteIncrementalCheckpoint(resolvedIndexFile, deviceSalt, { lockHeld: true });
@@ -1073,11 +1090,31 @@ export async function ingestLocalUnifiedIndexIncrement({
         retainedSnapshotKeys,
       );
     }
+    // A resumed checkpoint and unchanged or quarantined sources are already
+    // accounted for even when this attempt did not scan their bytes. Keep
+    // that distinction out of the scan diagnostics used for accounting.
+    let sourcesProcessed = discovery.quarantined.length;
+    let lastReportedSources = sourcesProcessed;
+    let lastProgressAt = performance.now();
     async function reportProgress() {
+      lastReportedSources = sourcesProcessed;
+      lastProgressAt = performance.now();
       await onProgress?.({
         ...diagnostics,
+        sourcesProcessed,
         usageEvents: sink.counts.usageEvents,
       });
+    }
+    async function reportProgressIfDue(force = false) {
+      if (onProgress !== null && (force
+          || sourcesProcessed - lastReportedSources >= 128
+          || performance.now() - lastProgressAt >= 1_000)) {
+        await reportProgress();
+      }
+    }
+    async function completeSource(force = false) {
+      sourcesProcessed += 1;
+      await reportProgressIfDue(force);
     }
 
     const logicalHeads = resolveLogicalRolloutHeads(infos);
@@ -1636,6 +1673,8 @@ export async function ingestLocalUnifiedIndexIncrement({
           markUnavailable(info);
         }
         if (hasRuntimeIssues) writer.completeCheckpointGroup({ changed: false });
+        sourcesProcessed += component.members.length;
+        await reportProgressIfDue();
         continue;
       }
       writer.beginCheckpointGroup();
@@ -1778,7 +1817,7 @@ export async function ingestLocalUnifiedIndexIncrement({
             quarantineSource(info, state, reason, {
               copyPreviousDiagnostics: true,
             });
-            if (plans.length > 1) await reportProgress();
+            await completeSource(plans.length > 1);
             continue;
           }
           if (dependencyUnavailable(info)) {
@@ -1788,7 +1827,7 @@ export async function ingestLocalUnifiedIndexIncrement({
               state,
               "codex_rollout_lineage_invalid",
             );
-            if (plans.length > 1) await reportProgress();
+            await completeSource(plans.length > 1);
             continue;
           }
           if (mode === "skip") {
@@ -1806,6 +1845,7 @@ export async function ingestLocalUnifiedIndexIncrement({
               mtimeMs: Math.floor(Number(info.mtimeMs ?? 0)),
               diagnosticsComplete: previousSource?.diagnosticsComplete === true,
             });
+            await completeSource();
             continue;
           }
           const resuming = mode === "resume";
@@ -1923,7 +1963,7 @@ export async function ingestLocalUnifiedIndexIncrement({
             quarantineSource(info, state, quarantineReason, {
               sourceDiagnostics,
             });
-            if (plans.length > 1) await reportProgress();
+            await completeSource(plans.length > 1);
             continue;
           }
           if (info.lineage?.sessionId
@@ -1977,7 +2017,7 @@ export async function ingestLocalUnifiedIndexIncrement({
             mtimeMs: Math.floor(Number(info.mtimeMs ?? 0)),
             diagnosticsComplete: true,
           });
-          if (plans.length > 1) await reportProgress();
+          await completeSource(plans.length > 1);
         }
         if (componentChanged) writer.writeMeta(checkpointKey, "complete");
         writer.completeCheckpointGroup({ changed: componentChanged });
@@ -1990,6 +2030,7 @@ export async function ingestLocalUnifiedIndexIncrement({
       }
     }
 
+    if (sourcesProcessed !== lastReportedSources) await reportProgressIfDue(true);
     const scannedAt = performance.now();
     writer.flush();
     const totalUsageEvents = Number(

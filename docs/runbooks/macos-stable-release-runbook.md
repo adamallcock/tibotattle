@@ -83,21 +83,36 @@ compatibility value; it does not run a second updater.
 
 ## Current Electron production-update acceptance
 
-After the exact 0.1.34 GitHub artifacts and ordinary Electron stable feeds are
+After the exact 0.1.35 GitHub artifacts and ordinary Electron stable feeds are
 published, run `electron-macos-production-update.yml` in `plan` then `execute`
 mode for both `darwin-arm64` and `darwin-x64`. Use
-`tibotattle-production-electron-update-intake-v9` in `identity_json` together
+`tibotattle-production-electron-update-intake-v10` in `identity_json` together
 with the unchanged candidate `sourceCandidate` receipt. The closed fields are
 `schemaVersion`, `target`, `sourceRevision`, `buildNumber`, `version`,
 `bundleVersion`, `dmgSha256`, `asarSha256`, `zipSha256`, `feedSha256`, and
 `predecessorAsarSha256`. The workflow supplies `directory` and uses the
-fixed predecessor and feed URLs. V9 admits only 0.1.33 → 0.1.34 (bundle 1041 → 1042)
-with provenance build `2026122101`. The unchanged source receipt independently
+fixed predecessor and feed URLs. V10 admits only 0.1.34 → 0.1.35 (bundle 1042 → 1043)
+with provenance build `2026122701`. The unchanged source receipt independently
 binds the successor source and build. Execute requires
 `RUN_DISPOSABLE_PRODUCTION_ELECTRON_UPDATE`. Historical routes retain their
 original pairs, including v2 0.1.26 → 0.1.27, v3 0.1.26 → 0.1.28,
 v4 0.1.28 → 0.1.29, v5 0.1.29 → 0.1.30, v6 0.1.30 → 0.1.31,
-v7 0.1.31 → 0.1.32 and v8 0.1.32 → 0.1.33.
+v7 0.1.31 → 0.1.32, v8 0.1.32 → 0.1.33 and v9 0.1.33 → 0.1.34.
+
+The [published 0.1.34 manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.34/release-manifest.json)
+pins source `9ca2c1f9dece0bdf1331142ea352fb2ea57d6986` and the DMG digests.
+Its SHA-256 is `2b68322b113719c8a1cd36d7a9f53c0cceecc36990939a75fd04220d8380b96b`.
+Verify the ASAR in each published updater ZIP against its own pinned digest.
+
+| Architecture | DMG SHA-256 | ASAR SHA-256 |
+| --- | --- | --- |
+| Apple silicon | `ac74fa089ace84bb4592f581f19d0ed1f653aa4c8f948bb2d203fdc2055e4be6` | `16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de` |
+| Intel | `cfa06c41281ec8fd0fc585bd5f35de037633a4888a84c4c3339481ce867e4fa2` | `cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c` |
+
+The v10 journey requires fresh receipts on both architectures. The published
+predecessor has provenance build `2026122101` and bundle `1042`.
+
+### Historical v9 predecessor identity
 
 The [published 0.1.33 manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.33/release-manifest.json)
 binds source `cf09da61432c54edae1a1a18afbc8e30f37d1d4c` and the DMG digests.
@@ -109,9 +124,8 @@ The ASAR digests are pinned to the published updater ZIP contents.
 | Apple silicon | `29751b5c907e431f6e4d745895c1e88f9dca2b94dfa2a67d4d287028be509f21` | `ea434e463bd460d8bf685504c75f5024683a8521bd6a101729ce470a3b4498f3` |
 | Intel | `b88e2b1425751b385bcb7f4cf713ec75397120261f8439547849e6d0348fdf43` | `c0407eddf2bcde26671a8f759f8f50eda0d16d4f041727a67775e8e8dbe2492b` |
 
-The v9 installed journey still requires fresh execution and receipts for both
-architectures. Its predecessor has provenance build `2026122001` and bundle
-`1041`. The source-level admission checks do not establish installed delivery.
+The v9 predecessor has provenance build `2026122001` and bundle `1041`.
+Use the original receipts only for that route.
 
 ### Historical v8 predecessor identity
 
@@ -136,14 +150,14 @@ bundle, architecture, 0.1.32 package and source, provenance build
 Before launching the predecessor, the runner snapshots that verified archive
 into private scratch and uses its public local-index API to create synthetic
 retained state and read the baseline. V4 through v8 seed from their respective
-published format-12 predecessors. V9 seeds the published format-14 predecessor.
+published format-12 predecessors. V9 and v10 each seed a published format-14 predecessor.
 Historical v3 keeps 0.1.26 at format 11 until
 the installed successor performs its real forward migration to format 12.
 Post-update continuity reads use the current API; neither database version labels nor the
 signed application are modified to make the predecessor accept newer state.
 The scratch snapshot is removed after baseline inspection, including on failure.
 
-For v3 through v9, the verified predecessor's normal ingestion API builds the retained
+For v3 through v10, the verified predecessor's normal ingestion API builds the retained
 index from a synthetic usage source. The fixture then retires only that owned
 source and keeps a separate metadata-only rollout discoverable. This makes
 ordinary startup refresh eligible without adding usage or quota observations.
@@ -166,7 +180,7 @@ the successor, including the new field. An absent field, a non-null token,
 an unexpected column or any change to the prior values fails the check.
 Earlier routes retain their original comparisons.
 
-V9 uses format 14 on both sides. The runner requires intact format-14
+V9 and v10 use format 14 on both sides. The runner requires intact format-14
 compatibility metadata and compares the complete retained rows against the
 predecessor seed. Existing non-null `model_token_id` values remain part of
 the digest, as do null values and all other columns. No format migration or
@@ -188,7 +202,7 @@ app to manufacture first-launch readiness.
 
 The ordinary Settings check/download/install/restart path must replace the
 app with the exact published candidate and preserve rows, settings, salt and
-recorded opt-out. V2 through v9 require every captured predecessor process identity,
+recorded opt-out. V2 through v10 require every captured predecessor process identity,
 including an orphaned companion, to exit before accepting the updater-created
 successor; later cleanup cannot satisfy that observation. Capture binds each
 process command and start time from one bounded inventory sample. The complete
@@ -206,7 +220,7 @@ reuse. Cleanup succeeds only after a fresh inventory proves absence and the
 final application/helper absence checks pass. Persistent uncertainty at the
 deadline, unavailable inventory, and initial or pre-signal identity failures
 remain fatal.
-V6 through v9 check retained history on the updater-created launch and after a
+V6 through v10 check retained history on the updater-created launch and after a
 controlled restart. The runner waits for startup refresh to finish before
 adding one synthetic usage and quota observation to the disposable Codex home.
 For each of two ordinary **Update local usage** actions,
@@ -219,11 +233,11 @@ quota occurrence rows. This installed journey covers continuity
 and repeated refresh. Checkpoint interruption and recovery have their own
 [source tests](../../test/local-unified-index-checkpoint-batches.test.js).
 
-Retain the separate `tibotattle-signed-macos-production-update-v9` receipt for
+Retain the separate `tibotattle-signed-macos-production-update-v10` receipt for
 each architecture. In an executed pass, both `postRestartActivityIndexed`
 and `postRestartRefreshNoDuplicates` must be true.
 The receipt records `existingCredentialFixture: false` because the signed
-credential fixture runs separately. Historical v1 through v8 receipts remain
+credential fixture runs separately. Historical v1 through v9 receipts remain
 bound to their original predecessors and artifacts.
 
 This is post-activation acceptance of the real production feed. It does not

@@ -26,7 +26,7 @@
     {
       "schemaName": "compatibility.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/telemetry-v0.1/compatibility.schema.json",
-      "schemaSha256": "53665507001030a392ddb619e0ee8620ecc8cfe59042e0911427df6fb03def3c",
+      "schemaSha256": "4e4441ff4daaa2b931e67add4e970b5f4e84f351cb34ad5947ad7fd74b23ad7c",
       "propertyCount": 66
     },
     {

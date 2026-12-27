@@ -163,15 +163,21 @@ reinterpreting auto-review, and format 14 prevents them from re-projecting
 model names or writing rows without tokens; never relabel retained facts to the
 new parser.
 
-The companion grants the bounded four-hour cold-refresh deadline only to the
-reviewed published v10 through v23 to v24 parser transitions. The target is
+A detailed refresh can use a four-hour deadline for the reviewed published
+v10 through v23 to v24 parser transitions. The target is
 pinned to v24; a future parser must review its predecessor set explicitly. Physical
 schema, reader/writer compatibility, source identity, and telemetry contracts
 must match, and the published generation must be complete or one of the
-already supported quarantine/tool-provenance partial states. Only the current
-publication selects the budget: rotated sources' older parser rows do not
-extend an ordinary refresh. Current, unknown, malformed, future, and otherwise
-uncertain parser evidence retains the five-minute deadline.
+already supported quarantine/tool-provenance partial states. Rotated sources'
+older parser rows cannot extend an ordinary refresh.
+
+A current v24 publication can need the same time to revalidate a large history.
+The companion reads the published generation by ID. It allows four hours for
+a detailed refresh with at least 10,000 discovered sources or 16 GiB of
+discovered source bytes. This decision does not authorize any reads or writes
+by the indexing worker. A smaller current index, invalid workload counters,
+unknown parser or uncertain publication keeps the normal five-minute budget.
+Quick refreshes do not qualify for the large-history extension.
 
 An absent index or a proven supported older physical schema also qualifies
 for the bounded four-hour cold-refresh deadline. This replaces the former
@@ -198,6 +204,12 @@ count can mean most sources were reused, not that the whole corpus is being
 rescanned. Once indexing returns, the UI reports accounting calculation without
 retaining the scan's file counter; only the terminal refresh receipt establishes
 success.
+
+**Checking local history** counts files examined during discovery. The index
+stage reports completed files separately, including unchanged sources. A
+retry repeats compressed-file decoding, integrity checks and lineage selection
+before reusing completed indexing work. A failed refresh retains its last
+measured phase. The stage and counts do not establish a completed publication.
 
 After an interrupted incremental refresh, use **Update local usage** again.
 The client validates its private SQLite checkpoint and reuses completed groups

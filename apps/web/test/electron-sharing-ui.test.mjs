@@ -138,25 +138,23 @@ test("Electron sharing UI uses the accountless bridge and visible receipt gate",
   assert.match(settingsSource, /void invoke\("setAutomaticDownload", event\.target\.checked === true\)/u);
 });
 
-test("paused sharing stays cause-neutral in Community and Settings in every locale", async () => {
+test("paused and history-held sharing render distinctly in Community and Settings in every locale", async () => {
   const [appSource, settingsSource] = await Promise.all([
     readFile(APP_SOURCE_URL, "utf8"),
     readFile(new URL("../public/electron-settings.js", import.meta.url), "utf8"),
   ]);
-  const preference = normalizeElectronSharingPreference(validProjection({
-    enabled: true,
-    state: "enabled",
-    basis: "user_choice",
-    transportStatus: "paused",
-  }));
-  // The bridge projects only the paused state. It does not provide enough
-  // evidence to distinguish server rejection from an authorization pause.
-  assert.equal(Object.hasOwn(preference, "pausedReason"), false);
-  for (const [locale, expected] of [
-    ["en-US", "Sharing is paused. Local analysis remains available."],
-    ["zh-Hans", "共享已暂停。本地分析仍可使用。"],
-    ["es", "La compartición está en pausa. El análisis local sigue disponible."],
+  for (const [locale, state, expected] of [
+    ["en-US", "paused", "Sharing is paused. Local analysis remains available."],
+    ["zh-Hans", "paused", "共享已暂停。本地分析仍可使用。"],
+    ["es", "paused", "La compartición está en pausa. El análisis local sigue disponible."],
+    ["en-US", "history_hold", "Some earlier activity is held for review. Eligible newer days can still be shared while the app is open."],
+    ["zh-Hans", "history_hold", "部分较早的活动暂缓共享，等待审核。应用打开时仍可共享符合条件的较新日期。"],
+    ["es", "history_hold", "Parte de la actividad anterior está pendiente de revisión. Se pueden seguir compartiendo días recientes aptos mientras la aplicación esté abierta."],
   ]) {
+    const preference = normalizeElectronSharingPreference(validProjection({
+      enabled: true, state: "enabled", basis: "user_choice", transportStatus: state,
+    }));
+    assert.equal(Object.hasOwn(preference, "pausedReason"), false);
     const communityElements = new Map([
       "#electron-accountless-community", "#electron-accountless-community-state",
       "#electron-accountless-community-transport", "#electron-accountless-sharing-enabled",

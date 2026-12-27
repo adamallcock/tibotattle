@@ -37,6 +37,14 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+[0.1.35 candidate notes](./release-notes/0.1.35.md)
+
+- Give detailed refreshes of large local histories time to finish, show
+  discovery progress and resume verified work after an interruption.
+- With sharing enabled and a compatible service, sync verified newer days
+  while earlier changes wait for review. Show how much is still pending and
+  check what reached the service after a connection drops.
+
 ## [0.1.34](./release-notes/0.1.34.md) - 2026-12-23
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34) ·
