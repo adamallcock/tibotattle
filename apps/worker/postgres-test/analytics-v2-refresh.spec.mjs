@@ -958,11 +958,11 @@ test("PG17: 0059 applies within the primary migration chain and creates exactly 
     const stock = await readPostgresMigrations({ role: "primary" });
     const { schema, applied } = await createSchema();
     const stagedCount = applied.staged.length;
-    assert.equal(stock.length + stagedCount, 81,
-      "the 81-migration primary chain including repricing, classification links, performance telemetry and current correction");
-    assert.deepEqual(stock.slice(-5).map(({ name }) => name), [
+    assert.equal(stock.length + stagedCount, 82,
+      "the 82-migration primary chain including repricing, classification links, performance telemetry and current correction");
+    assert.deepEqual(stock.slice(-6).map(({ name }) => name), [
       "0077_analytics_v2_reprice.sql", "0078_classification_link_lookup_indexes.sql", "0079_performance_telemetry.sql",
-      "0080_analytics_v2_current_correction.sql", "0081_telemetry_v12_activation_holds.sql",
+      "0080_analytics_v2_current_correction.sql", "0081_telemetry_v12_activation_holds.sql", "0082_telemetry_v12_day_registrations.sql",
     ], "the deployed primary migration tail remains intact");
     const history = await pool.query(`SELECT count(*)::integer AS n FROM ${quoted(schema, "_tibotattle_migration_history")}`);
     assert.equal(history.rows[0].n, stock.length, "staged SQL is not recorded as a migration receipt");

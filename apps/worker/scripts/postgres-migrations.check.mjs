@@ -22,7 +22,8 @@ test("loads a contiguous primary-only migration manifest", async () => {
     manifest.roles.primary.map(({ version, name }) => [version, name]),
     expectedPrimary.map(({ version, name }) => [version, name]),
   );
-  assert.equal(manifest.roles.primary.at(-1).name, "0081_telemetry_v12_activation_holds.sql");
+  assert.equal(manifest.roles.primary.at(-2).name, "0081_telemetry_v12_activation_holds.sql");
+  assert.equal(manifest.roles.primary.at(-1).name, "0082_telemetry_v12_day_registrations.sql");
   for (const migration of manifest.roles.primary) {
     assert.match(migration.sha256, /^[0-9a-f]{64}$/u);
   }

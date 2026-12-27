@@ -70,9 +70,10 @@ describe.skipIf(!PG_TEST_SOCKET)("PostgreSQL analytics event tuple migrations 00
 
   it("preserves legacy rows and allows NULL projections only for complete v1 receipts", async () => {
     const migrations = await readPostgresMigrations({ role: "primary", rootDirectory: POSTGRES_MIGRATION_ROOT });
-    expect(migrations).toHaveLength(81);
-    expect(migrations.at(-1)?.name).toBe("0081_telemetry_v12_activation_holds.sql");
-    expect(migrations.at(-2)?.name).toBe("0080_analytics_v2_current_correction.sql");
+    expect(migrations).toHaveLength(82);
+    expect(migrations.at(-2)?.name).toBe("0081_telemetry_v12_activation_holds.sql");
+    expect(migrations.at(-1)?.name).toBe("0082_telemetry_v12_day_registrations.sql");
+    expect(migrations.at(-3)?.name).toBe("0080_analytics_v2_current_correction.sql");
 
     legacyRoot = await mkdtemp(join(tmpdir(), "tibotattle-pg-event-tuple-v37-"));
     const legacyPrimary = join(legacyRoot, "primary");

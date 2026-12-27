@@ -110,7 +110,7 @@ test("PostgreSQL scheduled slice purges expired identity state, fences orphan cl
 
     await pool.query(`CREATE SCHEMA "${primarySchema}"`);
     primaryCreated = true;
-    assert.equal((await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool })).applied, 81);
+    assert.equal((await applyCurrentPostgresMigrations({ role: "primary", schema: primarySchema, pool })).applied, 82);
 
     vite = await createServer({
       root: WORKER_ROOT,

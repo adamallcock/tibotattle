@@ -33,8 +33,8 @@ const SECRET_PATH_PARTS = new Set([
   "service-account.json",
 ]);
 // The frozen ledger and staged fragments never enter the qualification image.
-const EXPECTED_PRIMARY_MIGRATION_COUNT = 81;
-const EXPECTED_PRIMARY_MIGRATION_TAIL = "0081_telemetry_v12_activation_holds.sql";
+const EXPECTED_PRIMARY_MIGRATION_COUNT = 82;
+const EXPECTED_PRIMARY_MIGRATION_TAIL = "0082_telemetry_v12_day_registrations.sql";
 const EXPECTED_CATALOG_MIGRATION_COUNT = 7;
 const EXPECTED_CATALOG_MIGRATION_TAIL = "0007_classification_correction_v2.sql";
 

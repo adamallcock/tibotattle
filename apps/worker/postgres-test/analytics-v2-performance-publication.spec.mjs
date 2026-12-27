@@ -15,7 +15,7 @@
  * and the closed refusals (shape, slots, placeholders, digest, output account)
  * write nothing.
  *
- * Each case applies the promoted primary chain (0001-0081) into a fresh
+ * Each case applies the promoted primary chain (0001-0082) into a fresh
  * random schema, dropped afterwards. Every payload, digest and identifier is
  * synthetic and content-free; owner graphs come from the shared SPD-G1
  * fixtures (postgres-test/fixtures/performance-telemetry.mjs).
@@ -110,9 +110,10 @@ async function promotedSchema() {
   await pool.query(`CREATE SCHEMA "${schema}"`);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
   await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
-  assert.equal(applied.migrations.at(-3)?.name, PERFORMANCE_MIGRATION_NAME, "0079 remains in the promoted prefix");
-  assert.equal(applied.migrations.at(-1)?.name, "0081_telemetry_v12_activation_holds.sql", "the promoted chain ends at 0081");
-  assert.equal(applied.migrations.at(-2)?.name, "0080_analytics_v2_current_correction.sql");
+  assert.equal(applied.migrations.at(-4)?.name, PERFORMANCE_MIGRATION_NAME, "0079 remains in the promoted prefix");
+  assert.equal(applied.migrations.at(-2)?.name, "0081_telemetry_v12_activation_holds.sql", "0081 remains in the promoted prefix");
+  assert.equal(applied.migrations.at(-1)?.name, "0082_telemetry_v12_day_registrations.sql", "the promoted chain ends at 0082");
+  assert.equal(applied.migrations.at(-3)?.name, "0080_analytics_v2_current_correction.sql");
   return schema;
 }
 

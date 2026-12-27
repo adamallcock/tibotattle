@@ -155,8 +155,9 @@ test("PG17 correction transfer stages active source state, seals parity receipts
     assert.equal(applied.applied, applied.migrations.length);
     assert.ok(applied.migrations.some((migration) =>
       migration.name === "0034_usage_correction_history.sql"));
-    assert.equal(applied.migrations.at(-1)?.name, "0081_telemetry_v12_activation_holds.sql");
-    assert.equal(applied.migrations.at(-2)?.name, "0080_analytics_v2_current_correction.sql");
+    assert.equal(applied.migrations.at(-2)?.name, "0081_telemetry_v12_activation_holds.sql");
+    assert.equal(applied.migrations.at(-1)?.name, "0082_telemetry_v12_day_registrations.sql");
+    assert.equal(applied.migrations.at(-3)?.name, "0080_analytics_v2_current_correction.sql");
     const table = name => `"${schema}"."${name}"`;
     const createdAt = new Date().toISOString();
     await pool.query(`INSERT INTO ${table("participants")} (id,created_at) VALUES($1,$2)`, [participantId, createdAt]);

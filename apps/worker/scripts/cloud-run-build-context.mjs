@@ -43,8 +43,8 @@ const SECRET_PATH_PARTS = new Set([
   "credentials.json",
   "service-account.json",
 ]);
-const EXPECTED_PRIMARY_MIGRATION_COUNT = 81;
-const EXPECTED_PRIMARY_MIGRATION_TAIL = "0081_telemetry_v12_activation_holds.sql";
+const EXPECTED_PRIMARY_MIGRATION_COUNT = 82;
+const EXPECTED_PRIMARY_MIGRATION_TAIL = "0082_telemetry_v12_day_registrations.sql";
 const EXPECTED_CATALOG_MIGRATIONS = Object.freeze([
   "0001_analytics_v2_manifest_prices.sql",
   "0002_analytics_v2_catalog_delta.sql",

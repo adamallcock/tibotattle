@@ -34,15 +34,16 @@ test("PG17 activation holds are additive, device scoped, constrained and erased 
   assert.equal(prefix.applied, 80);
   assert.equal((await pool.query("SELECT to_regclass($1)::text AS name", [table("telemetry_v12_activation_holds")])).rows[0].name, null);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
-  assert.equal(applied.applied, 81);
-  assert.equal(applied.migrations.at(-1).name, target);
+  assert.equal(applied.applied, 82);
+  assert.equal(applied.migrations.at(-2).name, target);
+  assert.equal(applied.migrations.at(-1).name, "0082_telemetry_v12_day_registrations.sql");
   const history = table("_tibotattle_migration_history");
   const receipts = async () => (await pool.query(`SELECT version, name, checksum_sha256, applied_at::text AS applied_at
     FROM ${history} ORDER BY version`)).rows;
   const committed = await receipts();
-  assert.equal(committed.length, 81);
-  assert.equal(committed.at(-1).name, target);
-  assert.equal((await applyPostgresMigrations({ role: "primary", schema, pool })).applied, 81);
+  assert.equal(committed.length, 82);
+  assert.equal(committed.at(-2).name, target);
+  assert.equal((await applyPostgresMigrations({ role: "primary", schema, pool })).applied, 82);
   assert.deepEqual(await receipts(), committed, "reapplying the chain changes no receipts");
 
   for (const id of ["p1", "p2"]) {
