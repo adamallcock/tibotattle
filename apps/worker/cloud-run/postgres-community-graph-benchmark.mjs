@@ -80,10 +80,11 @@ export const POSTGRES_COMMUNITY_GRAPH_BENCHMARK_PROFILES = Object.freeze({
   }),
 });
 
-const MIGRATION_COUNT = 80;
+const MIGRATION_COUNT = 81;
 const MIGRATION_PREVIOUS_PREFIX_TAIL = "0078_classification_link_lookup_indexes.sql";
 const MIGRATION_PREFIX_TAIL = "0079_performance_telemetry.sql";
-const MIGRATION_TAIL = "0080_analytics_v2_current_correction.sql";
+const MIGRATION_CORRECTION_TAIL = "0080_analytics_v2_current_correction.sql";
+const MIGRATION_TAIL = "0081_telemetry_v12_activation_holds.sql";
 export const POSTGRES_COMMUNITY_GRAPH_BENCHMARK_MIGRATION_ROOT =
   "/app/apps/worker/postgres/migrations";
 const MIGRATION_HISTORY_TABLE = "_tibotattle_migration_history";
@@ -404,8 +405,9 @@ export async function readAttachedCommunityGraphBenchmarkServiceAccount({
 
 function migrationManifestReceipt(migrations) {
   if (!Array.isArray(migrations) || migrations.length !== MIGRATION_COUNT
-      || migrations.at(-3)?.name !== MIGRATION_PREVIOUS_PREFIX_TAIL
-      || migrations.at(-2)?.name !== MIGRATION_PREFIX_TAIL
+      || migrations.at(-4)?.name !== MIGRATION_PREVIOUS_PREFIX_TAIL
+      || migrations.at(-3)?.name !== MIGRATION_PREFIX_TAIL
+      || migrations.at(-2)?.name !== MIGRATION_CORRECTION_TAIL
       || migrations.at(-1)?.name !== MIGRATION_TAIL) {
     fail("POSTGRES_COMMUNITY_GRAPH_BENCHMARK_MIGRATION_SOURCE_INVALID");
   }

@@ -35,7 +35,7 @@ import { catalogE2eSequence, catalogTestRouteKeys, CATALOG_E2E_MODEL } from "../
 
 const WORKER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const A3_MIGRATION = "0059_analytics_v2.sql";
-const PRIMARY_TAIL = "0080_analytics_v2_current_correction.sql";
+const PRIMARY_TAIL = "0081_telemetry_v12_activation_holds.sql";
 // Genuine registered build identity for the optional completed-equivalence
 // read. Unbundled production sources correctly withhold that proof.
 const BUNDLED_KERNEL = JSON.parse(readFileSync(resolve(WORKER_ROOT,

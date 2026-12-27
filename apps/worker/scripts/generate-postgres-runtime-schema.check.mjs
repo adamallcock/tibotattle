@@ -187,12 +187,13 @@ test("Worker migration receipt source is generated exactly from canonical SQL", 
     '"0078_classification_link_lookup_indexes.sql"',
     '"0079_performance_telemetry.sql"',
     '"0080_analytics_v2_current_correction.sql"',
+    '"0081_telemetry_v12_activation_holds.sql"',
   ]) {
     assert.equal(renderPostgresRuntimeSchema(manifest).includes(migration), true);
   }
   assert.equal(manifest.schemaVersion, "tibotattle-postgres-migration-manifest-v2");
   assert.deepEqual(Object.keys(manifest.roles), ["primary"]);
-  assert.equal(manifest.roles.primary.length, 80);
+  assert.equal(manifest.roles.primary.length, 81);
   // No frozen ledger fragment reaches the Worker receipt.
   const rendered = renderPostgresRuntimeSchema(manifest);
   for (const ledgerOnly of [

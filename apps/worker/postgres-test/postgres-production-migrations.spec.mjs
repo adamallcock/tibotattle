@@ -8,7 +8,7 @@
 // the attached identity are replaced by local stand-ins. The spec shows:
 //
 //   - on a fresh schema of a '-rehearsal-xxxxxxxx' scratch target the job
-//     applies primary 0001-0080 forward, and the distinct runtime role ends
+//     applies primary 0001-0081 forward, and the distinct runtime role ends
 //     with exactly table DML plus EXECUTE on the three runtime functions: it
 //     cannot CREATE in the schema, cannot write the migration history, and
 //     every operator-only entrypoint is present and closed to it;
@@ -234,12 +234,13 @@ const REAL_RESIDUE = "0064_append_only_residue.sql";
 const nextNumber = () => String(primary.length + 1).padStart(4, "0");
 let firstReceipt;
 
-test("PG17 a fresh scratch schema is migrated 0001-0080 forward and the runtime role ends with exactly DML plus the three runtime functions", {
+test("PG17 a fresh scratch schema is migrated 0001-0081 forward and the runtime role ends with exactly DML plus the three runtime functions", {
   skip: !PG_TEST_SOCKET,
   timeout: 300_000,
 }, async () => {
-  assert.equal(primary.length, 80, "the promoted primary tail");
-  assert.equal(primary.at(-1).name, "0080_analytics_v2_current_correction.sql");
+  assert.equal(primary.length, 81, "the promoted primary tail");
+  assert.equal(primary.at(-1).name, "0081_telemetry_v12_activation_holds.sql");
+  assert.equal(primary.at(-2).name, "0080_analytics_v2_current_correction.sql");
   assert.equal(primary.find(({ name }) => name === REAL_RESIDUE)?.version, 64);
   const { calls, dependencies } = jobDependencies();
   const receipt = await runProductionMigrations({ env: jobEnv(), dependencies });
@@ -252,7 +253,7 @@ test("PG17 a fresh scratch schema is migrated 0001-0080 forward and the runtime 
   assert.deepEqual(receipt.target, {
     kind: "scratch", instanceConnectionName: SCRATCH_INSTANCE, database: DATABASE, schema: SCRATCH_SCHEMA,
   });
-  assert.equal(receipt.migrations.count, 80);
+  assert.equal(receipt.migrations.count, 81);
   assert.equal(receipt.migrations.latest.name, primary.at(-1).name);
   assert.equal(receipt.migrations.simpResidue, REAL_RESIDUE, "the real manifest carries the SIMP residue");
   assert.equal(receipt.migrations.contractReviewed, Object.keys(CONTRACT_MIGRATIONS).length);
@@ -462,12 +463,12 @@ test("PG17 with the SIMP residue in the image manifest the environment target is
   });
   assert.deepEqual(calls.roles, ["primary"]);
   assert.equal(verifyProductionMigrationReceipt(receipt).target.kind, "environment");
-  assert.equal(receipt.migrations.count, 80);
+  assert.equal(receipt.migrations.count, 81);
   assert.equal(receipt.migrations.simpResidue, REAL_RESIDUE);
   const history = await state.superuser.query(
     `SELECT count(*)::integer AS n FROM ${q(ENVIRONMENT_SCHEMA)}.${q(HISTORY)}`,
   );
-  assert.equal(history.rows[0].n, 80);
+  assert.equal(history.rows[0].n, 81);
   const schemas = await state.superuser.query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'w2_opsdb_%' ORDER BY nspname");
   assert.deepEqual(schemas.rows.map(({ nspname }) => nspname), [SCRATCH_SCHEMA, ENVIRONMENT_SCHEMA].sort(),
     "only the two migrated primary schemas exist: no ledger schema was created");

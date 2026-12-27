@@ -112,6 +112,7 @@ export const POSTGRES_RUNTIME_MIGRATIONS: Readonly<{
     ["0078_classification_link_lookup_indexes.sql", "e42c24f99b027ef1f313a685a5212ec4b2a0243cc61204877d6de5a68f06054e"],
     ["0079_performance_telemetry.sql", "fd0f117c2bc92f922286c76b8aa3d6c64e9ce5d0e17745d363bde9c2ff1d5b9f"],
     ["0080_analytics_v2_current_correction.sql", "127665f492340ad44d36519eeedadec46d0fb76f3003d4099413845a2a7ece87"],
+    ["0081_telemetry_v12_activation_holds.sql", "65bb22f86627c0d2b48e8b165e5a9251584108336cf8acd74aeb917afd5dd15c"],
   ] as readonly MigrationEntry[]).map((entry, index) => receipt(entry, index + 1))),
   catalog: Object.freeze(([
     ["0001_analytics_v2_manifest_prices.sql", "32ee07a079844ed5e8852fcb481a712d3f61a89bf5002639166d21e819751548"],

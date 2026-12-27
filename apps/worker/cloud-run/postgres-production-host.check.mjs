@@ -1007,6 +1007,10 @@ test("owner recovery preview receives the origin-only cursor secret through the 
             v12DomainRecovery: { dryRun: true, maxDevices: 1 },
           }),
         });
+        const reconciliation = new Request(v12Request.clone(), {
+          body: JSON.stringify({ action: "run_maintenance",
+            v12DomainRecovery: { dryRun: true, maxDevices: 1, reconcileFromDay: "2026-10-01" } }),
+        });
         const v12Response = await runtime.productionDispatch(v12Request);
         const v12Body = await v12Response.json();
         assert.equal(v12Response.status, 200,
@@ -1016,6 +1020,11 @@ test("owner recovery preview receives the origin-only cursor secret through the 
         assert.equal(v12Body.result.dryRun, true);
         assert.equal(v12Body.result.examined, 0);
         assert.equal(v12Body.result.nextAfterParticipantId, null);
+        const scopedResponse = await runtime.productionDispatch(reconciliation);
+        const scoped = await scopedResponse.json();
+        assert.equal(scopedResponse.status, 200);
+        assert.deepEqual(scoped.result, { ...v12Body.result, method: "v12-owner-history-reconciliation-1",
+          daysDeferred: 0, daysAdvanced: 0 });
         assert.ok(statements.some(sql => sql.startsWith("BEGIN") && sql.includes("READ ONLY")));
         assert.ok(statements.every(sql => !/^(?:INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b/u.test(sql)));
         assert.equal(JSON.stringify([body, v12Body]).includes(SECRETS.POSTGRES_RATE_LIMIT_SECRET), false);

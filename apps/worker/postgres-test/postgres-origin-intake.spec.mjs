@@ -234,7 +234,8 @@ async function withOrigin(run) {
       created.push(schema);
     }
     const primary = await applyPostgresMigrations({ role: "primary", schema: primarySchema, pool: base });
-    assert.equal(primary.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql");
+    assert.equal(primary.migrations.at(-1)?.name, "0081_telemetry_v12_activation_holds.sql");
+    assert.equal(primary.migrations.at(-2)?.name, "0080_analytics_v2_current_correction.sql");
     const catalog = await applyPostgresMigrations({ role: "primary", series: "catalog", schema: primarySchema, pool: base });
     assert.equal(catalog.migrations.at(-1)?.name, "0007_classification_correction_v2.sql");
     const t = (name) => `"${primarySchema}"."${name}"`;

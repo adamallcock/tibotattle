@@ -42,12 +42,12 @@ test("the GCP qualification context checks both migration series and refuses sta
     assert.equal(built.status, 0, built.stderr);
     const receipt = JSON.parse(built.stdout);
     assert.equal(receipt.status, "ok");
-    assert.equal(receipt.primaryMigrations, 80);
+    assert.equal(receipt.primaryMigrations, 81);
     const migrationRoot = join(output, "apps/worker/postgres/migrations");
     assert.deepEqual(await readdir(migrationRoot), ["primary"]);
     const names = (await readdir(sourceMigrations)).sort();
-    assert.equal(names.length, 80);
-    assert.equal(names.at(-1), "0080_analytics_v2_current_correction.sql");
+    assert.equal(names.length, 81);
+    assert.equal(names.at(-1), "0081_telemetry_v12_activation_holds.sql");
     assert.deepEqual((await readdir(join(migrationRoot, "primary"))).sort(), names);
     for (const name of names) {
       assert.deepEqual(await readFile(join(migrationRoot, "primary", name)),
@@ -76,7 +76,7 @@ test("the GCP qualification context checks both migration series and refuses sta
     assert.equal(overwrite.status, 1);
     assert.equal(JSON.parse(overwrite.stderr).code, "GCP_TEST_CONTEXT_OUTPUT_EXISTS");
 
-    for (const variant of ["prefix73", "prefix79", "wrong-tail", "future81",
+    for (const variant of ["prefix73", "prefix79", "prefix80", "wrong-tail", "future82",
       "catalog-prefix", "catalog-tail", "catalog-future"]) {
       const fixture = join(root, variant);
       await cp(output, fixture, { recursive: true });
@@ -93,9 +93,9 @@ test("the GCP qualification context checks both migration series and refuses sta
           await rm(join(primary, name));
         }
       } else if (variant === "wrong-tail") {
-        await rename(join(primary, names.at(-1)), join(primary, "0080_unexpected.sql"));
+        await rename(join(primary, names.at(-1)), join(primary, "0081_unexpected.sql"));
       } else {
-        await writeFile(join(primary, "0081_unexpected.sql"), "SELECT 1;\n");
+        await writeFile(join(primary, "0082_unexpected.sql"), "SELECT 1;\n");
       }
       const refused = invoke(join(fixture, "apps/worker/scripts/gcp-test-build-context.mjs"), ["--check"]);
       assert.equal(refused.status, 1, variant);

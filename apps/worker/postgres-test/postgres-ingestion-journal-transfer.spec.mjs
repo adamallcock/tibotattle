@@ -125,8 +125,9 @@ describe.skipIf(!PG_TEST_SOCKET)("PostgreSQL 17 sealed ingestion journal transfe
       await pool.query(`CREATE SCHEMA ${quoted}`);
       schemaCreated = true;
       const migration = await applyPostgresMigrations({ role: "primary", schema, pool });
-      expect(migration.applied).toBe(80);
-      expect(migration.migrations.at(-1)?.name).toBe("0080_analytics_v2_current_correction.sql");
+      expect(migration.applied).toBe(81);
+      expect(migration.migrations.at(-1)?.name).toBe("0081_telemetry_v12_activation_holds.sql");
+      expect(migration.migrations.at(-2)?.name).toBe("0080_analytics_v2_current_correction.sql");
       fixture = await makeSealedSource();
 
       await pool.query(`ALTER TABLE ${table("storage_ingestion_changes")}
@@ -227,7 +228,7 @@ describe.skipIf(!PG_TEST_SOCKET || !PG_TEST_TCP_HOST)(
             const schema = `typed_legacy_transfer_rehearsal_target_fastpath_${randomBytes(4).toString("hex")}`;
             await migrator.query(`CREATE SCHEMA "${schema}"`);
             const migration = await applyPostgresMigrations({ role: "primary", schema, pool: migrator });
-            expect(migration.applied).toBe(80);
+            expect(migration.applied).toBe(81);
             const table = name => `"${schema}"."${name}"`;
             const transferId = "synthetic-ingestion-journal-cloud-fastpath";
             const attempt = (pool, options = {}) => transferPostgresIngestionJournal({ source: fixture.source,
