@@ -40,7 +40,7 @@ for (const [version, bundleVersion, buildNumber] of [['0.1.27', '1035', '2026100
   ['0.1.28', '1036', '2026100901'], ['0.1.29', '1037', '2026102601'],
   ['0.1.30', '1038', '2026112101'], ['0.1.31', '1039', '2026112701'],
   ['0.1.32', '1040', '2026121101'], ['0.1.33', '1041', '2026122001'],
-  ['0.1.34', '1042', '2026122101']]) test(`${version} admission binds reviewed allocation and independent provenance on both Mac architectures`, () => {
+  ['0.1.34', '1042', '2026122101'], ['0.1.35', '1043', '2026122701']]) test(`${version} admission binds reviewed allocation and independent provenance on both Mac architectures`, () => {
   for (const target of ['darwin-arm64', 'darwin-x64']) {
     const selected = { ...identity, target, version, bundleVersion, buildNumber };
     const selectedContext = { ...context(selected), packageVersion: version, sourceVersion: version,
@@ -172,6 +172,7 @@ for (const [schemaVersion, version, bundleVersion, buildNumber] of [
   ['tibotattle-production-electron-update-intake-v7', '0.1.32', '1040', '2026121101'],
   ['tibotattle-production-electron-update-intake-v8', '0.1.33', '1041', '2026122001'],
   ['tibotattle-production-electron-update-intake-v9', '0.1.34', '1042', '2026122101'],
+  ['tibotattle-production-electron-update-intake-v10', '0.1.35', '1043', '2026122701'],
 ]) test(`both production-update workflow admissions bind the closed ${schemaVersion} route`, async t => {
   const fixture = await repository({ version, bundleVersion });
   t.after(() => rm(fixture.root, { recursive: true, force: true }));
@@ -196,6 +197,10 @@ for (const [schemaVersion, version, bundleVersion, buildNumber] of [
       '0.1.34': {
         'darwin-arm64': 'ea434e463bd460d8bf685504c75f5024683a8521bd6a101729ce470a3b4498f3',
         'darwin-x64': 'c0407eddf2bcde26671a8f759f8f50eda0d16d4f041727a67775e8e8dbe2492b',
+      },
+      '0.1.35': {
+        'darwin-arm64': '16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de',
+        'darwin-x64': 'cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c',
       },
     }[version];
     const intake = { ...selected, schemaVersion,
