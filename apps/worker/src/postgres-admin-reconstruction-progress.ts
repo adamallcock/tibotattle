@@ -20,7 +20,7 @@ const UNAVAILABLE = Object.freeze({ status: "unavailable" } as const);
 type Row = Record<string, unknown>;
 
 export interface PostgresAdminReconstructionProgress {
-  schemaVersion: 4;
+  schemaVersion: 4 | 5;
   generatedAt: string;
   pipeline: {
     ingestion: { journalHead: number | null; latestRecordedAt: string | null;
@@ -38,6 +38,8 @@ export interface PostgresAdminReconstructionProgress {
     nextScheduledAt: string; scheduleState: "unavailable" };
   history: typeof UNAVAILABLE;
   graph: typeof UNAVAILABLE;
+  v12Freshness?: { state: "available" | "unavailable"; latestHeadUpdatedAt: string | null;
+    latestActivationRecordedAt: string | null; latestActivatedThroughDay: string | null };
 }
 
 function fail(): never { throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE"); }
@@ -104,7 +106,7 @@ function queueSql(s: string): string {
 }
 
 export async function readPostgresAdminReconstructionProgress(input: {
-  pool: PostgresPool; schema: string; nowEpoch: number; includePreparation?: boolean;
+  pool: PostgresPool; schema: string; nowEpoch: number; includePreparation?: boolean; includeFreshness?: boolean;
 }): Promise<PostgresAdminReconstructionProgress> {
   const { pool, schema, nowEpoch } = input;
   if (!Number.isSafeInteger(nowEpoch) || nowEpoch < 0 || !Number.isFinite(new Date(nowEpoch).getTime())) fail();
@@ -169,8 +171,45 @@ export async function readPostgresAdminReconstructionProgress(input: {
       }
       const recorded = metadata.recorded_ms === null ? null : count(metadata.recorded_ms);
       if (recorded !== null && !Number.isFinite(new Date(recorded).getTime())) fail();
+      let v12Freshness: PostgresAdminReconstructionProgress["v12Freshness"];
+      if (input.includeFreshness) {
+        if (bounded(metadata.v12_heads) === null) {
+          v12Freshness = { state: "unavailable", latestHeadUpdatedAt: null,
+            latestActivationRecordedAt: null, latestActivatedThroughDay: null };
+        } else {
+          // Current persisted heads only. A matching bridge receipt and a still
+          // active owner establish activation. The independent maxima need not
+          // describe the same head. The extra row detects the bound in full.
+          const freshness = await row(`WITH heads AS MATERIALIZED (
+            SELECT participant_id,generation_id,revision,updated_at FROM ${s}.telemetry_v12_domain_heads LIMIT $1
+          ) SELECT count(*)::text AS heads, count(domain.id)::text AS domains,
+            ${iso("max(head.updated_at)")} AS latest_head_updated_at,
+            max(bridge.recorded_ms)::text AS latest_activation_ms,
+            to_char(max(domain.through_day) FILTER (WHERE bridge.recorded_ms IS NOT NULL),'YYYY-MM-DD') AS latest_through_day
+            FROM heads head
+            LEFT JOIN ${s}.telemetry_v12_domains domain
+              ON domain.id=head.generation_id AND domain.participant_id=head.participant_id
+            LEFT JOIN LATERAL (
+              SELECT receipt.recorded_ms FROM ${s}.storage_v12_event_sources receipt
+              JOIN ${s}.storage_v11_owner_links link ON link.participant_id=receipt.participant_id
+                AND link.owner_digest=receipt.owner_digest AND link.state='active'
+              JOIN ${s}.participants participant ON participant.id=link.participant_id AND participant.state='active'
+              JOIN ${s}.storage_source_state source ON source.singleton=1
+              JOIN ${s}.storage_owner_revisions owner ON owner.source_id=source.source_id
+                AND owner.owner_digest=link.owner_digest AND owner.state='active'
+              WHERE receipt.participant_id=head.participant_id AND receipt.generation_id=head.generation_id
+                AND receipt.head_revision=head.revision
+            ) bridge ON true`, [MAX_SOURCE_ROWS + 1]);
+          if (count(freshness.heads) > MAX_SOURCE_ROWS || count(freshness.heads) !== count(freshness.domains)) fail();
+          const activation = freshness.latest_activation_ms === null ? null : count(freshness.latest_activation_ms);
+          if (activation !== null && !Number.isFinite(new Date(activation).getTime())) fail();
+          v12Freshness = { state: "available", latestHeadUpdatedAt: nullableTime(freshness.latest_head_updated_at),
+            latestActivationRecordedAt: activation === null ? null : new Date(activation).toISOString(),
+            latestActivatedThroughDay: freshness.latest_through_day as string | null };
+        }
+      }
       return {
-        schemaVersion: 4, generatedAt,
+        schemaVersion: input.includeFreshness ? 5 : 4, generatedAt,
         pipeline: {
           ingestion: { journalHead: head, latestRecordedAt: recorded === null ? null : new Date(recorded).toISOString(),
             v12Heads: bounded(metadata.v12_heads), v12Days: bounded(metadata.v12_days),
@@ -186,6 +225,7 @@ export async function readPostgresAdminReconstructionProgress(input: {
             computedAt: preview ? time(preview.computed_at) : null } },
         work: { currentState: "unavailable", lastRun, nextScheduledAt: nextSlot.toISOString(), scheduleState: "unavailable" },
         history: UNAVAILABLE, graph: UNAVAILABLE,
+        ...(v12Freshness ? { v12Freshness } : {}),
       };
     }, { statementTimeoutMilliseconds: 2_000, lockTimeoutMilliseconds: 500,
       operation: "admin_reconstruction_progress" });
