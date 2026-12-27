@@ -1,17 +1,16 @@
 # Hosted Worker
 
-This Cloudflare Worker is TiboTattle's only current hosted product runtime. It
-serves the public website and optional contribution service at
-`https://tibotattle.com`, the Access-protected operator surface at
-`https://admin.tibotattle.com`, and the guarded Sparkle feed integration for
-`https://updates.tibotattle.com`.
+This directory contains the Cloudflare Worker and the Google Cloud origin.
+The edge serves the public website and update feeds and protects the admin
+console. In GCP mode it forwards API requests to Cloud Run. The D1-backed
+Worker described below also runs locally. Check the [service revisions](../../docs/current-status.md#where-to-start-after-this-release)
+before using a deployment procedure. The edge, API and default branch can
+have different code and migration histories.
 
-Local TiboTattle remains fully useful without this service. Contribution is off
-by default and requires a reviewed local payload, explicit first send, and a
-valid pseudonymous account/device capability. Source configuration, a local
-test, a deployment, a migration, and a live health observation are separate
-gates; see the [current status matrix](../../docs/current-status.md) for the
-latest verified external state.
+Local analysis works offline. Electron enables accountless sharing on fresh
+installs, preserves saved choices and gives existing installations without a
+choice three notices before activation. The review and first-send steps apply
+to the legacy client. See the [sharing policy](../../docs/decisions/2026-09-04-accountless-sharing-policy.md).
 
 ## Sparkle publication
 
@@ -22,7 +21,7 @@ can exceed the memory budget for a single Worker read. Keep the installer
 verification streaming when changing the guard.
 [Verifier source, rebuild and tests](verification/sparkle-ed25519/README.md)
 
-## Runtime architecture
+## D1-backed Worker architecture
 
 - `src/index.ts` is the request, queue, and scheduled-event composition root.
 - `src/route-registry.ts` is the closed HTTP path inventory.
@@ -44,8 +43,8 @@ verification streaming when changing the guard.
 - Uploads accept only closed, versioned, content-free telemetry envelopes.
 - Prompts, responses, commands, paths, URLs, credentials, names, emails, and raw
   provider account identifiers are rejected rather than redacted after upload.
-- Google and Apple sign-in establish a one-person boundary. The service stores
-  an irreversible identity hash, not the provider name or email.
+- The legacy sign-in flow stores an identity hash. Accountless enrollment
+  identifies an installation and cannot establish a unique person.
 - Browser sessions, upload authorizations, device credentials, CSRF values, and
   OAuth handoffs are distinct short-lived capabilities.
 - Account-scoped reads authenticate before revealing whether data exists.
@@ -83,13 +82,15 @@ selects complete authorized versions for its captured membership; ordinary
 uploads queue a successor without discarding an unfinished capture or a saved
 graph. Erasure, consent and source-policy changes retain the hard fence.
 
-Run the isolated synthetic calculator qualification with `npm run test:scale`.
+After [installing dependencies](#install-and-local-development), run
+`npm run test:scale` from `apps/worker`. This selects
+[`test/calculator-scale.spec.ts`](test/calculator-scale.spec.ts) and prints
+one `synthetic_calculator_scale` JSON record per passing case.
 It exercises real local Workers/D1 evidence at 100, 500 and 1,000 contributors,
 exact reference fits, cold imports, no-change and single-account updates,
 historical prepared-input reuse, public reads and a busy-account scenario.
-The JSON report includes physical statement counts, rows, response bytes and
-local elapsed time; it contains no real participant data. It does not send
-traffic to a hosted environment. The
+The report includes physical statement counts, rows, response bytes and
+local elapsed time. It uses no real participant data or hosted traffic. The
 [1,000-contributor qualification review](../../docs/reviews/2026-09-08-thousand-contributor-qualification.md)
 records the workload, measurements and unqualified capacity boundaries.
 
@@ -108,23 +109,38 @@ do not establish production activation, latency, CPU or memory capacity.
 
 ## Install and local development
 
-The Worker owns an independent npm lockfile. Run commands from this directory
-or through the root `npm --prefix apps/worker` scripts so Wrangler finds the
-correct configuration and migrations.
+Run these commands from `apps/worker`. The Worker has its own npm lockfile.
+For the full check, also install the root and Cloud Run dependencies and
+prepare the [local test environment](#validation).
 
 ```bash
 npm ci
-npm run keys:local
-npm run dev
 ```
 
-`keys:local` creates ignored development-only values. Never reuse them for a
-remote environment or commit `.dev.vars`.
-
-For the disposable local Worker/D1/R2 laboratory from the repository root:
+The [calculator test](#calculation-and-scale-boundary) needs no local keys.
+To start a development Worker from a fresh checkout, create local keys once,
+apply the local D1 migrations and serve the working tree’s web assets on
+loopback. Run these commands from `apps/worker`.
 
 ```bash
-npm run product:backend:acceptance
+npm run keys:local
+npm run migrate:local
+npm run dev -- --ip 127.0.0.1 --port 8792 --assets ../web/public
+```
+
+Skip `keys:local` if you already have a local `.dev.vars`. Never commit it
+or reuse its keys remotely. The asset override is for local development only.
+Without it, Wrangler expects an already staged `.release-build/worker-assets`
+directory at the repository root.
+
+Check <http://127.0.0.1:8792/api/health> for a running Worker. A newly
+migrated database can still return 503 from `/api/ready` until maintenance
+runs. Stop this server with Ctrl+C before starting the lab on the same port.
+
+To run the disposable local Worker/D1/R2 laboratory from `apps/worker`, use
+
+```bash
+npm run acceptance:local
 ```
 
 The lab automatically provisions separate synthetic owners for its lifecycle
@@ -137,10 +153,10 @@ owner file; offline load profiling does not. Follow the
 [local HTTP procedure](../../docs/runbooks/production-operations.md#disposable-local-http-acceptance)
 for standalone setup, flags, and the development-only authorization boundary.
 
-Use `npm run product:backend:lab` when you intentionally want the verified
+Use `npm run lab:local` when you intentionally want the verified
 local state and portals to remain open. It starts the loopback companion at
 `http://127.0.0.1:8791` and the backend-only Worker at
-`http://127.0.0.1:8792`. Use `npm run product:backend:only` for backend-only
+`http://127.0.0.1:8792`. Use `npm run lab:local -- --backend-only` for backend-only
 inspection. The default companion still uses real local sources and production
 credential seams; it is not a no-real-account browser fixture. See the
 [local companion boundary](../local/README.md#test). These local results do not
@@ -297,22 +313,14 @@ The thin edge (`src/edge-entry.ts`) deploys only through the typed path with
 `--edge-mode worker|fenced|gcp`. The checked-in `wrangler.jsonc` still names
 `src/index.ts`. The edge's release-guard D1 has its own
 `release-guard-migrations/` directory, which no deploy applies.
-`npm run edge:scripts-check` runs the edge script checks, then
-`npm run edge:modes:dry-run`, the credential-free bundle of each mode, and then
-`npm run staging-edge:scripts-check`. That last script checks the typed
-staging-edge driver (`npm run staging-edge`, STG-DRV) and runs its offline
-rehearsal dry run. Every staging-edge subcommand is a dry run unless given
-`--execute`. Render and deploy take the same production isolation inputs,
-including the production EP-8 fence plan, and refuse any production Worker,
-hostname, D1, bucket, rate-limit namespace or origin value. The staging
-analytics D1 takes production's `d1_storage_migrations` ledger through the
-`storage-*` subcommands (the d1-storage runner); render never gives it a
-Wrangler migration config. The committed template, example inputs and stand-in
-cron Worker live in `ops/staging-edge/`. These scripts need a Node.js release
-that strips TypeScript types by default. The
+
+On `main`, run `npm run edge:e2e:check` from `apps/worker` for the offline
+harness, live-check and IP-probe tests and a local Wrangler dry run of all
+three modes. This check does not contact a live edge or rehearse staging.
+The staging commands require the separate edge release checkout. Verify its
+manifest and follow the
 [production edge modes runbook](../../docs/runbooks/production-edge-modes.md)
-governs these operations. It is not operational until the first typed
-worker-mode edge deploy.
+before any staging or production work.
 
 R2 update publication, contribution quarantine/reconciliation, D1 mutation,
 collection controls, enrollment grants, key rotation, and remote migration are
@@ -352,15 +360,15 @@ receipt, and bounded post-deploy observations as separate evidence.
 
 ## Validation
 
-The independent npm lockfile pins the Worker test toolchain. Vitest 4.1.11
-includes the [mock-path boundary fix](https://github.com/vitest-dev/vitest/security/advisories/GHSA-82fw-gwwq-j7x9).
-The scoped `miniflare` override selects sharp 0.35.4 for its
+The [Worker lockfile](package-lock.json) pins Vitest with the
+[mock-path boundary fix](https://github.com/vitest-dev/vitest/security/advisories/GHSA-82fw-gwwq-j7x9).
+The scoped `miniflare` override selects sharp for its
 [patched image-decoding dependencies](https://github.com/lovell/sharp/security/advisories/GHSA-rgj7-g3m4-5g8c).
 Retain that override until the selected Miniflare version itself requires a
 patched sharp release; verify dependency scanning and the complete Worker gate
 before removing it. These are development dependencies, not a deployment.
 
-Focused iteration:
+For focused checks, run the following from `apps/worker`.
 
 ```bash
 npm test
@@ -368,10 +376,16 @@ npm run typecheck
 npm run deployment:endpoints:check
 ```
 
-Complete Worker gate from the repository root:
+For the complete Worker check, use Node.js 26.2.0 and the
+[checkout setup](../../CONTRIBUTING.md#developer-setup). The
+[hosted backend workflow](../../.github/workflows/hosted-backend.yml)
+shows how to start a disposable PostgreSQL 17 instance, export
+`PG_TEST_SOCKET` and `PG_TEST_PORT`, and build a synthetic release site
+in `.release-build/public-release-site` for the dry runs. With those
+prerequisites in place, run the following from `apps/worker`.
 
 ```bash
-npm run product:worker:check
+npm run check
 ```
 
 That gate checks guarded workspace-package copies, endpoint parity, generated
@@ -379,12 +393,8 @@ types, TypeScript, operational scripts, Vitest, production asset staging, dry
 deployment, and disabled-staging configuration. It does not deploy, migrate,
 write remote state, or prove the live service.
 
-Run the source-derived documentation gate after changing routes, bindings,
-storage, commands, or this README:
-
-```bash
-npm run docs:check
-```
+After changing routes, bindings, storage, commands or this README, run
+the [documentation check from the repository root](../../CONTRIBUTING.md#verification-gates).
 
 
 ## GCP GitHub distribution snapshots

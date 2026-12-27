@@ -195,16 +195,7 @@ export function renderElectronSiteDocumentation(html) {
   }
   // Only the existing documentation page has these source-owned sections.
   if (!html.includes('id="download-security"')) return html;
-  let output = html.replace(/<article\b[^>]*id="start"[^>]*>[\s\S]*?<\/article>/u,
-    `<article class="resource-card" id="start"><h2>Install TiboTattle</h2>
-    <p>Choose the matching platform on the <a href="./index.html#download">download page</a>. The app includes its runtime.</p>
-    <p>To update an existing Mac installation, quit TiboTattle, replace it in Applications and open the new app. TiboTattle automatically transfers retained history and settings while preserving existing data and credentials. No manual backup or intermediate update is needed.</p>
-    <p>On first launch, read the complete local-source and automatic-sharing explanation and select Continue. Sharing can stay off; Settings keeps your choice. This public website never scans local files or accepts contributions.</p></article>`);
-  output = output.replace(/<article\b[^>]*id="platforms"[^>]*>[\s\S]*?<\/article>/u,
-    `<article class="resource-card" id="platforms"><h2>Platform support</h2><p>Electron downloads are available for macOS 14 or later on Apple silicon and Intel, Windows 10 or later on x64, and Linux x86_64 as an AppImage. See the download page for platform-specific installation requirements.</p></article>`);
-  output = output.replace(/macOS is the currently available lane\.[\s\S]*?repository or a checksum\./u,
-    'The download page lists the exact final Electron artifacts. macOS installers are Developer ID signed and notarized; the Windows installer is signed. The Linux AppImage is identified by its checksum. Source/build provenance is never inferred from a public repository or a checksum.');
-  output = output.replace(/<p class="resource-lede">[\s\S]*?<\/p>/u,
+  let output = html.replace(/<p class="resource-lede">[\s\S]*?<\/p>/u,
     `<p class="resource-lede">${text('electron.site.docs.intro')}</p>`);
   output = output.replace(/<article\b[^>]*id="local-first"[^>]*>[\s\S]*?<\/article>/u,
     `<article class="resource-card" id="local-first"><h2>Local state and uninstall</h2><p>${text('electron.site.docs.state')}</p></article>`);

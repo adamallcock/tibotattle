@@ -8,7 +8,8 @@ update to the latest published stable release, read the
 ## Choose the right channel
 
 - Use the [bug report form](https://github.com/adamallcock/tibotattle/issues/new?template=bug_report.yml)
-  for the macOS app, local dashboard, refresh, updater, or install problems.
+  for the desktop app, local dashboard, refresh, updater or install problems
+  on macOS, Windows or Linux.
 - Use the [hosted-service form](https://github.com/adamallcock/tibotattle/issues/new?template=hosted_service.yml)
   for non-sensitive `tibotattle.com`, sign-in, contribution, disconnect, or
   community-result bugs; it is a public issue form, not a private erasure channel.
@@ -27,10 +28,10 @@ The shared dashboard no longer exposes social sign-in or device disconnect.
 In the legacy [2026-08-30 source contract](docs/decisions/2026-08-30-self-service-deletion-retirement.md),
 **Disconnect this Mac** requires confirmation and stops this device's hosted
 contribution authority without deleting hosted history or local analysis.
-Signing out is not device disconnect. Self-service hosted deletion is retired;
-private hosted erasure is a separately authorized maintainer operation described
-in [production operations](docs/runbooks/production-operations.md#private-owner-participant-erasure).
-Older installed apps and deployed services may not yet match that source.
+Signing out ends a browser session. Self-service hosted deletion is retired.
+Only the service owner can perform erasure. The [Google Cloud procedure](docs/decisions/2026-09-26-append-only-contributions.md)
+is offline. The [D1-backed Worker procedure](docs/runbooks/production-operations.md#private-owner-participant-erasure)
+applies to the older storage backend.
 
 This retirement does not decide the handling of applicable privacy or erasure
 requests. A dedicated private privacy-request intake channel and completion
@@ -41,16 +42,16 @@ general erasure-request service.
 
 ## What to include
 
-Include the app version from **Settings → About**, install channel, macOS
-version and architecture, the exact action, expected behavior, observed
+Include the app version from **Settings → About**, install channel, operating
+system version and architecture, the exact action, expected behavior, observed
 evidence state, and any fixed diagnostic or failure code. If the problem is an
 update, name whether it was a manual check, automatic download, Homebrew
-install, or direct DMG replacement.
+install or direct installer replacement.
 
 Run `npm run diagnose:dashboard` only from a source checkout. Review its output
 before sharing it. Use synthetic examples where possible.
 
-In the Electron app, open **Settings → General → Local tools → Show diagnostics**
+In the Electron app, open **Settings → Data & privacy → Local tools → Show diagnostics**
 to run the doctor. Review its content-free report, then choose **Copy diagnostics**
 or **Prepare support issue…**. The latter opens an editable GitHub issue form
 with only that report; GitHub receives the form URL when it opens. Describe the
@@ -152,7 +153,8 @@ rule out an early failure.
 
 ## Supported surface
 
-The published 0.1.28 release supports macOS 14 or later on Apple silicon and Intel.
+The [stable release](https://github.com/adamallcock/tibotattle/releases/latest)
+supports macOS 14 or later on Apple silicon and Intel.
 It also provides a Windows x64 installer and a Linux x86_64 AppImage. Macs use the same
 [Homebrew command](README.md#install-macos-apple-silicon-or-intel), or their
 matching direct DMG. See [platform qualification](docs/reference/platform-support.md)

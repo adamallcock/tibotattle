@@ -31,13 +31,14 @@ From a clean or isolated checkout:
 ```bash
 pnpm install --frozen-lockfile
 pnpm test:portable
-pnpm test:macos:source
+pnpm test:macos:transition
 ```
 
 The portable command runs only files listed in
 [`scripts/portable-test-manifest.mjs`](../../scripts/portable-test-manifest.mjs).
 Changing scope requires review of the manifest and the Windows compatibility
-ledger.
+ledger. The separate Mac command prepares Sparkle and checks the retained
+native-to-Electron upgrade contracts. It does not exercise Windows.
 
 ## Linux container lane
 
@@ -61,12 +62,13 @@ definition; no long-lived container state is required.
 
 The workflow is manual-only so an unreviewed branch cannot consume runner time
 or become support evidence automatically. One dispatch runs the fixed warm and
-clean dependency-store matrix against the same exact revision:
+clean dependency-store matrix against the same exact revision. Set
+`REVIEWED_REF` to the approved remote branch or tag before dispatch.
 
 ```bash
 gh workflow run windows-portability.yml \
   --repo adamallcock/tibotattle \
-  --ref codex/windows-security-credentials
+  --ref "${REVIEWED_REF:?set the approved branch or tag}"
 ```
 
 For each run, preserve the run URL, commit SHA, `ImageOS`, `ImageVersion`,
@@ -75,7 +77,7 @@ credential cleanup result. Any failure or unexplained skip keeps the milestone
 open. The clean matrix job intentionally skips only the pnpm store cache; the
 hosted runner itself is still a Microsoft-provided runner image.
 
-The latest completed qualification is
+The original qualification was
 [run 32085366833](https://github.com/adamallcock/tibotattle/actions/runs/32085366833):
 restored/primed-store job `95556686783` and clean-store job `95556687033` both
 passed on revision `b8811349b5b38df0319684ebc0b4377f9d404c94`.

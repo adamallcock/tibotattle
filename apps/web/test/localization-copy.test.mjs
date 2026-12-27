@@ -29,6 +29,22 @@ test("every explicit dashboard translation key resolves through the browser cata
   }
 });
 
+test("published privacy disclosures match the static page and resolve in every locale", async () => {
+  const html = await readFile(new URL("../public/privacy.html", import.meta.url), "utf8");
+  const normalize = (value) => value.replaceAll("&amp;", "&").replace(/\s+/gu, " ").trim();
+  const messages = new Map([...html.matchAll(/data-i18n="(privacy\.[^"]+)">([^<]*)</gu)]
+    .map(([, key, content]) => [key, normalize(content)]));
+  assert.match(messages.get("privacy.uninstall.zapRemoves"), /Electron profile and migration backups/u);
+  assert.match(messages.get("privacy.localProcessing.stores"), /on your device/u);
+  for (const [key, content] of messages) {
+    assert.equal(normalize(translate(key, {}, "en-US")), content, key);
+    for (const locale of SUPPORTED_LOCALES) {
+      const copy = translate(key, {}, locale);
+      assert.ok(copy.trim() && copy !== key, `${locale}: ${key}`);
+    }
+  }
+});
+
 test("unavailable fitted-rate copy follows the weekly calibration contract", async () => {
   const contractSource = await readFile(
     new URL("../../../src/reporting/weekly-calibration.js", import.meta.url),

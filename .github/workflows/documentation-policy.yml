@@ -5,6 +5,7 @@ on:
     paths:
       - "*.md"
       - "**/*.md"
+      - ".github/ISSUE_TEMPLATE/**"
       - "apps/**"
       - "config/**"
       - "generated/**"
@@ -26,6 +27,7 @@ on:
     paths:
       - "*.md"
       - "**/*.md"
+      - ".github/ISSUE_TEMPLATE/**"
       - "apps/**"
       - "config/**"
       - "generated/**"

@@ -71,10 +71,10 @@ match the new policy before a build that sends automatically is distributed.
 
 | Provider | Exact source | What is read | What is retained by TiboTattle | Network boundary | Removal/reset |
 | --- | --- | --- | --- | --- | --- |
-| Codex rollout metadata | Selected Codex home, normally `~/.codex/sessions` and `~/.codex/archived_sessions` | Bounded record headers and allowlisted metadata from `turn_context`, `token_count`, `thread_settings_applied`, quota/accounting, tool-outcome, lineage, and compaction-boundary records. | Typed usage/quota/tool facts, timestamps, reviewed model ids plus each usage row's declared model name when it fits the v1.x wire grammar (`[A-Za-z0-9._:-]`, 1–64 characters, case preserved; an out-of-grammar name is recorded only as out of grammar, without its text), speed/reasoning/outcome enums, local HMAC join keys, source cursors, coverage and diagnostic codes. | Local filesystem only. | App **Erase local data** removes TiboTattle's projection, not Codex source files. |
+| Codex rollout metadata | Selected Codex home, normally `~/.codex/sessions` and `~/.codex/archived_sessions` | Bounded record headers and allowlisted metadata from `turn_context`, `token_count`, `thread_settings_applied`, quota/accounting, tool-outcome, lineage, and compaction-boundary records. | Typed usage/quota/tool facts, timestamps, reviewed model ids plus each usage row's declared model name when it fits the v1.x wire grammar (`[A-Za-z0-9._:-]`, 1–64 characters, case preserved; an out-of-grammar name is recorded only as out of grammar, without its text), speed/reasoning/outcome enums, local HMAC join keys, source cursors, coverage and diagnostic codes. | Local filesystem only. | TiboTattle keeps its projection separate from the Codex source files. |
 | Codex configuration | `~/.codex/config.toml` | Only the top-level `service_tier` baseline used when a rollout has not yet recorded an observed speed. | Timestamped declared speed-baseline windows. An observed rollout value always wins. | Local filesystem only. | Local erase removes the derived baseline ledger; it never edits Codex config. |
 | Codex selected-rollout store | `~/.codex/state_5.sqlite` | Read-only `threads.id` and `threads.rollout_path`, after owner/file/path validation, to select the physical head of a logical thread. | Only the validated selected rollout filename mapping needed during ingest. | Local filesystem only. | Local erase removes derived selection state; it never edits Codex SQLite. |
-| Codex account/quota service | Local `codex app-server` subprocess using `account/read`, `account/rateLimits/read`, `account/usage/read`, and bounded update notifications | Current plan/account scope, quota windows, resets, credits-presence flags, and provider usage projection. | Sanitized quota/account observations and Keychain-HMAC account scope. No Codex authentication token is copied. | TiboTattle talks to a local subprocess. If Codex itself cannot refresh its account evidence offline, TiboTattle records the source as unavailable/stale rather than inventing continuity. | Local erase removes observations; identity reset separately rotates the Keychain pseudonym. |
+| Codex account/quota service | Local `codex app-server` subprocess using `account/read`, `account/rateLimits/read`, `account/usage/read`, and bounded update notifications | Current plan/account scope, quota windows, resets, credits-presence flags, and provider usage projection. | Sanitized quota/account observations and Keychain-HMAC account scope. No Codex authentication token is copied. | TiboTattle talks to a local subprocess. If Codex itself cannot refresh its account evidence offline, TiboTattle records the source as unavailable/stale rather than inventing continuity. | The legacy Mac app had separate controls for local erase and Keychain identity reset. |
 The normal installed refresh does **not** read Claude Desktop quota history,
 Claude prompt transcripts, Claude project files, or Gemini artifacts. Claude
 prototype and benchmark readers remain in the source tree for development
@@ -164,14 +164,18 @@ Its owner-only retry files carry report days, closed outcomes and pacing
 metadata, scoped to the authorized device and destination. Deleting the
 private companion state also removes those files. A device replacement
 cannot inherit the prior device's retry days.
-Failures preserve available saved evidence with its
-stale/unavailable state. Windows remains unavailable until its protected-state
-adapter is qualified. These are source behavior, not installed-release proof.
+Failures preserve saved evidence with its stale or unavailable state.
+On Windows, access requires the protected-state adapter. See the
+[platform qualification record](platform-support.md#windows) for installed evidence.
 
 ## Installed local state
 
-The macOS app owns `~/Library/Application Support/Usage Monitor` with
-owner-only permissions. Important entries include:
+Electron keeps analysis data in `companion-state` and preferences in
+`desktop-settings` under its private user data directory. On macOS the
+[installed index](../runbooks/unified-index-recovery.md#1-freeze-the-writer)
+is under `~/Library/Application Support/TiboTattle/companion-state`.
+`~/Library/Application Support/Usage Monitor` belongs to the older native
+Mac app. Preserve both locations and migration backups during recovery.
 
 | State | Purpose | Retention behavior |
 | --- | --- | --- |
@@ -187,7 +191,7 @@ owner-only permissions. Important entries include:
 | Diagnostics log | Fixed error/status codes and opaque support references. | Bounded, content-free local diagnostics only. |
 | Electron crash capture (macOS opt-in) | Native Crashpad dumps under Electron's user-data directory, separate from the content-free doctor report. Dumps may contain process memory and private data. | Off by default; stored locally only after an explicit preference change and subsequent launch. TiboTattle does not upload or automatically erase dumps. |
 | Offline private crash-evidence export (explicit CLI action) | Bounded copies of matching Apple crash reports and local companion diagnostic log generations; Crashpad dumps only with a second explicit flag. Originals can contain private paths, text, and process memory. | New owner-only directory chosen by the user, outside the source checkout. No automatic upload, issue attachment, or deletion of originals; a private handoff requires a separate owner decision. |
-| WebKit website data | Loopback dashboard session/local storage and short-lived hosted web session state. | Cleared by **Erase local data**; provider pages use the system browser. |
+| Legacy native Mac WebKit website data | Loopback dashboard session/local storage and short-lived hosted web session state. | Cleared by **Erase local data**; provider pages use the system browser. |
 
 The derived accounting cache inside collector state uses compact JSON with a
 128 MiB publication and child-result transport ceiling. Existing pretty-printed
@@ -198,9 +202,8 @@ dashboard snapshot retains its 16 MiB limit, and rebuild RSS limits remain
 independent. These resource bounds do not authorize history deletion.
 
 The standalone CLI/developer default uses the platform-specific
-`app-usagemonitor` state directory. The installed app supplies the stable
-`Usage Monitor` state root. Documentation and support instructions must not
-conflate those locations.
+`app-usagemonitor` state directory. Check the selected runtime and state
+root before using a source command to diagnose an installed app.
 
 ## Keychain and credential state
 
@@ -252,10 +255,10 @@ page reports recovery while local analysis remains available. These are source
 and synthetic-test contracts; signed installation continuity and prompt-free
 first use still require qualification on the actual candidate.
 
-**Reset identity and device** is a separate two-step action from local data
-erase. It removes the selected local Keychain capabilities and associated app
-state; it does not represent hosted participant deletion. A locked Keychain is
-a temporary availability condition, not evidence of a corrupt credential.
+The older native Mac app offered **Reset identity and device** separately
+from local erase. Electron has neither recovery button. If Keychain access
+fails, [preserve state and diagnose access](../../SUPPORT.md#safe-recovery-boundary).
+A locked Keychain alone does not indicate a corrupt credential.
 
 ## Optional hosted contribution
 
@@ -291,9 +294,13 @@ paths, URLs, credentials, emails, account names, raw local account identifiers,
 and arbitrary metadata. Canonical schemas and mirror ownership are listed in
 [`schema-contracts.md`](./schema-contracts.md).
 
-Hosted storage uses Cloudflare D1 for identity/session/device/contribution and
-derived aggregate state, R2 for encrypted contribution objects and update
-artifacts, and a Durable Object for shared upload admission. Public daily
+The [hosted service](https://tibotattle.com/privacy#hosting) uses Cloudflare
+for the edge, site and updates. The Google Cloud origin stores accepted
+contributions and derived results in Cloud SQL for PostgreSQL and encrypted
+objects in Cloud Storage. The former D1 and R2 contribution stores are frozen.
+The D1-backed Worker still has its own local tests and recovery procedures.
+
+Public daily
 activity totals and allowance estimates have no minimum account count or
 per-account cap. The owner explicitly approved plan/model dollar estimates
 and supporting account/fit counts even for one account. Such small samples can
@@ -304,7 +311,7 @@ remain gaps. Only the older sealed weekly snapshot contract applies its own
 delay, minimum-account threshold, caps and rounding. Its guarantees are not
 weakened or attributed to the daily view.
 
-Derived calculation state also includes a per-participant dirty-work queue,
+The D1-backed calculator also keeps a per-participant dirty-work queue,
 one restartable captured publication generation, its selected fit/model cache
 payloads, and one preparation-counter row (migrations 0054–0056). These add no
 uploaded fields or raw session content. Participant deletion cascades captured
@@ -400,8 +407,12 @@ and bounded headers listed in [`api-surface.md`](./api-surface.md).
 
 ## Hosted lifetimes and deletion behavior
 
-These current source constants describe credential/control windows, not a
-promise that every data class is deleted on the same schedule:
+For the Google Cloud service, see the [hosted retention notice](https://tibotattle.com/privacy#retention-deletion)
+and [offline owner erasure decision](../decisions/2026-09-26-append-only-contributions.md).
+Disabling sharing stops future uploads and preserves previously accepted data.
+
+The following lifetimes, export capabilities and erasure procedure apply to
+**the D1-backed Worker**. They describe its source contracts only.
 
 | Data/control | Current lifetime |
 | --- | --- |
@@ -451,17 +462,15 @@ about applicable privacy rights or how a particular request should be resolved.
 
 | Action | Removes | Does not remove |
 | --- | --- | --- |
-| **Erase local data** | Moves the installed app's Application Support state root to Trash and clears TiboTattle WebKit data. | Provider source files, Keychain capabilities, or hosted data. |
-| **Reset identity and device** | Reviewed TiboTattle Keychain capabilities plus their associated local binding/app state. | General local analysis state unless the reset contract explicitly reports it; hosted contribution records. |
+| **Erase local data** (legacy native Mac app) | Moves the native app's Application Support state root to Trash and clears TiboTattle WebKit data. | Provider source files, Keychain capabilities, or hosted data. |
+| **Reset identity and device** (legacy native Mac app) | Reviewed TiboTattle Keychain capabilities plus their associated local binding/app state. | General local analysis state unless the reset contract explicitly reports it; hosted contribution records. |
 | **Disconnect this Mac** (legacy backend contract) | Hosted authority for this device plus its local device credential/binding; pauses delivery. | Other devices, hosted participant data, or local analysis. |
-| Private owner participant erasure | Hosted participant/account, contribution, session, and device state through the protected pipeline; affected aggregates are withdrawn/rebuilt. | Local analysis, provider source files, retained safeguards/audit, or immutable withdrawn aggregate revisions. |
+| Private owner participant erasure (D1-backed Worker) | Hosted participant/account, contribution, session, and device state through the protected pipeline; affected aggregates are withdrawn/rebuilt. | Local analysis, provider source files, retained safeguards/audit, or immutable withdrawn aggregate revisions. |
 | Ordinary app/Homebrew uninstall | Application binaries. | By design, local state and Keychain survive ordinary uninstall. |
-| Homebrew `--zap` | Declared app Application Support/cache/WebKit/preferences. | `~/.codex`, Keychain identities, or previously hosted data. |
+| Homebrew `--zap` | [Listed native Mac app data and preferences](../decisions/2026-08-15-homebrew-distribution-and-macos-support.md#uninstall-and-data-boundary). | Electron profile, migration backups, `~/.codex`, Keychain identities and hosted data. |
 
-Use the app's explicit controls before uninstall when the intent includes
-local cleanup. Electron's saved sharing-off choice stops accountless delivery;
-the shared dashboard no longer offers legacy device disconnect. These controls
-cannot perform private owner erasure.
+To stop accountless delivery in Electron, [turn off sharing](../user-guide.md#stop-sharing-on-this-device).
+The shared dashboard has no legacy disconnect or hosted erasure controls.
 Do not manually delete the only local index as a repair technique; follow
 [`../runbooks/unified-index-recovery.md`](../runbooks/unified-index-recovery.md).
 

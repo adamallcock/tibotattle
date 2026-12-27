@@ -18,32 +18,32 @@ combined readiness claim.
 
 ```mermaid
 flowchart LR
-  subgraph Mac[Installed macOS app]
-    Native[Native shell]
+  subgraph Desktop[Installed Electron app]
+    Shell[Electron main]
     Local[Loopback companion]
     Index[(Owner-only local state)]
-    WebView[Embedded dashboard]
-    Native --> Local
-    WebView --> Local
+    Dashboard[Embedded dashboard]
+    Shell --> Local
+    Dashboard --> Local
     Local --> Index
   end
 
   Codex[Codex sessions, config, state DB, app-server] --> Local
-  Keychain[macOS Keychain] <--> Native
-  Local -. explicit contribution / public reads .-> Worker[Cloudflare Worker]
-  Browser[System browser] --> Providers[Google / Apple]
-  Providers --> Worker
-  Worker --> D1[(D1 primary + deletion ledger)]
-  Worker --> R2[(R2 quarantine + update assets)]
-  Worker --> DO[Durable Object ingress budget]
-  Worker --> Assets[Static website assets]
-  Native --> Appcast[updates.tibotattle.com appcast]
-  Appcast --> R2
+  Credentials[Platform credential storage] <--> Shell
+  Local -. sharing and public reads .-> Edge[Cloudflare Worker]
+  Shell --> Edge
+  Edge --> Assets[Website and update assets]
+  Edge --> API[Cloud Run]
+  API --> SQL[(Cloud SQL for PostgreSQL)]
+  API --> Storage[(Cloud Storage)]
 ```
 
-Dashed traffic is optional. The local dashboard is not a remote website inside
-the app: it is served by the loopback companion and admitted by a native
-navigation allowlist.
+The diagram follows the [published service topology](https://tibotattle.com/privacy#hosting).
+The desktop app can analyze usage offline. Sharing is optional. Update and
+catalog checks operate independently of sharing. Check the [separate source
+revisions](../current-status.md#where-to-start-after-this-release) before
+working on the edge or origin. The D1-backed Worker in this repository also
+runs in the local lab.
 
 ## Component ownership
 
@@ -53,7 +53,7 @@ navigation allowlist.
 | `apps/local/` | Loopback HTTP composition, refresh lifecycle, dashboard projections, and fixed relays. | Arbitrary proxying or hosted persistence. |
 | `apps/web/` | Shared dashboard/static public UI and browser localization. | Local filesystem or platform credential access. |
 | `apps/electron/` | Cross-platform shell lifecycle, exact preload/IPC bridge, tray popup, settings, updater, macOS Keychain and predecessor migration, and automatic-refresh cadence. | Local analysis, provider parsing, or arbitrary renderer commands. |
-| `apps/worker/` | Public website, identity, participant/session/device lifecycle, ingestion, aggregates, admin operations, D1/R2/DO composition. | Local source discovery or private Mac state. |
+| `apps/worker/` | Cloudflare edge, public site, Cloud Run origin, ingestion, aggregates, administration and D1-backed Worker. | Local source discovery or private desktop state. |
 | `packages/` | Runtime-neutral accounting, quota, identity, localization, and telemetry public APIs. | App-to-app imports or platform-specific side effects. |
 | `scripts/` and `tools/` | Build, validation, release, migration, and operator entrypoints. | Runtime product dependencies. |
 | `native/windows-filesystem/` | Narrow Windows filesystem/credential qualification boundary. | A supported Windows product claim. |
@@ -73,15 +73,16 @@ consumers, independently of this presentation change.
 
 ## Local trust boundary
 
-The installed app creates an owner-only state root at
-`~/Library/Application Support/Usage Monitor`. The native shell passes that
-exact absolute path to the companion. Standalone developer/CLI use defaults to
-the platform-specific `app-usagemonitor` state directory unless explicitly
-configured; this distinction is intentional and must be named in instructions.
+Electron passes its private `companion-state` directory to the companion.
+On macOS, that is `~/Library/Application Support/TiboTattle/companion-state`.
+The native predecessor used `~/Library/Application Support/Usage Monitor`.
+Standalone developer and CLI runs default to a platform-specific
+`app-usagemonitor` directory. [Identify the writer and index](../runbooks/unified-index-recovery.md#1-freeze-the-writer)
+before attempting recovery.
 
 The companion:
 
-- binds only to a random loopback port;
+- binds only to loopback, with a random port in the installed app;
 - rejects non-loopback peers, unapproved Host headers, arbitrary paths, and
   unexpected query strings;
 - serves a fixed dashboard/resource root that is separate from writable state;
@@ -89,10 +90,9 @@ The companion:
 - publishes staged index/snapshot changes atomically so cancellation or failure
   leaves the previous good state readable.
 
-The WKWebView admits only its current loopback origin, `about:`, and bounded
-blob downloads. Provider identity pages open in the system browser. Native/web
-bridge messages use a closed vocabulary documented in
-[`api-surface.md`](./api-surface.md).
+Electron loads the dashboard from the companion. Its preload bridge exposes
+only the [reviewed IPC operations](./api-surface.md). WKWebView and the
+social sign-in handoff belong to the native Mac predecessor.
 
 Electron main owns one persisted automatic-refresh cadence timer. After the
 loopback companion accepts a renderer request, the renderer acquires a closed
@@ -139,8 +139,9 @@ being reused as each other. The optional community performance stream keeps its
 existing UTC daily partition independently of this display preference.
 If the supplement cannot open or be read, the worker still serves the original
 measurements with an explicit stale state.
-Neither timing data nor failures enter accounting or contribution; no network
-service is involved. Incompatible storage is preserved and refused. See the
+Local timing is separate from accounting. Only the separately authorized
+performance scheduler can send derived daily histograms. Incompatible storage
+is preserved and refused. See the
 [privacy inventory](./local-data-and-privacy.md#model-performance-timing-in-development-source)
 for limits and retained fields. Windows permission support and installed-native
 qualification remain separate gates.
@@ -165,17 +166,20 @@ inventory is maintained in
 
 ## Identity and authority separation
 
-Do not collapse these identities:
+Keep local keys, accountless enrollment and release authority separate.
+The D1 and social sign-in rows describe legacy compatibility. Google Cloud
+uses [offline owner erasure](../decisions/2026-09-26-append-only-contributions.md).
 
 | Identity | Location | Purpose |
 | --- | --- | --- |
 | Local session and source keys | Owner-only local SQLite/files | Replay-safe joins and deduplication on one machine. |
 | Export participant secret | Keychain in the installed Mac app | Rotatable pseudonyms for explicitly reviewed exports. |
 | Account observation secret | Keychain | Pseudonymous current account/quota attribution. |
-| Hosted participant/session | D1 plus secure cookie | Website account, export, and device management; no self-service hosted erasure. |
+| Accountless enrollment | Protected installation credential and server-side enrollment | Installation-scoped contribution authority, subject to the saved sharing choice. |
+| Legacy hosted participant/session | D1 plus secure cookie | Website account, export, and device management; no self-service hosted erasure. |
 | Hosted device credential | Keychain plus content-free local binding; digest/state in D1 | Consent-bound incremental upload authority. |
 | Upload authorization | Short-lived D1 record | One-use contribution delivery. |
-| Admin identity | Cloudflare Access assertion plus configured owner email | Owner-only operations host, including explicitly confirmed participant erasure with admin CSRF. |
+| Admin identity | Cloudflare Access assertion plus configured owner email | Owner-only operations host. The D1-backed Worker requires admin CSRF and explicit confirmation for participant erasure. |
 | Release credential | Owner-controlled secret/Keychain profile | Appcast/update publication only. |
 
 Raw account identifiers and credentials do not enter contribution payloads,
@@ -310,7 +314,13 @@ hosted activation nor installed-client operation.
 
 ## Hosted storage
 
-| Store | Current role | Boundary |
+The Google Cloud origin stores accepted contributions and derived figures
+in PostgreSQL and encrypted objects in Cloud Storage. The previous D1 and
+R2 **contribution** stores are frozen. Cloudflare still serves site and
+update assets and uses a separate D1 database for release authorization.
+The following table describes the D1-backed Worker implementation.
+
+| Store | D1-backed Worker role | Boundary |
 | --- | --- | --- |
 | Primary D1 | Identities, sessions, devices, upload authorizations, contribution metadata/derived records, aggregates, controls, admin audit. | Schema migrations are ordered and production application is protected. |
 | Deletion-ledger D1 | Tombstones that suppress restore replay after participant deletion. | A restore is unsafe until ledger replay/readiness passes. |

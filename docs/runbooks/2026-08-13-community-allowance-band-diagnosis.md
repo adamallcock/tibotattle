@@ -7,9 +7,11 @@ status: maintained
 
 # Community allowance band: "it is null / not drawing"
 
-Use this when the public community allowance band on
-[tibotattle.com](https://tibotattle.com) shows no allowance (or a stale one) and
-you need to find out why. The band is produced by the v1 fit analyzer in
+Use this for a missing or stale allowance band on the **D1-backed Worker**.
+Check the [serving API and storage backend](../current-status.md#where-to-start-after-this-release)
+first. D1 cache queries cannot diagnose a Google Cloud publication. For an
+origin replay, see the [hosted catalog runbook](./2026-12-21-hosted-catalog-activation.md).
+The D1-backed band is produced by the v1 fit analyzer in
 `apps/worker/src/quota-analysis-v1.ts`, collected and cached in
 `apps/worker/src/community-allowance.ts`, and published per day by
 `apps/worker/src/community-daily-aggregates.ts`. Diagnose in the order below;
@@ -227,25 +229,15 @@ can suppress model composition only when it overlaps the relevant domain.
 
 ## Deploy handoff (assistant ↔ owner)
 
-The band fix lives in Worker code and D1 state. Follow the
-[production operations runbook](./production-operations.md):
+For D1, follow the [production operations runbook](./production-operations.md).
+Limit authorized inspection to read-only aggregate queries against the selected
+environment. Deployment and remote migrations each need explicit owner
+authorization. Use the guarded procedure for the verified target.
 
-- The assistant can run **read-only** remote inspection —
-  `npx wrangler d1 execute app-usagemonitor-production --remote --env production
-  --json --command "SELECT …"` — and should use it to read the fit cache and
-  aggregate state against real data.
-- Production writes require explicit owner authorization for the exact
-  outcome. Use `npm run production:deploy -- --confirm DEPLOY_PRODUCTION`
-  with the typed flags in the production operations runbook (an untyped
-  deploy is refused, `PRODUCTION_UNTYPED_DEPLOY_REFUSED`), never raw
-  deployment or a health-check bypass for normal resumption.
-- **`wrangler deploy` does NOT apply D1 migrations.** Run
-  `wrangler d1 migrations apply` separately. A code change that depends on a new
-  migration must remain paused until the reviewed migration is applied and
-  checked. Missing projection/checkpoint tables defer optional reconstruction;
-  cache-only consumers do not recompute against raw history.
-- A stale wrangler OAuth token yields D1 **write** `7403` while D1 **reads**
-  still succeed. `wrangler login` refreshes it.
+Deploying code does not apply D1 migrations. A change that needs a new
+migration must remain paused until the reviewed migration has been applied
+and checked. Missing projection or checkpoint tables defer reconstruction.
+Cache-only consumers do not recompute against raw history.
 
 Validate, review recovery options, apply only the approved migration set and
 deploy through normal guards. Verify exact source, natural scheduled progress,

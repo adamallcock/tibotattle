@@ -9,8 +9,9 @@ status: maintained
 
 TiboTattle is a local-first desktop application for understanding AI-tool usage,
 cost, quota windows, and trends. Local analysis works without an account and
-keeps session content on your device. Optional community contribution is a separate,
-content-free, consented feature.
+keeps session content on your device. Fresh Electron installations enable
+content-free community sharing automatically. You can
+[turn sharing off](#stop-sharing-on-this-device) and continue using the app offline.
 
 See [platform support](./reference/platform-support.md) for the current macOS,
 Windows x64 and Linux x86_64 distribution matrix and its qualification limits.
@@ -34,8 +35,11 @@ Alternatively, choose the Apple silicon or Intel download at
 Intel processor. Open the matching DMG and drag TiboTattle to Applications.
 For checksum and artifact checks, follow [verify-release.md](./verify-release.md).
 
-Launch TiboTattle from Applications. The app bundles its runtime; Node.js, pnpm,
-and Xcode are needed only for development, not for installing or using the app.
+Launch TiboTattle from Applications. The app bundles its runtime. On Windows
+x64, run the signed installer. On Linux x86_64, allow execution in the
+AppImage's file properties and make sure FUSE 2 is available for mounting.
+Find the installer for your platform on the
+[release page](https://github.com/adamallcock/tibotattle/releases/latest).
 
 On first launch, the app explains which local sources it may inspect. Those are
 the selected OpenAI Codex session and archived-session directories, the Codex
@@ -43,7 +47,8 @@ state database, display-name index and local configuration, and content-free acc
 usage projections from the installed Codex app-server. The shipping refresh
 does not read Claude or Gemini sources. TiboTattle derives usage/accounting
 metadata; it does not upload prompts, responses, commands, filenames,
-credentials, or raw session content.
+credentials, or raw session content. Review the sharing disclosure and
+start-at-login option, then select **Continue**.
 
 The first index can take time on a large history. Keep the app open until the
 foreground progress completes. Loading, unavailable, stale, or unattributed
@@ -90,20 +95,17 @@ Display windows do not delete older local history. The dashboard may show a
 shorter horizon while the local index retains the evidence needed for replay,
 corrections, and longer-term views.
 
-Historical model identification and pricing updates require a completed main
-**Refresh**. Desktop startup requests this refresh once local analysis is
-allowed. Retained session and archived-session logs let the app identify
-GPT-6.2 Astra and GPT-6.2 Sol in records first read by 0.1.29, preserving
-their token totals. The same recovery applies to earlier models. An exact stored
+Choose **Update local usage** to check retained session and archived-session
+logs for historical model names. A completed scan can identify GPT-6.2
+Astra and GPT-6.2 Sol in records first read by 0.1.29, preserving their
+token totals. The same recovery applies to earlier models. An exact stored
 model identity can also be repriced from sufficient preserved token, context
 and time evidence. If a record's model became `unknown` and its original log is
 gone, the app cannot safely reconstruct that identity; missing evidence and
 unsupported historical prices remain explicit. These are local analysis
 updates. A repaired model identity does not automatically replace an already
 accepted hosted contribution; hosted synchronization requires a compatible
-correction contract. Choose **Update local usage** to look again for model
-names in logs that still exist. When an old record says only `unknown` and its
-log has gone, the app has no name to recover.
+correction contract.
 
 The app now keeps model names of up to 64 letters (A–Z or a–z), digits,
 periods, underscores, colons and hyphens. With sharing enabled, usage from
@@ -184,20 +186,14 @@ These historical estimates are conditional on the locally observed plan, not
 proof of which provider account generated every token. Known plan switches and
 ambiguous boundary quantities are excluded narrowly; coherent older history is
 still useful. **Usage and costs** continues to retain all-plan accounting totals.
-The current client/source contract uses a Pro 10x-equivalent weekly basis for
-the Aggregate and By model community views. The deployed public website still
-uses the older Pro 20x-equivalent reference as of October 9, 2026; its migration
-is separate from this client release. See [current status](./current-status.md)
-for the observed publication boundary. By plan charts each plan's own weekly
-API-price value on its own scale;
-the card shows that value first and the Pro 10x equivalent underneath. The
-plan value is the reference estimate divided by 1 for Pro 10x, 2 for Pro 5x,
-0.4 for Pro Max 25x, or 10 for Plus. The Pro Max 25x factor assumes the
-same Plus baseline as the existing tiers and awaits provider confirmation.
-The Pro 10x rename retains the existing Pro history; it does not start a new
-account or discard earlier evidence.
-This is an estimated API value, not the subscription price, and does not authorize
-mixing personal Plus and Pro allowance histories.
+
+In Community, **Aggregate** and **By model** use the reference week named
+on the chart. **By plan** shows each plan's estimated weekly API value on
+its own scale, with the equivalent reference value underneath. A Pro 20x
+comparison uses a factor of 0.8 for Pro Max 25x. Older Pro 10x comparisons
+use 0.4. Read the chart label before comparing saved results.
+These [conversion factors](./reference/api-surface.md#public-allowance-breakdowns)
+are estimates. They do not establish subscription prices or provider quotas.
 
 Switching and cache-drop overheads estimate the API-equivalent premium in
 observed comparisons, not a proven cause or a bill. A labelled covered subtotal
@@ -366,9 +362,9 @@ Changing presentation does not change collection, notifications, contribution,
 or dashboard filters. A save failure leaves the previous selection in use;
 settings written by a newer app are preserved rather than overwritten.
 
-## Projects and threads (development build)
+## Projects and threads
 
-The development branch includes **Projects & threads** in the dashboard sidebar.
+Choose **Projects & threads** in the dashboard sidebar.
 Expand a repository to see named tasks and their grouped subworkers, then expand
 a task for model and contributor details. Worktrees share a repository group;
 folders with no identifiable repository appear under **Non-project tasks**.
@@ -400,8 +396,8 @@ cache-write counts use the explicitly approved zero assumption when the remainin
 input counters support it; **Includes assumed counts** distinguishes them from
 observed values. Other missing counts remain labelled partial.
 
-**Refresh report** updates this view from the existing local index. Use the app's
-main **Refresh** to collect new usage first. Each report displays its as-of time
+**Refresh report** updates this view from the existing local index. Choose
+**Update local usage** to collect new usage first. Each report displays its as-of time
 and the shared reporting bounds. Opening another section preserves the selection.
 A period switch with the same accounting end bound displays its prepared figures
 while validating the report lease. An expired lease or a new accounting bound
@@ -419,14 +415,15 @@ its report to be validated. Changing filters or refreshing the report discards
 incompatible warmed results. Preloading does not collect logs or repeat the
 underlying accounting calculation.
 
-Projects & threads is included in the 0.1.24 desktop release. See
-[platform support](./reference/platform-support.md) for installed qualification
-and its remaining limits.
+See [platform support](./reference/platform-support.md) for the checks
+performed on each installer.
 
 ## Refresh, progress, and recovery
 
-Use **Refresh** to update quota, retained history,
-and detailed Usage-and-costs and Trends evidence together. A valid
+The main dashboard button reads **Analyze local usage** before the first
+scan, **Continue local analysis** after a bounded pause and **Update local usage**
+after a scan. It updates quota, retained history and the figures in
+**Usage and costs** and **Trends** together. A valid
 generation-bound accounting cache is reused; a changed generation is
 recalculated. There is no separate detailed-accounting button. The app keeps
 verified prior figures visible, with their current freshness state, while work
@@ -438,7 +435,7 @@ Startup and frequent automatic quota checks stay light. While the app remains
 open it may make one automatic detailed attempt after an hour. Failed,
 cancelled, and interrupted detailed attempts count toward that hour so they do
 not become a retry loop. After an already-running quick quota check finishes,
-you can choose Refresh again to request detailed work.
+you can choose **Update local usage** to request detailed work.
 
 In the Electron app, the shell pauses its one-shot schedule only after the
 dashboard's local request has been accepted. The dashboard then sends a
@@ -454,7 +451,8 @@ the same recorded timestamp and current clock. An open window therefore changes
 to stale, qualifies its allowance values, and removes the current pacing claim
 without waiting for another response. If a completed dashboard operation still
 has an Electron reservation, the freshness card says automatic refresh is
-waiting for safety recovery. **Show diagnostics** runs a content-free doctor
+waiting for safety recovery. **Settings → Data & privacy → Local tools →
+Show diagnostics** runs a content-free doctor
 with app state, settings categories, timer/watchdog state, and local crash-capture
 status. It never includes the lease value, paths, accounts, credentials, session
 content, or a native crash dump. You can review and copy the report or prepare
@@ -584,7 +582,7 @@ remain available to legacy clients. Successful collection, upload and aggregate
 publication are separate states. Keep the displayed status or sanitized error
 if support is needed.
 
-### Stop sharing from this Mac
+### Stop sharing on this device
 
 Turn off **Share usage measurements** in Community to stop future accountless
 uploads and save your choice across restart. You can also reach Community through
@@ -610,15 +608,14 @@ is not evidence that any history was erased.
 The exact maintained inventory of local reads, local stores, Keychain use,
 network destinations, hosted retention, deletion, and uninstall residue is in
 [local-data-and-privacy.md](./reference/local-data-and-privacy.md). The public
-privacy notice is at `https://tibotattle.com/privacy.html`.
+[privacy notice](https://tibotattle.com/privacy) covers the hosted service.
 
-Uninstalling the app bundle does not imply that accumulated local indexes,
-preferences, logs, or Keychain items were erased. That separation prevents an
-ordinary application replacement from destroying history. Use documented
-local erase, identity-reset, sharing and legacy device-disconnect controls only for their
-separate effects. None erases hosted history; private owner erasure is separate.
-Follow the support guide for intentional cleanup and never remove broad
-Application Support or Keychain locations blindly.
+Ordinary uninstall preserves local history and settings. On macOS, Homebrew's
+`--zap` removes the [listed native app files](../README.md#uninstall). It
+leaves the Electron profile, migration backups, Codex data, Keychain credentials
+and hosted history intact. The older native app's erase and identity-reset
+buttons are unavailable in Electron. If an update leaves data or credentials
+unavailable, [preserve the original state](../SUPPORT.md#safe-recovery-boundary).
 
 ## Updates and help
 
