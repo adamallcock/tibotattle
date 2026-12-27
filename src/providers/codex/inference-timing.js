@@ -4,7 +4,7 @@ import { createHmac } from 'node:crypto';
 
 export const METHOD = 2;
 // Parsing semantics can advance without changing stable timing HMAC identities.
-export const INFERENCE_TIMING_PARSER_VERSION = 23;
+export const INFERENCE_TIMING_PARSER_VERSION = 24;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
@@ -474,6 +474,13 @@ export function createParser(key, saved, onTurn, {
     s.tier.timeline.push({ at, mode: normalized.mode, source: normalized.modeSource });
     s.tier.lastAt = at;
   }
+  function matchesThread(threadId) {
+    return threadId === undefined || id(threadId) && hash('session', threadId) === s.own;
+  }
+  function matchesTurn(p, turn) {
+    if (!turn || !p || typeof p !== 'object' || Array.isArray(p) || !matchesThread(p.thread_id)) return false;
+    return p.turn_id === undefined || id(p.turn_id) && s.turns[hash('turn', `${s.own}/${p.turn_id}`)] === turn;
+  }
   function legacyCount(p, at) {
     const total = p.info?.total_token_usage, last = p.info?.last_token_usage;
     const before = s.legacyTotal;
@@ -481,11 +488,18 @@ export function createParser(key, saved, onTurn, {
       && total.reasoning_output_tokens <= total.output_tokens
       ? { output: total.output_tokens, reasoning: total.reasoning_output_tokens } : null;
     const active = Object.values(s.turns);
+    const turn = active.length === 1 ? active[0] : null;
     if (!s.legacyTotal || !before) {
       if (p.info != null && (!s.legacyTotal || s.legacyTotal.output !== 0
           || !integer(last?.output_tokens) || last.output_tokens !== 0
           || !integer(last?.reasoning_output_tokens) || last.reasoning_output_tokens > last.output_tokens)) {
-        observeModeOutput();
+        // A new thread can have a receipt before its first token_count. Only
+        // treat the count as attributable if it mirrors that single receipt.
+        const mirror = !before && turn?.responses === 1 && !turn.fatal && at >= turn.previous
+          && turn.tokens > 0 && turn.tokens === turn.finalTokens && turn.reasoning === turn.finalReasoning
+          && turn.tokens === s.legacyTotal?.output && turn.reasoning === s.legacyTotal.reasoning
+          && turn.tokens === last?.output_tokens && turn.reasoning === last.reasoning_output_tokens;
+        observeModeOutput(mirror && matchesTurn(p, turn) ? turn : null, at);
       }
       rejectToolFree();
       for (const t of active) {
@@ -498,10 +512,7 @@ export function createParser(key, saved, onTurn, {
     if (n === 0 && reasoning === 0) return; // Repeated snapshots are not responses.
     const matched = integer(n) && n > 0 && integer(reasoning) && reasoning <= n
       && n === last?.output_tokens && reasoning === last?.reasoning_output_tokens;
-    const turn = active.length === 1 ? active[0] : null;
-    const sameThread = p.thread_id === undefined || id(p.thread_id) && hash('session', p.thread_id) === s.own;
-    const sameTurn = p.turn_id === undefined || id(p.turn_id) && s.turns[hash('turn', `${s.own}/${p.turn_id}`)] === turn;
-    observeModeOutput(matched && sameThread && sameTurn ? turn : null, at);
+    observeModeOutput(matched && matchesTurn(p, turn) ? turn : null, at);
     if (active.length !== 1) {
       rejectToolFree();
       for (const t of active) { resetLegacy(t, at); t.legacy.windowBad = true; }
@@ -617,28 +628,35 @@ export function createParser(key, saved, onTurn, {
     }
     if (r.type === 'event_msg' && ['agent_message', 'agent_reasoning', 'agent_reasoning_raw_content',
       'agent_message_delta', 'agent_reasoning_delta', 'agent_reasoning_raw_content_delta'].includes(p.type)) {
-      const sameThread = p.thread_id === undefined || id(p.thread_id) && hash('session', p.thread_id) === s.own;
-      observeModeOutput(sameThread ? s.turns[tid] : null, at);
+      observeModeOutput(matchesThread(p.thread_id) ? s.turns[tid] : null, at);
       return;
     }
     if (r.type === 'response_item') {
-      if (['function_call_output', 'custom_tool_call_output'].includes(p.type)) {
-        observeModeOutput();
-        for (const t of Object.values(s.turns)) t.legacy.toolSeen = true;
-        return;
-      }
       if (p.type === 'compaction') { invalidate(); return; }
-      if (!['reasoning', 'function_call', 'custom_tool_call'].includes(p.type)
+      if (p.type === 'message' && ['user', 'system', 'developer'].includes(p.role)) return;
+      const meta = p.internal_chat_message_metadata_passthrough;
+      const toolResult = p.type === 'function_call_output' || p.type === 'custom_tool_call_output';
+      if (!toolResult && !['reasoning', 'function_call', 'custom_tool_call', 'agent_message'].includes(p.type)
         && !(p.type === 'message' && p.role === 'assistant')) {
-        if (!(p.type === 'message' && ['user', 'system', 'developer'].includes(p.role))) observeModeOutput();
-        if (p.type !== 'agent_message' && !(p.type === 'message' && ['user', 'system', 'developer'].includes(p.role)))
-          for (const t of Object.values(s.turns)) t.legacy.windowBad = true;
+        // Codex can declare developer tools before the first thread settings.
+        const active = Object.values(s.turns);
+        const toolSetup = p.type === 'additional_tools' && p.role === 'developer'
+          && active.length === 1 && integer(at) && at >= active[0].start
+          && matchesTurn(p, active[0]) && (meta === undefined || matchesTurn(meta, active[0]))
+          && Array.isArray(p.tools) && p.tools.every(tool => id(tool?.type));
+        if (!toolSetup) observeModeOutput();
+        for (const t of active) t.legacy.windowBad = true;
         return;
       }
-      const meta = p.internal_chat_message_metadata_passthrough;
       const target = id(meta?.turn_id) ? hash('turn', `${s.own}/${meta.turn_id}`) : null;
       const t = s.turns[target];
-      observeModeOutput(t, at);
+      observeModeOutput(matchesThread(meta?.thread_id) && matchesTurn(p, t) ? t : null, at);
+      // Attributable output can establish ordering without becoming a timing endpoint.
+      if (toolResult) {
+        for (const active of Object.values(s.turns)) active.legacy.toolSeen = true;
+        return;
+      }
+      if (p.type === 'agent_message') return;
       if (!t) {
         for (const a of Object.values(s.turns)) {
           a.legacy.windowBad = true;

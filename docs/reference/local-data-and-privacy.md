@@ -135,11 +135,17 @@ fill historical gaps. An initial same-thread settings declaration may follow
 `task_started` while the only active turn is still waiting for its first output.
 It initializes that turn's mode only when no earlier tier or output was observed,
 the intervening evidence is readable and attributable, and the recorded first-token
-time also follows the declaration. Legacy output, unreadable or oversized records,
-unattributed output and delayed earlier receipts prevent or revoke this inference
+time also follows the declaration. A developer `additional_tools` declaration
+counts as setup only when any supplied IDs match the sole active turn.
+Agent messages and tool results with matching turn metadata
+can establish output order without extending the measured response. A first
+`token_count` can confirm an existing receipt only when its totals and last
+usage match that single response, including reasoning tokens. Ambiguous legacy
+output, unreadable or oversized records, unattributed output and delayed
+earlier receipts prevent or revoke this inference
 for the affected turn. Independent timing measurements and later clean turns remain
 usable. Missing identity, concurrent turns, earlier or missing first-token evidence,
-and actual mode changes remain unknown or mixed. Timing parser v20 replays retained
+and actual mode changes remain unknown or mixed. Timing parser v24 replays retained
 sources to repair earlier classifications without changing stable turn identities
 or timing values. Unavailable sources retain their previous measurements with
 incomplete parser provenance; they are not claimed as repaired. This classification
