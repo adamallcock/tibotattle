@@ -90,9 +90,10 @@ Store submission for the direct-download entry.
 
 ## 2. Verify the common GitHub evidence
 
-Install a current GitHub CLI and authenticate only if the release requires API
-access. Replace the artifact path and source commit with the values recorded
-from the release manifest.
+The shell examples use Bash and a current [GitHub CLI](https://cli.github.com/).
+Use the release tag and the path to your downloaded file. You need the
+signer and bundle variables only for a release with published attestations.
+Take those values and the source commit from that release’s manifest.
 
 ~~~bash
 REPO="adamallcock/tibotattle"
@@ -108,9 +109,10 @@ gh release verify "$VERSION" --repo "$REPO"
 gh release verify-asset "$VERSION" "$ARTIFACT" --repo "$REPO"
 ~~~
 
-For a v1 release, download every published asset into a fresh directory and
-then validate the local manifest, artifact bytes, and checksum file without
-any further network access:
+To check the complete v1 release, use a reviewed TiboTattle source checkout
+with Node.js 22.13 or later and npm. Run the following from the repository
+root, in the same shell so `VERSION` and `REPO` are still set. The download
+includes the installers for every platform.
 
 ~~~bash
 VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tibotattle-release-verify.XXXXXX")"
@@ -122,8 +124,9 @@ npm run release:evidence:validate -- \
   --sha256sums "$VERIFY_DIR/SHA256SUMS"
 ~~~
 
-The `gh release download` step is the only network operation in this sequence;
-the `release:evidence:validate` command reads the fresh directory only.
+The `gh release download` step fetches the files. The local
+`release:evidence:validate` command checks the manifest, artifact bytes and
+checksum file offline. A successful run prints `RELEASE_EVIDENCE_VALID`.
 
 For releases published after repository release immutability was enabled,
 these checks verify the immutable release and that the local file is one of

@@ -117,16 +117,25 @@ prepare the [local test environment](#validation).
 npm ci
 ```
 
-The calculator test needs no local keys. To start the development server,
-run these additional commands from the same directory.
+The [calculator test](#calculation-and-scale-boundary) needs no local keys.
+To start a development Worker from a fresh checkout, create local keys once,
+apply the local D1 migrations and serve the working tree’s web assets on
+loopback. Run these commands from `apps/worker`.
 
 ```bash
 npm run keys:local
-npm run dev
+npm run migrate:local
+npm run dev -- --ip 127.0.0.1 --port 8792 --assets ../web/public
 ```
 
-`keys:local` creates ignored development-only values. Never reuse them for a
-remote environment or commit `.dev.vars`.
+Skip `keys:local` if you already have a local `.dev.vars`. Never commit it
+or reuse its keys remotely. The asset override is for local development only.
+Without it, Wrangler expects an already staged `.release-build/worker-assets`
+directory at the repository root.
+
+Check <http://127.0.0.1:8792/api/health> for a running Worker. A newly
+migrated database can still return 503 from `/api/ready` until maintenance
+runs. Stop this server with Ctrl+C before starting the lab on the same port.
 
 To run the disposable local Worker/D1/R2 laboratory from `apps/worker`, use
 
@@ -308,8 +317,8 @@ The thin edge (`src/edge-entry.ts`) deploys only through the typed path with
 On `main`, run `npm run edge:e2e:check` from `apps/worker` for the offline
 harness, live-check and IP-probe tests and a local Wrangler dry run of all
 three modes. This check does not contact a live edge or rehearse staging.
-The staging driver and its checks belong to the separate edge release
-checkout. Verify its manifest and follow the
+The staging commands require the separate edge release checkout. Verify its
+manifest and follow the
 [production edge modes runbook](../../docs/runbooks/production-edge-modes.md)
 before any staging or production work.
 

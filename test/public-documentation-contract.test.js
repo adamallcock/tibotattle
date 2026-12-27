@@ -148,6 +148,17 @@ test("public templates retain security routing without self-service deletion pro
   );
 });
 
+test("a fresh Worker checkout serves local web assets after migration", async () => {
+  const readme = await text("apps/worker/README.md");
+  const { scripts } = JSON.parse(await text("apps/worker/package.json"));
+  assert.match(scripts.dev, /\bwrangler dev --local\b/u);
+  const setup = readme.match(/npm run migrate:local\s+npm run dev -- ([^\n]+)/u);
+  assert.ok(setup, "apply local migrations before starting the development server");
+  assert.match(setup[1], /--ip 127\.0\.0\.1\b/u);
+  assert.match(setup[1], /--assets \.\.\/web\/public(?:\s|$)/u);
+  await text("apps/web/public/index.html");
+});
+
 test("local operation docs preserve owner preflight and durable disconnect intent", async () => {
   const [runbook, workerReadme, localReadme, workerManifest] = await Promise.all([
     text("docs/runbooks/production-operations.md"),
