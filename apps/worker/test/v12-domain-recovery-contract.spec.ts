@@ -3,6 +3,7 @@ import { ApiError } from "../src/errors";
 import {
   parseV12DomainRecoveryRequest,
   parseV12DomainRecoveryResult,
+  V12_HISTORY_RECONCILIATION_METHOD,
   V12_DOMAIN_RECOVERY_METHOD,
   V12_DOMAIN_RECOVERY_OUTCOMES,
 } from "../src/v12-domain-recovery";
@@ -31,6 +32,33 @@ describe("v12 owner domain recovery contract", () => {
       action: "run_maintenance",
       v12DomainRecovery: { dryRun: false, maxDevices: 25, afterParticipantId: v12Cursor },
     })).toEqual({ dryRun: false, maxDevices: 25, afterParticipantId: v12Cursor });
+  });
+
+  it("requires a real UTC date and a separate, balanced reconciliation receipt", () => {
+    const body = (reconcileFromDay: unknown) => ({
+      action: "run_maintenance", v12DomainRecovery: { dryRun: false, reconcileFromDay },
+    });
+    for (const day of ["2026-02-29", "2026-13-01", "2026-1-02", "2026-01-02T00:00Z", "0000-01-01",
+      "2026-01-02\n", "", null, false, 1, {}]) {
+      expect(() => parseV12DomainRecoveryRequest(body(day))).toThrow(ApiError);
+    }
+    const request = parseV12DomainRecoveryRequest(body("2028-02-29"));
+    expect(request.reconcileFromDay).toBe("2028-02-29");
+    const response = {
+      ...result({ dryRun: false, examined: 1, outcomes: { ...emptyOutcomes(), activated: 1 }, daysCovered: 2 }),
+      method: V12_HISTORY_RECONCILIATION_METHOD, daysDeferred: 3, daysAdvanced: 1,
+    };
+    expect(parseV12DomainRecoveryResult(response, request)).toEqual(response);
+    expect(() => parseV12DomainRecoveryResult(response, { dryRun: false, maxDevices: 1 })).toThrow(TypeError);
+    expect(() => parseV12DomainRecoveryResult(result({ dryRun: false }), request)).toThrow(TypeError);
+    for (const change of [
+      { daysAdvanced: 0 }, { daysAdvanced: 3 }, { daysDeferred: 0 }, { daysDeferred: -1 }, { daysDeferred: 4095 },
+      { daysDeferred: undefined }, { method: V12_DOMAIN_RECOVERY_METHOD },
+      { outcomes: { ...emptyOutcomes(), already_active: 1 } },
+      { dryRun: true, outcomes: { ...emptyOutcomes(), eligible: 1 } },
+    ]) {
+      expect(() => parseV12DomainRecoveryResult({ ...response, ...change })).toThrow(TypeError);
+    }
   });
 
   it("rejects unknown keys, invalid bounds, and malformed cursors", () => {

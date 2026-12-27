@@ -2878,14 +2878,18 @@ export function createPostgresTestV12DayManifestDispatch({
       }
 
       if (v12DomainPredecessorRoute) {
+        const domain = createPostgresTypedV12Domain(primaryPool, { schema });
+        if (value?.schemaVersion === "telemetry-sync-plan-request-v1.2" && typeof domain.createSyncPlan === "function") {
+          return json(201, await domain.createSyncPlan(device, value, Date.now()));
+        }
         if (value === null || typeof value !== "object" || Array.isArray(value)
             || Object.keys(value).length !== 0) {
           throw Object.assign(new Error("BODY_INVALID"), {
             code: "BODY_INVALID", status: 400,
           });
         }
-        const domain = createPostgresTypedV12Domain(primaryPool, { schema });
-        return json(201, await domain.createPredecessor(device, Date.now()));
+        return json(201, await domain.createPredecessor(device, Date.now()),
+          typeof domain.createSyncPlan === "function" ? { "x-tibotattle-sync-plan": "v1" } : {});
       }
       if (v12DomainActivateRoute) {
         const domain = createPostgresTypedV12Domain(primaryPool, { schema });

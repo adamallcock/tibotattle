@@ -852,8 +852,8 @@ test("a changed day vector or input takes the normal path, and a stale predecess
     const replacement = await registerEmptyDay(context, principal, DAY_TWO, "synthetic-empty-day-2");
     assert.notEqual(replacement.manifestId, dayTwo.manifestId);
     sequence = await maxSequence(context);
-    const replaced = newGeneration((await clientPass(context, principal, [dayOne, replacement])).result,
-      added.generationId);
+    const replacementPass = await clientPass(context, principal, [dayOne, replacement]);
+    const replaced = newGeneration(replacementPass.result, added.generationId);
     assert.equal(await maxSequence(context), sequence + 1);
     const replacedDays = await pool.query(`SELECT manifest_id FROM ${context.table("telemetry_v12_domain_days")}
       WHERE generation_id=$1 AND observed_day=$2::date`, [replaced.generationId, DAY_TWO]);
@@ -863,6 +863,11 @@ test("a changed day vector or input takes the normal path, and a stale predecess
     const vector = [dayOne, replacement];
     await pool.query(`UPDATE ${context.table("community_analytical_input_versions")}
       SET revision = revision + 1 WHERE participant_id=$1`, [principal.participantId]);
+    const changed = await snapshot(context);
+    await assert.rejects(context.domain.activate(principal, replacementPass.manifest),
+      { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" },
+      "a committed digest alone cannot acknowledge a superseded input revision");
+    assert.deepEqual(await snapshot(context), changed);
     const revisedPass = await clientPass(context, principal, vector);
     const revised = newGeneration(revisedPass.result, replaced.generationId);
     const revisedRow = await pool.query(`SELECT input_revision FROM ${context.table("telemetry_v12_domains")}
@@ -1405,6 +1410,226 @@ test("the eight-outstanding refusal still holds when referenced predecessors sur
     const receipt = await context.domain.activate(principal, domainManifest(fresh.at(-1), vector));
     assert.equal(receipt.unchanged, true);
     assert.equal(receipt.generationId, first.generationId);
+  });
+});
+
+function historyRecovery(context, options = {}) {
+  const recover = modules.createPostgresV12OwnerRecovery({
+    pool, schema: context.options.schema, cursorSecret: randomBytes(32).toString("hex"), ...options,
+  });
+  return (params = {}) => recover({
+    body: { action: "run_maintenance", v12DomainRecovery: {
+      dryRun: false, maxDevices: 1, reconcileFromDay: DAY_TWO, ...params,
+    } },
+    identityKey: "synthetic-history-operator",
+  });
+}
+
+test("history reconciliation binds private tokens to a reviewed boundary and unchanged READY evidence", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_tokens", async context => {
+    await enableOwnerProcessing(context);
+    const principal = await seedAccountlessDevice(context, "history-tokens");
+    const back = Date.now() - HOUR_MS;
+    const old = await registerEmptyDay(context, principal, DAY_ONE, "older", back);
+    const second = await registerEmptyDay(context, principal, DAY_TWO, "second", back);
+    const third = await registerEmptyDay(context, principal, DAY_THREE, "third", back);
+    const choice = { generationId: null, reconcileFromDay: DAY_TWO };
+    const captured = await context.domain.createOwnerRecoveryPredecessor(principal, Date.now(), choice);
+    const manifest = domainManifest(captured.predecessor, captured.candidateDays);
+    const conflict = { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" };
+    const invoke = (value = manifest, scope = choice) =>
+      context.domain.activateOwnerRecovery(principal, value, Date.now(), scope);
+    const initial = await snapshot(context);
+    await assert.rejects(context.domain.activate(principal, manifest), conflict);
+    await assert.rejects(context.domain.activateOwnerRecovery(principal, manifest), conflict);
+    await assert.rejects(invoke(manifest, { ...choice, reconcileFromDay: DAY_THREE }), conflict);
+    await assert.rejects(invoke(domainManifest(captured.predecessor, [old, second, third])), conflict);
+    assert.deepEqual(await snapshot(context), initial);
+    // A newer pending version need not change input_revision. It can still
+    // change the cross-day proof, so the old proposal must be discarded.
+    await registerEmptyDay(context, principal, DAY_ONE, "different-older");
+    const changed = await snapshot(context);
+    await assert.rejects(invoke(), conflict);
+    assert.deepEqual(await snapshot(context), changed);
+    const fresh = await context.domain.createOwnerRecoveryPredecessor(principal, Date.now(), choice);
+    await registerEmptyDay(context, principal, DAY_TWO, "different-second");
+    await assert.rejects(invoke(domainManifest(fresh.predecessor, fresh.candidateDays)), conflict);
+    assert.equal((await predecessorRow(context, fresh.predecessor.token)).consumed_at, null);
+    assert.equal(await head(context, principal.participantId), null);
+    assert.equal((await historyRecovery(context)()).daysAdvanced, 2);
+  });
+});
+
+test("history reconciliation refuses missing days and never takes over a different device's head", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_gap", async context => {
+    await enableOwnerProcessing(context);
+    const participant = await seedParticipant(context, "history-gap");
+    const original = await seedDevice(context, participant, "original");
+    const other = await seedDevice(context, participant, "other");
+    await registerEmptyDay(context, other, DAY_ONE);
+    await registerEmptyDay(context, other, DAY_THREE);
+    const recover = historyRecovery(context);
+    const initial = await snapshot(context);
+    for (const dryRun of [true, false]) {
+      const gap = await recover({ dryRun });
+      assert.deepEqual(gap.refusals, { TELEMETRY_MANIFEST_INCOMPLETE: 1 });
+      assert.equal(gap.daysAdvanced, 0);
+    }
+    assert.deepEqual(await snapshot(context), initial);
+    await registerEmptyDay(context, other, DAY_TWO);
+    const first = await registerEmptyDay(context, original, DAY_ONE);
+    const receipt = await context.domain.activate(original, domainManifest(
+      await context.domain.createPredecessor(original), [first]));
+    const quiet = await snapshot(context);
+    assert.equal((await recover()).examined, 0);
+    await assert.rejects(context.domain.createOwnerRecoveryPredecessor(other, Date.now(),
+      { reconcileFromDay: DAY_TWO, generationId: receipt.generationId }),
+    { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" });
+    assert.deepEqual(await snapshot(context), quiet);
+    // Preserving an old head must not bridge an intervening missing day.
+    await registerEmptyDay(context, original, DAY_ONE, "pending-older");
+    await registerEmptyDay(context, original, DAY_THREE);
+    const bridge = await recover({ reconcileFromDay: DAY_THREE });
+    assert.deepEqual(bridge.refusals, { TELEMETRY_MANIFEST_INCOMPLETE: 1 });
+    assert.equal((await head(context, participant.participantId)).generation_id, receipt.generationId);
+  });
+});
+
+test("history reconciliation preview is read-only and binds pagination to date, method and mode", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_preview", async context => {
+    await enableOwnerProcessing(context);
+    for (const label of ["a", "b"]) {
+      const device = await seedAccountlessDevice(context, "history-preview-" + label);
+      for (const day of [DAY_ONE, DAY_TWO, DAY_THREE]) await registerEmptyDay(context, device, day);
+    }
+    const cursorSecret = randomBytes(32).toString("hex");
+    const recover = historyRecovery(context, { cursorSecret });
+    const before = await snapshot(context);
+    const page = await recover({ dryRun: true });
+    assert.equal(page.outcomes.eligible, 1);
+    assert.equal(page.daysCovered, 2);
+    assert.equal(page.daysDeferred, 1);
+    assert.equal(page.daysAdvanced, 0);
+    const afterParticipantId = page.nextAfterParticipantId;
+    assert.ok(afterParticipantId);
+    const full = modules.createPostgresV12OwnerRecovery({ pool, schema: context.options.schema, cursorSecret });
+    await assert.rejects(full({ identityKey: "synthetic-history-operator", body: {
+      action: "run_maintenance", v12DomainRecovery: { dryRun: true, maxDevices: 1, afterParticipantId },
+    } }), { status: 400, code: "BODY_INVALID" });
+    for (const change of [{ reconcileFromDay: DAY_THREE }, { dryRun: false }]) {
+      await assert.rejects(recover({ dryRun: true, afterParticipantId, ...change }), { status: 400, code: "BODY_INVALID" });
+    }
+    const next = await recover({ dryRun: true, afterParticipantId });
+    assert.equal(next.outcomes.eligible, 1);
+    assert.equal(next.nextAfterParticipantId, null);
+    assert.deepEqual(await snapshot(context), before);
+    assert.equal((await pool.query(`SELECT 1 FROM ${context.table("admin_action_audit")}`)).rowCount, 0);
+    const applied = await recover({ maxDevices: 2 });
+    assert.equal(applied.outcomes.activated, 2);
+    assert.equal(applied.daysDeferred, 2);
+    assert.equal(applied.daysAdvanced, 4);
+    const audit = (await pool.query(`SELECT details_json FROM ${context.table("admin_action_audit")}`)).rows;
+    assert.equal(audit.length, 1);
+    const details = JSON.parse(audit[0].details_json);
+    assert.equal(details.daysAdvanced, 4);
+    assert.equal(details.daysDeferred, 2);
+    assert.equal(details.method, applied.method);
+    assert.equal(details.reconcileFromDay, DAY_TWO);
+    assert.equal(/synthetic-|participantId|deviceId|token|manifestId/iu.test(audit[0].details_json), false);
+  });
+});
+
+test("history reconciliation respects containment and revoked authority after issuing a predecessor", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_authority", async context => {
+    await enableOwnerProcessing(context);
+    const device = await seedAccountlessDevice(context, "history-authority");
+    await registerEmptyDay(context, device, DAY_ONE);
+    await registerEmptyDay(context, device, DAY_TWO);
+    const sequence = await maxSequence(context);
+    const paused = historyRecovery(context, { observeActivation: async invoke => {
+      await containOwnerProcessing(context);
+      return invoke();
+    } });
+    await assert.rejects(paused(), { status: 503, code: "PROCESSING_DISABLED" });
+    assert.equal(await head(context, device.participantId), null);
+    await enableOwnerProcessing(context);
+    const revoked = historyRecovery(context, { observeActivation: async invoke => {
+      const change = await pool.query(`UPDATE ${context.table("accountless_v12_device_authorizations")}
+        SET state='revoked', revoked_at=clock_timestamp(), revocation_reason='synthetic-opt-out'
+        WHERE participant_id=$1 AND device_credential_id=$2 AND state='active'`, [device.participantId, device.deviceId]);
+      assert.equal(change.rowCount, 1);
+      return invoke();
+    } });
+    const result = await revoked();
+    assert.equal(result.outcomes.authority_unavailable, 1);
+    assert.equal(result.daysAdvanced, 0);
+    assert.equal((await historyRecovery(context)({ dryRun: true })).examined, 0);
+    assert.equal(await head(context, device.participantId), null);
+    const receipts = await devicePredecessors(context, device);
+    assert.equal(receipts.length, 2);
+    assert.ok(receipts.every(receipt => receipt.consumed_at === null));
+    assert.equal(await maxSequence(context), sequence);
+  });
+});
+
+test("history reconciliation never reports an uncertain commit as progress and retries without duplicate publication", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_uncertain", async context => {
+    await enableOwnerProcessing(context);
+    const device = await seedAccountlessDevice(context, "history-uncertain");
+    await registerEmptyDay(context, device, DAY_ONE);
+    await registerEmptyDay(context, device, DAY_TWO);
+    const before = await maxSequence(context);
+    const recover = historyRecovery(context, { observeActivation: async invoke => {
+      await invoke();
+      throw new Error("lost synthetic acknowledgement");
+    } });
+    await assert.rejects(recover(), { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" });
+    const audit = (await pool.query(`SELECT outcome,details_json FROM ${context.table("admin_action_audit")}`)).rows[0];
+    assert.equal(audit.outcome, "failure");
+    const details = JSON.parse(audit.details_json);
+    assert.equal(details.currentAttemptMayHaveCommitted, true);
+    assert.equal(details.completed.daysAdvanced, 0);
+    assert.equal(details.completed.examined, 0);
+    assert.equal(await maxSequence(context), before + 1);
+    const confirmed = await snapshot(context);
+    const retried = await historyRecovery(context)();
+    assert.equal(retried.outcomes.already_active, 1);
+    assert.equal(retried.daysAdvanced, 0);
+    assert.deepEqual(await snapshot(context), confirmed);
+  });
+});
+
+test("history reconciliation refuses a competing client head without claiming any of its days", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema("v12history_race", async context => {
+    await enableOwnerProcessing(context);
+    const device = await seedAccountlessDevice(context, "history-race");
+    const vector = [await registerEmptyDay(context, device, DAY_ONE), await registerEmptyDay(context, device, DAY_TWO)];
+    const token = await context.domain.createPredecessor(device);
+    const before = await maxSequence(context);
+    let winner;
+    const recover = historyRecovery(context, { observeActivation: async invoke => {
+      winner = await context.domain.activate(device, domainManifest(token, vector));
+      return invoke();
+    } });
+    const result = await recover();
+    assert.equal(result.daysAdvanced, 0);
+    assert.equal(result.outcomes.already_active, 0);
+    assert.deepEqual(result.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    assert.equal((await head(context, device.participantId)).generation_id, winner.generationId);
+    assert.equal(await maxSequence(context), before + 1);
+    assert.equal((await historyRecovery(context)({ dryRun: true })).examined, 0);
   });
 });
 

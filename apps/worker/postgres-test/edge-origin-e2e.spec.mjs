@@ -1478,6 +1478,208 @@ test("S5 v1.2: a shipped social client and a shipped accountless client sync thr
   assert.ok(laboratory.state.originRewrites >= 2);
 });
 
+// A real accountless v1.1 head followed by a differently keyed v1.2 occurrence.
+async function scopedAccountlessScenario(f, nextDay = new Date().toISOString().slice(0, 10)) {
+  const log = [];
+  const direct = edgeClientFetch(f, { log });
+  const device = await accountlessEnroll(f, direct, EDGE_E2E_PUBLIC_ORIGIN);
+  const granted = await post(direct, EDGE_E2E_PUBLIC_ORIGIN, "/api/v1/accountless/telemetry-v1.2-authorization",
+    ACCOUNTLESS_V12_AUTHORIZATION, { authorization: device.deviceAuthorization });
+  assert.equal(granted.status, 201);
+  const laboratory = edgeClientFetch(f, { log, laboratoryOrigin: LABORATORY_ORIGIN });
+  const source = JSON.parse(await readFile(resolve(WORKER_ROOT,
+    "postgres-test/fixtures/telemetry-v11-live-q1-owner-b-2026-09-30.json"), "utf8"));
+  const oldDay = new Date(Date.parse(nextDay + "T00:00:00.000Z") - DAY_MS).toISOString().slice(0, 10);
+  const oldRecord = { ...source.records.usage[0], eventTime: `${oldDay}T06:29:24.000Z` };
+  const baseline = await runTelemetryV11Sync({
+    serverBaseUrl: LABORATORY_ORIGIN, deviceAuthorization: device.deviceAuthorization,
+    authorization: ACCOUNTLESS_V11_AUTHORIZATION, laboratory: true, days: [oldDay],
+    readDay: (day) => makeV11Day(day, { usage: day === oldDay ? [oldRecord] : [] }, "synthetic-scoped-v11"),
+    createEnvelope: envelopeFactory(laboratory, LABORATORY_ORIGIN, createTelemetryV11Envelope),
+    fetchImpl: laboratory, maxDurationMs: 240_000,
+  });
+  assert.equal(baseline.status, "complete", JSON.stringify(baseline.failure));
+
+  function preparedDay(day) {
+    const records = day === oldDay
+      ? [{ ...oldRecord, schemaVersion: "usage-event-v1.2", boundaryFlags: 1, tieOrder: null, cacheWriteTtl: null,
+        eventId: `event:v2:${sha256Hex("synthetic-disputed-occurrence")}` }]
+      : day === nextDay ? [v12UsageRecord(`event:v2:${sha256Hex("synthetic-clean-occurrence")}`, `${day}T12:10:00.000Z`)] : [];
+    const consent = telemetryV12RequiredConsent();
+    const parserVersion = "synthetic-scoped-v12";
+    const chunk = { schemaVersion: "telemetry-contribution-v1.2", manifestDigest: "0".repeat(64),
+      chunkId: `usage:${day}:0`, chunkRevision: 1, parserVersion, consent, records,
+      chunkDigest: sha256Hex(canonicalTelemetryV12Json(records)) };
+    const manifest = { schemaVersion: "telemetry-day-manifest-v1.2", day, parserVersion, consent,
+      chunks: records.length ? [{ chunkId: chunk.chunkId, chunkDigest: chunk.chunkDigest, recordCount: records.length }] : [],
+      excluded: { quota: 0, session: 0, usage: 0 }, manifestDigest: "0".repeat(64) };
+    manifest.manifestDigest = sha256Hex(telemetryV12DayManifestDigestInput(manifest));
+    chunk.manifestDigest = manifest.manifestDigest;
+    return { manifest, chunks: records.length ? [chunk] : [] };
+  }
+  return { device, laboratory, oldDay, nextDay, preparedDay };
+}
+
+// All calls pass through the edge, origin and PostgreSQL. The client receives
+// only the exact scoped receipt and never credits the disputed day.
+test("S5 v1.2: accountless sync holds a re-key and activates only the clean suffix", {
+  skip: SKIP, timeout: LONG,
+}, async () => {
+  const f = await fixture();
+  const { device, laboratory, oldDay, nextDay, preparedDay } = await scopedAccountlessScenario(f);
+  const wire = [];
+  const fetchImpl = async (url, init) => {
+    const response = await laboratory(url, init);
+    const path = new URL(url).pathname;
+    if (path.endsWith("/domain-predecessor") || path.endsWith("/domain-activate")) {
+      wire.push({ path, status: response.status,
+        plan: response.headers.get("x-tibotattle-sync-plan"),
+        hold: response.headers.get("x-tibotattle-sync-hold"),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
+    }
+    return response;
+  };
+  const sync = () => runTelemetryV12Sync({
+    serverBaseUrl: LABORATORY_ORIGIN, deviceAuthorization: device.deviceAuthorization,
+    authorization: ACCOUNTLESS_V12_AUTHORIZATION, laboratory: true, days: [oldDay, nextDay],
+    readDay: preparedDay, createEnvelope: envelopeFactory(laboratory, LABORATORY_ORIGIN, createTelemetryV12Envelope),
+    fetchImpl, maxDurationMs: 240_000,
+  });
+  const journal = async () => (await f.base.query(`SELECT count(*)::int AS n FROM ${f.t("storage_ingestion_changes")} change
+    JOIN ${f.t("storage_v11_owner_links")} link ON link.owner_digest=change.owner_digest
+    WHERE link.participant_id=$1 AND change.kind='owner-active'`, [device.participantId])).rows[0].n;
+  const headDays = async (version) => (await f.base.query(`SELECT to_char(day.observed_day,'YYYY-MM-DD') AS day,
+      day.manifest_id, manifest.manifest_digest
+    FROM ${f.t(`telemetry_${version}_domain_heads`)} head
+    JOIN ${f.t(`telemetry_${version}_domain_days`)} day ON day.generation_id=head.generation_id
+    JOIN ${f.t(`telemetry_${version}_day_manifests`)} manifest ON manifest.id=day.manifest_id
+    WHERE head.participant_id=$1 ORDER BY day.observed_day`, [device.participantId])).rows;
+  const retainedLegacy = await headDays("v11");
+  assert.ok(retainedLegacy.some(entry => entry.day === oldDay));
+  const priorJournal = await journal();
+  const first = await sync();
+  assert.equal(first.status, "partial", JSON.stringify(first.failure));
+  assert.equal(first.failure.code, "history_conflict");
+  assert.equal(first.domainGenerationId, null);
+  assert.ok(wire.some(entry => entry.path.endsWith("/domain-predecessor") && entry.plan === "v1"));
+  assert.ok(wire.some(entry => entry.path.endsWith("/domain-activate") && entry.status === 409 && entry.hold === "rekey"));
+  assert.equal(await journal(), priorJournal);
+  assert.equal((await v12Counts(f, device.participantId)).domains, 0);
+
+  const invalid = await post(laboratory, LABORATORY_ORIGIN, "/api/v1/me/telemetry-v12/domain-predecessor",
+    { schemaVersion: "telemetry-sync-plan-request-v1.2", extra: true }, { authorization: device.deviceAuthorization });
+  assert.equal(invalid.status, 400);
+
+  const second = await sync();
+  assert.equal(second.status, "partial", JSON.stringify(second.failure));
+  assert.equal(second.failure.code, "history_conflict");
+  assert.equal(second.daysSynced, 1);
+  assert.equal(second.daysPending, 1);
+  assert.equal(second.acknowledgedThroughDay, null);
+  assert.ok(second.domainGenerationId);
+  assert.equal(await journal(), priorJournal + 1);
+  const activated = wire.filter(entry => entry.path.endsWith("/domain-activate") && entry.status === 201).at(-1);
+  assert.equal(activated.body.fromDay, nextDay);
+  assert.equal(activated.body.throughDay, nextDay);
+  assert.deepEqual(activated.body.days.map(day => day.day), [nextDay]);
+  assert.deepEqual((await headDays("v12")).map(entry => entry.day), [nextDay]);
+  assert.deepEqual(await headDays("v11"), retainedLegacy, "the original legacy head remains intact");
+  const counts = await v12Counts(f, device.participantId);
+  const replay = await sync();
+  assert.equal(replay.status, "partial", JSON.stringify(replay.failure));
+  assert.equal(replay.domainGenerationId, second.domainGenerationId);
+  assert.deepEqual(await v12Counts(f, device.participantId), counts);
+  assert.equal(await journal(), priorJournal + 1);
+
+  await f.base.query(`UPDATE ${f.t("accountless_v12_device_authorizations")}
+    SET state='revoked', revoked_at=now(), revocation_reason='user_opt_out' WHERE enrollment_device_id=$1`,
+  [device.deviceId]);
+  const revoked = await post(laboratory, LABORATORY_ORIGIN, "/api/v1/me/telemetry-v12/domain-predecessor", {},
+    { authorization: device.deviceAuthorization });
+  assert.ok([401, 403].includes(revoked.status));
+  assert.equal(await journal(), priorJournal + 1);
+});
+
+test("S5 v1.2: a disconnected activation still records the re-key hold", {
+  skip: SKIP, timeout: LONG,
+}, async () => {
+  const f = await fixture();
+  const { device, laboratory, oldDay, nextDay, preparedDay } = await scopedAccountlessScenario(f);
+  const sync = (fetchImpl) => runTelemetryV12Sync({
+    serverBaseUrl: LABORATORY_ORIGIN, deviceAuthorization: device.deviceAuthorization,
+    authorization: ACCOUNTLESS_V12_AUTHORIZATION, laboratory: true, days: [oldDay, nextDay],
+    readDay: preparedDay, createEnvelope: envelopeFactory(laboratory, LABORATORY_ORIGIN, createTelemetryV12Envelope),
+    fetchImpl, maxDurationMs: 240_000,
+  });
+  async function waitFor(check, description) {
+    const deadline = Date.now() + 3_000;
+    do {
+      if (await check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    assert.fail(`timed out waiting for ${description}`);
+  }
+  let disconnected = false;
+  let refusedDigest;
+  let interruptionError;
+  const interrupt = async (url, init) => {
+    if (!new URL(url).pathname.endsWith("/domain-activate")) return laboratory(url, init);
+    assert.equal(disconnected, false);
+    refusedDigest = JSON.parse(init.body).manifestDigest;
+    const lock = await f.base.connect();
+    const controller = new AbortController();
+    let pending;
+    try {
+      await lock.query("BEGIN");
+      // This row is locked inside classification preparation, after authority,
+      // predecessor and ready-manifest validation. No other owner is blocked.
+      const locked = await lock.query(`SELECT 1 FROM ${f.t("telemetry_v11_domain_heads")}
+        WHERE participant_id=$1 FOR UPDATE`, [device.participantId]);
+      assert.equal(locked.rowCount, 1);
+      const headers = new Headers(init.headers);
+      const token = f.frontEnd.mintToken(EDGE_E2E_INVOKER).split(".").slice(0, 2).join(".");
+      headers.set("x-serverless-authorization", `Bearer ${token}.SIGNATURE_REMOVED_BY_GOOGLE`);
+      headers.set("x-tibotattle-edge-host", "apex");
+      headers.set("x-tibotattle-edge-request-id", randomUUID());
+      headers.set("x-tibotattle-edge-admission", "v1;device_sync;allowed");
+      pending = fetch(`${f.origin.hostOrigin}${new URL(url).pathname}`, {
+        method: "POST", headers, body: init.body, signal: controller.signal,
+      }).then(response => ({ response }), error => ({ error }));
+      await waitFor(async () => (await f.base.query(`SELECT 1 FROM pg_stat_activity
+        WHERE application_name='edge-e2e-origin-primary' AND wait_event_type='Lock'
+          AND query LIKE $1 AND query LIKE '%FOR UPDATE%'`, [`%${f.schema}%telemetry_v11_domain_heads%`])).rowCount === 1,
+      "the origin classification proof to wait on its owner head");
+      controller.abort();
+      const result = await pending;
+      assert.equal(result.error?.name, "AbortError", "the HTTP response was lost");
+      disconnected = true;
+    } catch (error) {
+      interruptionError = error;
+      throw error;
+    } finally {
+      controller.abort();
+      await lock.query("ROLLBACK").catch(() => {});
+      lock.release();
+    }
+    throw new Error("synthetic client disconnect");
+  };
+  const first = await sync(interrupt);
+  assert.equal(disconnected, true, interruptionError?.stack);
+  assert.equal(first.failure.code, "service_unavailable");
+  await waitFor(async () => (await f.base.query(`SELECT 1 FROM ${f.t("telemetry_v12_activation_holds")}
+    WHERE participant_id=$1 AND device_id=$2 AND held_through_day=$3::date AND refused_manifest_digest=$4`,
+  [device.participantId, device.deviceId, oldDay, refusedDigest])).rowCount === 1, "the durable re-key hold");
+  assert.equal((await v12Counts(f, device.participantId)).domains, 0);
+  const recovered = await sync(laboratory);
+  assert.equal(recovered.status, "partial", JSON.stringify(recovered.failure));
+  assert.equal(recovered.daysSynced, 1);
+  assert.equal(recovered.daysPending, 1);
+  const counts = await v12Counts(f, device.participantId);
+  const replay = await sync(laboratory);
+  assert.equal(replay.domainGenerationId, recovered.domainGenerationId);
+  assert.deepEqual(await v12Counts(f, device.participantId), counts);
+});
+
 /** root test/contribution-v1-sync-engine.test.js writeEvents: a real local unified index. */
 async function writeUnifiedIndex(file, events) {
   const database = openLocalUnifiedIndex(file, { readOnly: false, create: true });
@@ -2780,6 +2982,76 @@ function performanceLane() {
   })();
   return performanceLanePromise;
 }
+
+test("S5 scoped accountless recovery: deployable refresh and public daily preserve the held day", {
+  skip: SKIP, timeout: LONG,
+}, async () => {
+  const base = await fixture();
+  // Isolate this refresh from the other S5 writers in the shared schema.
+  const schema = `tibotattle_fastpath_edge_e2e_scoped_${randomBytes(4).toString("hex")}`;
+  await base.base.query(`CREATE SCHEMA "${schema}"`);
+  base.created.push(schema);
+  const t = await seedSchema(base.base, base.m, schema);
+  const origin = await startOrigin({ socket: base.socket, schema, keys: base.keys, objects: new Map() });
+  disposers.push(() => origin.close());
+  const frontEnd = createGoogleFrontEnd({ invoker: base.invoker, verifiers: [EDGE_E2E_VERIFIER],
+    audience: EDGE_E2E_AUDIENCE, upstreamOrigin: EDGE_E2E_UPSTREAM_ORIGIN, origin: loopbackOrigin(origin.port) });
+  const edge = await createEdgeInstance({ ...base.common, mode: "gcp", frontEnd, invokerKeyJson: base.invoker.keyJson,
+    clientKeySecret: base.clientKeySecret });
+  disposers.push(() => edge.dispose());
+  const f = { ...base, schema, t, origin, frontEnd, edge };
+  const { device, laboratory, oldDay, nextDay, preparedDay } = await scopedAccountlessScenario(f,
+    new Date(Date.now() - DAY_MS).toISOString().slice(0, 10));
+  const sync = () => runTelemetryV12Sync({
+    serverBaseUrl: LABORATORY_ORIGIN, deviceAuthorization: device.deviceAuthorization,
+    authorization: ACCOUNTLESS_V12_AUTHORIZATION, laboratory: true, days: [oldDay, nextDay],
+    readDay: preparedDay, createEnvelope: envelopeFactory(laboratory, LABORATORY_ORIGIN, createTelemetryV12Envelope),
+    fetchImpl: laboratory, maxDurationMs: 240_000,
+  });
+  const refused = await sync();
+  assert.equal(refused.failure.code, "history_conflict");
+  const hold = await f.base.query(`SELECT to_char(held_through_day,'YYYY-MM-DD') AS day
+    FROM ${t("telemetry_v12_activation_holds")} WHERE participant_id=$1`, [device.participantId]);
+  assert.deepEqual(hold.rows.map(row => row.day), [oldDay], "the actual re-key is held before retry");
+  const recovered = await sync();
+  // The client's initial predecessor also includes the current UTC day, which
+  // is staged as an empty, still-open day and is not published by the job.
+  assert.equal(recovered.daysSynced, 2);
+  assert.equal(recovered.daysPending, 1);
+  const head = await f.base.query(`SELECT to_char(day.observed_day,'YYYY-MM-DD') AS day
+    FROM ${t("telemetry_v12_domain_heads")} head JOIN ${t("telemetry_v12_domain_days")} day
+      ON day.generation_id=head.generation_id WHERE head.participant_id=$1 ORDER BY day.observed_day`, [device.participantId]);
+  assert.deepEqual(head.rows.map(row => row.day), [nextDay, new Date().toISOString().slice(0, 10)]);
+  assert.ok(existsSync(DIST_REFRESH), "run `node cloud-run/build.mjs` first");
+  async function refresh() {
+    const { stdout } = await execFileAsync(process.execPath, [
+      `--max-old-space-size=${REFRESH_JOB_RESOURCES.heapMiB}`, `--max-semi-space-size=${REFRESH_JOB_RESOURCES.semiSpaceMiB}`,
+      DIST_REFRESH, "--mode=full", `--now=${new Date().toISOString()}`, `--schema=${schema}`], {
+      cwd: join(WORKER_ROOT, "cloud-run"), maxBuffer: 64 * 1024 * 1024, timeout: 15 * 60_000,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, ANALYTICS_V2_TEST_CLOCK: "1",
+        PG_TEST_SOCKET: process.env.PG_TEST_SOCKET, PG_TEST_PORT: String(PG_TEST_PORT),
+        ...(process.env.PG_TEST_USER ? { PG_TEST_USER: process.env.PG_TEST_USER } : {}),
+        ...(process.env.PG_TEST_DATABASE ? { PG_TEST_DATABASE: process.env.PG_TEST_DATABASE } : {}) },
+    });
+    const receipt = JSON.parse(String(stdout).trim().split("\n").filter(Boolean).at(-1));
+    assert.equal(receipt.state, "complete");
+    return receipt;
+  }
+  const published = await refresh();
+  assert.ok(published.published.includes(nextDay), "the clean suffix is published");
+  assert.deepEqual(published.blocked, []);
+  async function readDaily() {
+    const { answer } = await edgeRead(f, `/api/v1/community/daily?from=${oldDay}&to=${nextDay}`, "scoped publication");
+    assert.equal(answer.status, 200, answer.text.slice(0, 300));
+    return JSON.parse(answer.text).days;
+  }
+  const days = await readDaily();
+  assert.deepEqual(days.map(row => [row.day, row.payload.totals.usageEvents]), [[oldDay, 1], [nextDay, 1]],
+    "the held replacement does not duplicate the retained legacy occurrence");
+  const repeat = await refresh();
+  assert.deepEqual(repeat.published, []);
+  assert.deepEqual(await readDaily(), days, "repeat refresh preserves the published heads and counts");
+});
 
 const base64UrlJson = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 

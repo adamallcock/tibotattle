@@ -12,6 +12,7 @@ import {
   canonicalTelemetryV11Json, canonicalTelemetryV12Json, REVIEWED_CODEX_MODEL_IDS,
   telemetryV11DayManifestDigestInput, telemetryV11DomainManifestDigestInput, telemetryV11RequiredConsent,
   telemetryV12DayManifestDigestInput, telemetryV12DomainManifestDigestInput,
+  validateTelemetryV12DayUsageOrder,
   telemetryV12RequiredConsent,
 } from "@app-usagemonitor/telemetry-contract";
 import { applyPostgresMigrations, readPostgresMigrations } from "../scripts/postgres-migrations.mjs";
@@ -2712,6 +2713,327 @@ const usageCounts = async (context, participant, fromDay, throughDay, stream = "
   return Object.fromEntries([...read].map(([day, rows]) => [day, rows.length]));
 };
 const asV12Quota = record => ({ ...record, schemaVersion: "quota-observation-v1.2" });
+
+/** Exercise the production owner action and observer over this private
+ * database. Only the authenticated request context is synthetic. */
+async function historyRunner(context, catalogBinding, observeEvent = () => {}) {
+  const { createPostgresOwnerMaintenance, originClassificationCatalog } = await vite.ssrLoadModule("/cloud-run/postgres-production-host.mjs");
+  const { createAdminConsoleHandlers } = await vite.ssrLoadModule("/cloud-run/routes/admin-console.mjs");
+  await pool.query(`UPDATE ${context.table("collection_controls")}
+    SET revision=revision+1,control_state='degraded',processing_enabled=true,reason_code='maintenance',
+        updated_at=clock_timestamp() WHERE singleton=1`);
+  const origin = "https://admin.example.invalid";
+  const observe = modules.observation.createTelemetryActivationObserver(observeEvent);
+  const action = createAdminConsoleHandlers({
+    env: Object.freeze({ PUBLIC_ORIGIN: origin }), pools: { primary: pool }, schemaOptions: context.options.schema,
+    requestContext: () => ({ adminIdentityKey: "synthetic-history-operator" }),
+    maintenance: createPostgresOwnerMaintenance({
+      pool, primarySchema: context.schema, cursorSecret: randomBytes(32).toString("hex"),
+      ...(catalogBinding ? { classificationCatalog: originClassificationCatalog(catalogBinding) } : {}),
+      objectStore: { async delete() { assert.fail("reconciliation never deletes objects"); } },
+      observeV12Activation: invoke => observe("v1.2", invoke),
+    }),
+  }).get("admin_action");
+  return async (reconcileFromDay, dryRun = false) => {
+    const response = await action(new Request(origin + "/api/v1/admin/action", {
+      method: "POST", headers: { "content-type": "application/json", origin, "x-usage-monitor-admin": "1" },
+      body: JSON.stringify({ action: "run_maintenance", v12DomainRecovery: {
+        dryRun, maxDevices: 1, ...(reconcileFromDay ? { reconcileFromDay } : {}),
+      } }),
+    }));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const body = await response.json();
+    assert.equal(body.result.method, reconcileFromDay ? "v12-owner-history-reconciliation-1" : "v12-owner-domain-recovery-1");
+    return body.result;
+  };
+}
+
+// A fresh participant has no imported analytics row. For an existing owner
+// leave the imported state at 1/1 while the live journal advances.
+async function assertStaleAnalyticsJournal(context, participant) {
+  const head = await journalOwnerHead(context, participant);
+  assert.equal(head.owner_digest, participant.ownerDigest);
+  const legacy = await pool.query(`SELECT revision::text,authority_epoch::text,state
+    FROM ${context.table("analytics_owner_state")} WHERE source_id=$1 AND owner_digest=$2`,
+  [SOURCE_ID, participant.ownerDigest]);
+  assert.deepEqual(legacy.rows, [{ revision: "1", authority_epoch: "1", state: "active" }]);
+  assert.ok(BigInt(head.revision) > 1n, "the journal must differ from stale analytics");
+  return head;
+}
+
+function scopedOwnerTest(title, run) {
+  for (const fresh of [true, false]) {
+    test(`${title} (${fresh ? "fresh" : "existing"} owner)`, {
+      skip: !PG_TEST_SOCKET, timeout: 180_000,
+    }, () => withSchema(async context => {
+      const participant = await seedParticipant(context, "scoped-history", { fresh });
+      await run(context, participant, fresh ? assertFreshJournal : assertStaleAnalyticsJournal);
+    }));
+  }
+}
+
+scopedOwnerTest("history reconciliation isolates old re-keys, admits later same-ID corrections and can run again",
+  async (context, participant, checkJournal) => {
+    const [old, recent] = scaleDays(2, new Date(Date.now() - DAY_MS).toISOString().slice(0, 10));
+    const principal = await seedDevice(context, participant, "history", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+    const prior = v11At(old, 0, KNOWN), unknown = v11At(recent, 0);
+    const quota = [quotaV11(old, 0), quotaV11(old, 1)];
+    const accepted = [
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, old, [...quota, prior]),
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, recent, [unknown, quotaV11(recent, 0)]),
+    ];
+    await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), accepted));
+    const initial = await journalOwnerHead(context, participant);
+    await appendSyntheticJournal(context, { ownerDigest: initial.owner_digest }, "source-updated");
+    const beforeCorrection = await checkJournal(context, participant);
+    await enableV12(context, principal);
+    const phases = [];
+    const recover = await historyRunner(context, undefined, event => phases.push(event.refusalPhase));
+    const stageMany = (day, records) => stageScaleV12Day(modules, pool, context.schema,
+      context.options, principal, day, records);
+    // The first and last READY versions are both retained. The latest replaces
+    // a usage ID and one of two simultaneous quota IDs. Neither is an alias.
+    await stageMany(old, [...quota.map(asV12Quota), asV12(prior)]);
+    const disputed = await stageMany(old, [asV12Quota(quota[0]), asV12Quota(quotaV11(old, 2)),
+      asV12(prior, { eventId: rekeyedId("history") })]);
+    const original = await stage(context, principal, recent, "usage", asV12(unknown));
+    const corrected = asV12(unknown, KNOWN);
+    // Isolate usage and quota re-keys. Refusal must come from duplicate
+    // protection, not a missing owner, invalid model or broken manifest.
+    for (const records of [
+      [{ ...corrected, eventId: rekeyedId("in-range") }],
+      [corrected, asV12Quota(quotaV11(recent, 1))],
+    ]) {
+      await stageMany(recent, records);
+      const refusedAtBoundary = await recover(recent);
+      assert.deepEqual(refusedAtBoundary.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+      assert.deepEqual(phases.splice(0), ["rekey"]);
+      assert.equal(refusedAtBoundary.daysAdvanced, 0);
+      assert.equal(await head(context, principal), undefined);
+      assert.deepEqual(await links(context), []);
+      assert.deepEqual(await checkJournal(context, participant), beforeCorrection);
+    }
+    const replacement = await stage(context, principal, recent, "usage", corrected);
+    const raw = await immutableOriginals(context, [original, replacement]);
+    const range = { fromDay: old, throughDay: recent };
+    const before = await evidence(context, participant, range);
+    await refused(context, principal, await prepared(context, principal, [disputed, replacement]), "rekey");
+    const full = await recover();
+    assert.deepEqual(full.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    const baseline = await snapshot(context);
+    const preview = await recover(recent, true);
+    assert.equal(preview.outcomes.eligible, 1);
+    assert.equal(preview.daysDeferred, 1);
+    assert.equal(preview.daysCovered, 1);
+    assert.equal(preview.daysAdvanced, 0);
+    assert.deepEqual(await snapshot(context), baseline);
+    const initialJournal = await journalCount(context);
+    const first = await recover(recent);
+    assert.equal(first.outcomes.activated, 1);
+    assert.equal(first.daysDeferred, 1);
+    assert.equal(first.daysAdvanced, 1);
+    assert.equal(await journalCount(context), initialJournal + 1);
+    const active = await evidence(context, participant, range);
+    assert.deepEqual(active.usage.get(old), before.usage.get(old));
+    assert.equal(JSON.parse(only(active.usage, recent).recordJson).modelId, MODEL);
+    assert.deepEqual(await usageCounts(context, participant, old, recent, "quota"), { [old]: 2, [recent]: 1 });
+    assert.deepEqual(await immutableOriginals(context, [original, replacement]), raw);
+    // Both the accepted v1.1 record and the earliest v1.2 READY copy
+    // prove this one usage occurrence against the same live journal head.
+    const proofs = await pool.query(`SELECT before_format,owner_revision::text,authority_epoch::text
+      FROM ${context.table("telemetry_classification_correction_links")} ORDER BY before_format`);
+    assert.deepEqual(proofs.rows, [11, 12].map(before_format => ({ before_format,
+      owner_revision: beforeCorrection.revision, authority_epoch: beforeCorrection.authority_epoch })));
+    await refused(context, principal, await prepared(context, principal, [disputed, replacement]), "rekey");
+    const quiet = await snapshot(context);
+    const replay = await recover(recent);
+    assert.equal(replay.outcomes.already_active, 1);
+    assert.equal(replay.daysAdvanced, 0);
+    assert.deepEqual(await snapshot(context), quiet);
+    await stage(context, principal, recent, "usage", [corrected, asV12(v11At(recent, 1), KNOWN)]);
+    const next = await recover(recent);
+    assert.equal(next.outcomes.activated, 1);
+    assert.equal(next.daysAdvanced, 1);
+    assert.equal(await journalCount(context), initialJournal + 2);
+    assert.deepEqual(await usageCounts(context, participant, old, recent), { [old]: 1, [recent]: 2 });
+    assert.deepEqual(await usageCounts(context, participant, old, recent, "quota"), { [old]: 2, [recent]: 1 });
+    assert.equal((await recover(recent)).daysAdvanced, 0);
+    assert.equal(await journalCount(context), initialJournal + 2);
+    const afterAppend = await checkJournal(context, participant);
+    assert.equal(BigInt(afterAppend.revision), BigInt(beforeCorrection.revision) + 2n);
+  });
+
+scopedOwnerTest("history reconciliation pins accepted days across a v22 to v24 Astra correction and a later append",
+  async (context, participant, checkJournal) => {
+    const principal = await seedDevice(context, participant, "astra-history");
+    const recover = await historyRunner(context);
+    const first = await stage(context, principal, DAY_ONE, "usage", usageAt(DAY_ONE, 0, KNOWN));
+    await context.domain.activate(principal, await prepared(context, principal, [first]));
+    const prior = usage({ reasoningEffort: "max" });
+    const second = await stage(context, principal, DAY_TWO, "usage", prior,
+      { parserVersion: "unified-rollout-typed-v22" });
+    const initial = await context.domain.activate(principal, await prepared(context, principal, [first, second]));
+    const beforeCorrection = await checkJournal(context, participant);
+    const original = await immutableOriginals(context, [first, second]);
+    const blocked = await stage(context, principal, DAY_ONE, "usage",
+      usageAt(DAY_ONE, 0, { ...KNOWN, eventId: rekeyedId("accepted-old-day") }));
+    const astra = { ...prior, provider: "openai_codex", modelId: "gpt-6.3-astra", reasoningEffort: "persistent" };
+    const parser = { parserVersion: "unified-rollout-typed-v24" };
+    await stage(context, principal, DAY_TWO, "usage",
+      { ...astra, components: { ...prior.components, outputTextTokens: 51 } }, parser);
+    const start = await journalCount(context);
+    const refusedInRange = await recover(DAY_TWO);
+    assert.deepEqual(refusedInRange.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    assert.equal(refusedInRange.daysAdvanced, 0);
+    assert.equal((await head(context, principal)).generation_id, initial.generationId);
+    assert.equal(await journalCount(context), start);
+    assert.deepEqual(await links(context), []);
+    const repaired = await stage(context, principal, DAY_TWO, "usage", astra, parser);
+    await refused(context, principal, await prepared(context, principal, [blocked, repaired]), "closure");
+    const activeDays = async () => (await pool.query(`SELECT d.manifest_id
+      FROM ${context.table("telemetry_v12_domain_heads")} h
+      JOIN ${context.table("telemetry_v12_domain_days")} d ON d.generation_id=h.generation_id
+      WHERE h.participant_id=$1 ORDER BY d.observed_day`, [principal.participantId])).rows.map(r => r.manifest_id);
+    const firstPass = await recover(DAY_TWO);
+    assert.equal(firstPass.outcomes.activated, 1);
+    assert.equal(firstPass.daysDeferred, 1);
+    assert.equal(firstPass.daysCovered, 1);
+    assert.equal(firstPass.daysAdvanced, 1);
+    assert.deepEqual(await activeDays(), [first.manifestId, repaired.manifestId]);
+    await assertProofOwner(context, participant, (await head(context, principal)).generation_id, beforeCorrection, k2V1);
+    const corrected = await snapshot(context);
+    assert.equal((await recover(DAY_TWO)).outcomes.already_active, 1);
+    assert.deepEqual(await snapshot(context), corrected);
+    const classified = JSON.parse(only((await evidence(context, participant)).usage, DAY_TWO).recordJson);
+    assert.equal(classified.modelId, astra.modelId);
+    assert.equal(classified.reasoningEffort, astra.reasoningEffort);
+    assert.deepEqual(classified.components, prior.components);
+    assert.equal((await links(context)).length, 1);
+    const third = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0, KNOWN));
+    const append = await recover(DAY_TWO);
+    assert.equal(append.daysCovered, 2);
+    assert.equal(append.daysAdvanced, 1);
+    assert.deepEqual(await activeDays(), [first.manifestId, repaired.manifestId, third.manifestId]);
+    assert.equal((await links(context)).length, 1);
+    assert.equal(await journalCount(context), start + 2);
+    assert.deepEqual(await immutableOriginals(context, [first, second]), original);
+    assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_THREE),
+      { [DAY_ONE]: 1, [DAY_TWO]: 1, [DAY_THREE]: 1 });
+    // A corrected old day can still return to the ordinary full protocol.
+    const resolved = await stage(context, principal, DAY_ONE, "usage",
+      [usageAt(DAY_ONE, 0, KNOWN), usageAt(DAY_ONE, 1, KNOWN)]);
+    await context.domain.activate(principal, await prepared(context, principal, [resolved, repaired, third]));
+    assert.equal((await recover(DAY_TWO, true)).examined, 0);
+    assert.deepEqual(await activeDays(), [resolved.manifestId, repaired.manifestId, third.manifestId]);
+    assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_THREE),
+      { [DAY_ONE]: 2, [DAY_TWO]: 1, [DAY_THREE]: 1 });
+    assert.deepEqual(await immutableOriginals(context, [first, second]), original);
+  });
+
+test("history reconciliation cannot drop an accepted append missing from the earliest READY version", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const participant = await seedParticipant(context, "retained");
+    const principal = await seedDevice(context, participant, "retained");
+    const recover = await historyRunner(context);
+    const a = usageAt(DAY_TWO, 0), b = usageAt(DAY_TWO, 1);
+    const old = await stage(context, principal, DAY_ONE, "usage", usageAt(DAY_ONE, 0));
+    await stage(context, principal, DAY_TWO, "usage", a);
+    const accepted = await stage(context, principal, DAY_TWO, "usage", [a, b]);
+    await context.domain.activate(principal, await prepared(context, principal, [old, accepted]));
+    await stage(context, principal, DAY_ONE, "usage", usageAt(DAY_ONE, 0, { eventId: rekeyedId("held") }));
+    // The original closes and would create a correction link, but b is gone.
+    await stage(context, principal, DAY_TWO, "usage", { ...a, ...KNOWN });
+    const before = await snapshot(context);
+    const result = await recover(DAY_TWO);
+    assert.equal(result.outcomes.refused, 1);
+    assert.equal(result.outcomes.already_active, 0);
+    assert.equal(result.daysAdvanced, 0);
+    assert.deepEqual(result.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    const after = await snapshot(context);
+    for (const key of SNAPSHOT_TABLES.filter(key => key !== "telemetry_v12_domain_predecessors")) {
+      assert.deepEqual(after[key], before[key], key);
+    }
+    assert.equal((await evidence(context, participant)).usage.get(DAY_TWO).length, 2);
+    await stage(context, principal, DAY_TWO, "usage", [{ ...a, ...KNOWN }, b]);
+    assert.equal((await recover(DAY_TWO)).daysAdvanced, 1);
+    assert.equal((await links(context)).length, 1);
+  });
+});
+
+test("history reconciliation keeps cross-day evidence of a session re-key on a deferred day", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const [old, recent] = scaleDays(2, new Date(Date.now() - DAY_MS).toISOString().slice(0, 10));
+    const participant = await seedParticipant(context, "held-session");
+    const principal = await seedDevice(context, participant, "held-session", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+    const standIn = sha256Hex("old-stand-in");
+    const prior = v11At(old, 0, { sessionUuid: standIn });
+    // The two retained records disagree on the first day of the session.
+    // Even here, the old usage occurrence proves the switch to the real ID.
+    const dimension = { ...session(), schemaVersion: "session-dimension-v1.1", sessionUuid: standIn,
+      firstEventTime: `${recent}T01:00:00.000Z` };
+    const days = [
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, old, [prior]),
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, recent, [dimension]),
+    ];
+    await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), days));
+    await enableV12(context, principal);
+    const recover = await historyRunner(context);
+    await stage(context, principal, old, "usage", asV12(prior));
+    const switched = await stage(context, principal, old, "usage", asV12(prior, { sessionUuid: SESSION_ID }));
+    const conflicting = await stage(context, principal, recent, "session",
+      { ...session(), firstEventTime: dimension.firstEventTime });
+    await refused(context, principal, await prepared(context, principal, [switched, conflicting]), "rekey");
+    const before = await journalCount(context);
+    const held = await recover(recent);
+    assert.deepEqual(held.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    assert.equal(held.daysAdvanced, 0);
+    assert.equal(await head(context, principal), undefined);
+    assert.equal(await journalCount(context), before);
+    assert.deepEqual(await usageCounts(context, participant, old, recent, "session"), { [recent]: 1 });
+  });
+});
+
+test("history reconciliation holds a session provider when the same session still has deferred usage", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const person = await seedParticipant(context, "pending-session");
+    const device = await seedDevice(context, person, "pending-session");
+    const recover = await historyRunner(context);
+    await stage(context, device, DAY_ONE, "usage", usageAt(DAY_ONE, 0));
+    const prior = { ...session(), firstEventTime: `${DAY_TWO}T12:00:00.000Z` };
+    await stage(context, device, DAY_TWO, "session", prior);
+    await stage(context, device, DAY_TWO, "session", { ...prior, provider: "openai_codex" });
+    await stage(context, device, DAY_THREE, "usage", usageAt(DAY_THREE, 0, KNOWN));
+    const start = await journalCount(context);
+    const held = await recover(DAY_TWO);
+    assert.deepEqual(held.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    assert.equal(held.daysAdvanced, 0);
+    assert.equal(await journalCount(context), start);
+    assert.deepEqual(await links(context), []);
+    assert.equal(await head(context, device), undefined);
+    // No session change is necessary to accept independently proven usage.
+    const safe = await recover(DAY_THREE);
+    assert.equal(safe.daysAdvanced, 1);
+    assert.equal(safe.daysDeferred, 2);
+    assert.deepEqual(await usageCounts(context, person, DAY_ONE, DAY_THREE), { [DAY_THREE]: 1 });
+    assert.deepEqual(await links(context), []);
+  });
+});
+
 const v1Ready = async (context, participant) => {
   await pool.query(`UPDATE ${context.table("telemetry_transport_formats")} SET lifecycle='accepted'
     WHERE schema_version='telemetry-contribution-v1.1'`);
@@ -2946,6 +3268,55 @@ test("a session record is a twin only when a usage event kept under its own id l
     assert.deepEqual(await sessions(), { [yesterday]: 1, [today]: 2 });
   });
 });
+
+// There can be two distinct events with the same contents and instant.
+// A policy which combines or aliases by value alone changes the answer.
+for (const fresh of [true, false]) {
+  test(`equal-valued siblings require their own identity (${fresh ? "fresh" : "existing"} owner)`, {
+    skip: !PG_TEST_SOCKET, timeout: 120_000,
+  }, async () => withSchema(async context => {
+    const day = new Date().toISOString().slice(0, 10);
+    const participant = await seedParticipant(context, "identity-control", { fresh });
+    const principal = await seedDevice(context, participant, "identity-control", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const v11 = modules.live.createPostgresTelemetryV11Domain(pool, options);
+    const original = v11At(day, 0, KNOWN);
+    const base = await stageScaleV11Day(modules, pool, context.schema, options, principal, day, [original]);
+    await v11.activate(principal, scaleV11DomainManifest(await v11.createPredecessor(principal), [base]));
+    if (fresh) await assertFreshJournal(context, participant);
+    await enableV12(context, principal);
+    const a = asV12(original);
+    const b = asV12(v11At(day, 1, { ...KNOWN, eventTime: a.eventTime }));
+    assert.notEqual(a.eventId, b.eventId);
+    assert.deepEqual({ ...b, eventId: a.eventId }, a);
+    assert.deepEqual(validateTelemetryV12DayUsageOrder(day, [a, b]), [a, b]);
+    assert.throws(() => validateTelemetryV12DayUsageOrder(day, [a, a]));
+    const count = await journalCount(context);
+    const one = await stage(context, principal, day, "usage", b);
+    await refused(context, principal, await prepared(context, principal, [one]));
+    assert.equal(await journalCount(context), count);
+    assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 1 });
+    // This is a separate, explicit two-occurrence observation by the client.
+    // An automatic repair cannot manufacture such evidence from two versions.
+    const both = await stage(context, principal, day, "usage", [a, b]);
+    const two = await prepared(context, principal, [both]);
+    const active = await context.domain.activate(principal, two);
+    assert.equal(active.replay, false);
+    assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 2 });
+    const records = (await evidence(context, participant, { fromDay: day, throughDay: day })).usage.get(day);
+    assert.deepEqual(records.map(row => JSON.parse(row.recordJson).eventId).sort(), [a.eventId, b.eventId].sort());
+    assert.deepEqual(await links(context), []);
+    assert.equal(await journalCount(context), count + 1);
+    const pinned = await snapshot(context);
+    const replay = await context.domain.activate(principal, two);
+    assert.equal(replay.generationId, active.generationId);
+    assert.equal(replay.replay, true);
+    assert.deepEqual(await snapshot(context), pinned);
+    assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 2 });
+  }));
+}
 
 test("a twin this device's accepted v1.2 history already holds does not wedge it; a new twin still refuses on retry", {
   skip: !PG_TEST_SOCKET, timeout: 180_000,
@@ -3408,7 +3779,8 @@ async function classifiedV2Links(context) {
 }
 
 
-async function verifySignedClassification({ context, participant, day, pin, classificationCatalog, attempt }) {
+async function verifySignedClassification({ context, participant, day, pin, classificationCatalog, attempt,
+  checkJournal = assertFreshJournal }) {
   const range = { fromDay: day, throughDay: day };
   const read = () => evidence(context, participant, range);
   const counts = () => usageCounts(context, participant, day, day);
@@ -3423,7 +3795,7 @@ async function verifySignedClassification({ context, participant, day, pin, clas
   const active = await pin(5);
   assert.equal(active.effectiveVersion, 5);
   assert.equal(classificationCatalog.catalogedCodexModelIds().has(CATALOG_E2E_MODEL), true);
-  const beforeActivation = await assertFreshJournal(context, participant);
+  const beforeActivation = await checkJournal(context, participant);
   await attempt("bound");
   const stored = await classifiedV2Links(context);
   assert.equal(stored.length, 1, "one correction is stored");
@@ -3533,3 +3905,557 @@ test("signed catalog activation admits owner recovery of a v1.1 to v1.2 classifi
     } });
   }));
 });
+
+scopedOwnerTest("signed catalog activation admits scoped owner reconciliation and keeps the disputed day",
+  (context, participant, checkJournal) => withSignedClassificationCatalog(context, async catalog => {
+    const principal = await seedDevice(context, participant, "signed");
+    const old = usageAt(DAY_ONE, 1, { ...KNOWN, sessionUuid: OTHER_SESSION });
+    const first = await stage(context, principal, DAY_ONE, "usage", old);
+    await context.domain.activate(principal, await prepared(context, principal, [first]));
+    const original = usageAt(DAY_TWO, 0);
+    const second = await stage(context, principal, DAY_TWO, "usage", original);
+    await context.domain.activate(principal, await prepared(context, principal, [first, second]));
+    const initialOwner = await checkJournal(context, participant);
+    assert.equal(initialOwner.authority_epoch, "2", "both accepted heads precede the correction");
+    const earlier = () => evidence(context, participant, { fromDay: DAY_ONE, throughDay: DAY_ONE });
+    const { watermark: initialWatermark, ...held } = await earlier();
+    const { telemetryV12AnalyticalProjection } = await vite.ssrLoadModule("/src/telemetry-v12-compatibility.ts");
+    assert.equal(only(held.usage, DAY_ONE).recordJson, telemetryV12AnalyticalProjection("usage", old));
+    assert.equal(held.fingerprints.size, 1);
+    let ownerWatermark = initialWatermark;
+    await stage(context, principal, DAY_ONE, "usage", { ...old, eventId: rekeyedId("signed-held") });
+    const corrected = { ...original, provider: "openai_codex", modelId: CATALOG_E2E_MODEL };
+    const repaired = await stage(context, principal, DAY_TWO, "usage", corrected);
+    const raw = await immutableOriginals(context, [first, second, repaired]);
+    const phases = [];
+    const recover = await historyRunner(context, catalog.binding, event => phases.push(event.refusalPhase));
+    await verifySignedClassification({ context, participant, day: DAY_TWO, ...catalog, checkJournal, async attempt(state) {
+      const result = await recover(DAY_TWO);
+      if (state === "unbound") {
+        assert.equal(result.outcomes.refused, 1);
+        assert.equal(result.refusals.TELEMETRY_MANIFEST_CONFLICT, 1);
+        assert.deepEqual(phases.splice(0), ["classification"]);
+        assert.deepEqual(await checkJournal(context, participant), initialOwner);
+      } else if (state === "bound") {
+        assert.equal(result.outcomes.activated, 1);
+        assert.equal(result.daysDeferred, 1);
+        assert.equal(result.daysAdvanced, 1);
+      } else {
+        assert.equal(result.outcomes.already_active, 1);
+        assert.equal(result.daysAdvanced, 0);
+      }
+      const { watermark, ...dayEvidence } = await earlier();
+      assert.deepEqual(dayEvidence, held, "the disputed day stays unchanged");
+      // The watermark covers this owner across all days. Only the successful
+      // correction of day two advances it, exactly once.
+      if (state === "bound") {
+        assert.notEqual(watermark, initialWatermark);
+        ownerWatermark = watermark;
+      } else {
+        assert.equal(watermark, ownerWatermark);
+      }
+    } });
+    // Re-pin before probing a changed ID so catalog rejection cannot mask
+    // a regression in the accepted-day closure.
+    assert.equal((await catalog.pin(5)).effectiveVersion, 5);
+    await stage(context, principal, DAY_TWO, "usage", { ...corrected, eventId: rekeyedId("signed-in-range") });
+    const accepted = await snapshot(context);
+    const changedId = await recover(DAY_TWO);
+    assert.deepEqual(changedId.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
+    assert.equal(changedId.daysAdvanced, 0);
+    assert.equal(phases.at(-1), "closure");
+    const after = await snapshot(context);
+    for (const key of SNAPSHOT_TABLES.filter(key => key !== "telemetry_v12_domain_predecessors")) {
+      assert.deepEqual(after[key], accepted[key], key);
+    }
+    assert.deepEqual(await immutableOriginals(context, [first, second, repaired]), raw);
+    assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_TWO), { [DAY_ONE]: 1, [DAY_TWO]: 1 });
+    const owner = await checkJournal(context, participant);
+    assert.equal(BigInt(owner.revision), BigInt(initialOwner.revision) + 1n);
+  }));
+
+// Local only. The operator invokes the fixed existing reconciliation method.
+// Neither preview nor apply exercises any new client negotiation.
+scopedOwnerTest("handoff: an accepted prefix cannot skip a pending interior date",
+  async (context, participant, checkJournal) => {
+    const principal = await seedDevice(context, participant, "pg-gap");
+    const recover = await historyRunner(context);
+    const oldRecord = usageAt(DAY_ONE, 0, KNOWN);
+    const old = await stage(context, principal, DAY_ONE, "usage", oldRecord);
+    await context.domain.activate(principal, await prepared(context, principal, [old]));
+    const initial = await journalOwnerHead(context, participant);
+    await appendSyntheticJournal(context, { ownerDigest: initial.owner_digest }, "source-updated");
+    const before = await checkJournal(context, participant);
+    const disputed = await stage(context, principal, DAY_ONE, "usage",
+      { ...oldRecord, eventId: rekeyedId("pg-gap") });
+    const third = await stage(context, principal, DAY_THREE, "usage", usageAt(DAY_THREE, 0, KNOWN));
+    const noBridge = async () => {
+      const pinned = await snapshot(context);
+      for (const dry of [true, false]) {
+        const result = await recover(DAY_THREE, dry);
+        assert.deepEqual(result.refusals, { TELEMETRY_MANIFEST_INCOMPLETE: 1 });
+        assert.equal(result.daysAdvanced, 0);
+        assert.deepEqual(await snapshot(context), pinned);
+      }
+    };
+    await noBridge();
+    // Having a ready replacement in the gap is not the same as having
+    // an accepted reference there. It must pass the new scope's proof.
+    const second = await stage(context, principal, DAY_TWO, "usage", usageAt(DAY_TWO, 0, KNOWN));
+    await noBridge();
+    await refused(context, principal, await prepared(context, principal, [disputed, second, third]), "closure");
+    const original = await immutableOriginals(context, [old, disputed, second, third]);
+    const baseline = await snapshot(context);
+    const preview = await recover(DAY_TWO, true);
+    assert.deepEqual([preview.outcomes.eligible, preview.daysCovered, preview.daysDeferred], [1, 2, 1]);
+    assert.deepEqual(await snapshot(context), baseline);
+    const start = await journalCount(context);
+    const applied = await recover(DAY_TWO);
+    assert.deepEqual([applied.outcomes.activated, applied.daysAdvanced, applied.daysDeferred], [1, 2, 1]);
+    assert.equal(await journalCount(context), start + 1);
+    assert.equal(BigInt((await checkJournal(context, participant)).revision), BigInt(before.revision) + 1n);
+    assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_THREE),
+      { [DAY_ONE]: 1, [DAY_TWO]: 1, [DAY_THREE]: 1 });
+    const after = await snapshot(context);
+    assert.equal((await recover(DAY_TWO)).outcomes.already_active, 1);
+    assert.deepEqual(await snapshot(context), after);
+    // Only the exact accepted three-day vector can be called unchanged.
+    const exact = await prepared(context, principal, [old, second, third]);
+    const pinned = await snapshot(context);
+    const replay = await context.domain.activate(principal, exact);
+    assert.equal(replay.unchanged, true);
+    assert.equal(replay.requestedManifestDigest, exact.manifestDigest);
+    assert.deepEqual(await snapshot(context), pinned);
+    await refused(context, principal, await prepared(context, principal, [disputed, second, third]), "closure");
+    assert.deepEqual(await immutableOriginals(context, [old, disputed, second, third]), original);
+    assert.equal(await journalCount(context), start + 1);
+    assert.deepEqual(await links(context), []);
+  });
+
+scopedOwnerTest("handoff: one equal-quantity twin does not authorize a replacement or a full receipt",
+  async (context, participant, checkJournal) => {
+    const [old, next] = scaleDays(2, new Date(Date.now() - DAY_MS).toISOString().slice(0, 10));
+    const principal = await seedDevice(context, participant, "pg-single", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+    const retained = v11At(old, 0, KNOWN);
+    const original = await stageScaleV11Day(modules, pool, context.schema, options, principal, old, [retained]);
+    // v1.1 includes the current UTC day in the predecessor. Supply its real
+    // baseline and then ask v1.2 to append a second, distinguishable record.
+    const anchor = v11At(next, 0, KNOWN);
+    const current = await stageScaleV11Day(modules, pool, context.schema, options, principal, next, [anchor]);
+    await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), [original, current]));
+    const initial = await journalOwnerHead(context, participant);
+    await appendSyntheticJournal(context, { ownerDigest: initial.owner_digest }, "source-updated");
+    await enableV12(context, principal);
+    const before = await checkJournal(context, participant);
+    const recover = await historyRunner(context);
+    const modified = asV12(retained, { eventId: rekeyedId("pg-single") });
+    assert.deepEqual({ ...modified, eventId: retained.eventId }, asV12(retained));
+    const disputed = await stage(context, principal, old, "usage", modified);
+    const newer = await stage(context, principal, next, "usage", [asV12(anchor), asV12(v11At(next, 1, KNOWN))]);
+    const range = { fromDay: old, throughDay: next };
+    const accepted = (await evidence(context, participant, range)).usage.get(old);
+    assert.equal(accepted.length, 1);
+    const count = await journalCount(context);
+    await refused(context, principal, await prepared(context, principal, [disputed, newer]), "rekey");
+    // A subset sent via the ordinary legacy activation endpoint is invalid.
+    await refused(context, principal, await prepared(context, principal, [newer]), "state");
+    assert.equal(await head(context, principal), undefined);
+    assert.equal(await journalCount(context), count);
+    const prior = await snapshot(context);
+    const preview = await recover(next, true);
+    assert.deepEqual([preview.outcomes.eligible, preview.daysCovered, preview.daysDeferred], [1, 1, 1]);
+    assert.deepEqual(await snapshot(context), prior);
+    const applied = await recover(next);
+    assert.deepEqual([applied.outcomes.activated, applied.daysAdvanced, applied.daysDeferred], [1, 1, 1]);
+    assert.deepEqual((await evidence(context, participant, range)).usage.get(old), accepted);
+    assert.deepEqual(await usageCounts(context, participant, old, next), { [old]: 1, [next]: 2 });
+    assert.equal(BigInt((await checkJournal(context, participant)).revision), BigInt(before.revision) + 1n);
+    const atRest = await snapshot(context);
+    assert.equal((await recover(next)).outcomes.already_active, 1);
+    assert.deepEqual(await snapshot(context), atRest);
+    await refused(context, principal, await prepared(context, principal, [disputed, newer]), "rekey");
+    await refused(context, principal, await prepared(context, principal, [newer]), "state");
+    assert.deepEqual(await links(context), []);
+    assert.equal(await journalCount(context), count + 1);
+  });
+
+// Client and storage both bind the *entire* staged vector before a scoped
+// predecessor can be issued. A server refusal is the only boundary source.
+async function syncProposal(context, principal, days) {
+  const before = await context.domain.createPredecessor(principal);
+  const local = domainManifest(before, days);
+  const request = { schemaVersion: "telemetry-sync-plan-request-v1.2",
+    previousGenerationId: before.previousGenerationId, legacyFingerprint: before.legacyFingerprint,
+    fromDay: local.fromDay, throughDay: local.throughDay, daysDigest: sha256Hex(canonicalTelemetryV12Json(local.days)) };
+  const plan = await context.domain.createSyncPlan(principal, request);
+  assert.equal(plan.schemaVersion, "telemetry-sync-plan-v1.2");
+  assert.equal(plan.daysDigest, request.daysDigest);
+  const selected = plan.state === "held" ? null : domainManifest(plan.predecessor,
+    plan.state === "scoped" ? [...plan.retainedDays, ...local.days.filter(d => d.day > plan.heldThroughDay)] : local.days);
+  return { before, local, plan, request, selected };
+}
+
+async function syncHold(context, principal) {
+  return (await pool.query(`SELECT to_char(held_through_day,'YYYY-MM-DD') AS day, refused_manifest_digest AS digest
+    FROM ${context.table("telemetry_v12_activation_holds")} WHERE participant_id=$1 AND device_id=$2`,
+  [principal.participantId, principal.deviceId])).rows;
+}
+
+async function syncV11Baseline(context, participant, count) {
+  const days = scaleDays(count, new Date(Date.now() - (count - 1) * DAY_MS).toISOString().slice(0, 10));
+  const principal = await seedDevice(context, participant, "negotiated", { v12: false });
+  const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+  await initializeScaleV11(modules, pool, context.schema, options);
+  await grantScaleV11(modules, pool, participant, principal, options);
+  const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+  const baseline = [];
+  for (const day of days) baseline.push(await stageScaleV11Day(modules, pool, context.schema, options,
+    principal, day, [v11At(day, 0, KNOWN)]));
+  await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), baseline));
+  const initial = await journalOwnerHead(context, participant);
+  await appendSyntheticJournal(context, { ownerDigest: initial.owner_digest }, "source-updated");
+  await enableV12(context, principal);
+  const stageDay = (day, { rekey = false, records = 1, suffix = "" } = {}) => stage(context, principal, day, "usage",
+    Array.from({ length: records }, (_, i) => asV12(v11At(day, i, KNOWN),
+      i === 0 && rekey ? { eventId: rekeyedId("negotiated-" + day + suffix) } : {})));
+  return { principal, days, stageDay };
+}
+
+scopedOwnerTest("device plan holds a refused prefix, admits a clean append, recovers a lost receipt and rechecks authority",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [old, next], stageDay } = await syncV11Baseline(context, participant, 2);
+    const accepted = await checkJournal(context, participant);
+    const disputed = await stageDay(old, { rekey: true });
+    const newer = await stageDay(next, { records: 2 });
+    const vector = [disputed, newer];
+    const original = await immutableOriginals(context, vector);
+    const priorCount = await journalCount(context);
+    const first = await syncProposal(context, principal, vector);
+    assert.equal(first.plan.state, "full");
+    assert.deepEqual(first.selected.days, first.local.days);
+    const before = await snapshot(context);
+    await assert.rejects(context.domain.activate(principal, first.selected), error =>
+      error.status === 409 && error.code === CONFLICT.code && error.responseHeaders["x-tibotattle-sync-hold"] === "rekey");
+    assert.deepEqual(await snapshot(context), before, "no links, head, predecessor consumption or journal changes");
+    assert.deepEqual(await syncHold(context, principal), [{ day: old, digest: first.selected.manifestDigest }]);
+    const retry = await syncProposal(context, principal, vector);
+    assert.equal(retry.plan.state, "scoped");
+    assert.equal(retry.plan.heldThroughDay, old);
+    assert.deepEqual(retry.plan.retainedDays, []);
+    assert.deepEqual(retry.selected.days, first.local.days.slice(1));
+    assert.notEqual(retry.selected.manifestDigest, first.selected.manifestDigest);
+    assert.notEqual(retry.plan.predecessor.legacyFingerprint, retry.before.legacyFingerprint);
+    for (const mutation of [{ daysDigest: "0".repeat(64) }, { fromDay: next }, { throughDay: old },
+      { previousGenerationId: randomUUID() }, { legacyFingerprint: "0".repeat(64) }]) {
+      await assert.rejects(context.domain.createSyncPlan(principal, { ...retry.request, ...mutation }), CONFLICT);
+    }
+    for (const mutation of [{ reconcileFromDay: next }, { deviceId: principal.deviceId }, { schemaVersion: "other" },
+      { legacyFingerprint: true }, { fromDay: "2025-02-29" }, { daysDigest: [] }]) {
+      await assert.rejects(context.domain.createSyncPlan(principal, { ...retry.request, ...mutation }),
+        { status: 400, code: "BODY_INVALID" });
+    }
+    await refused(context, principal, domainManifest(retry.plan.predecessor, vector), "state");
+    await refused(context, principal, domainManifest(retry.before, [newer]), "state");
+    const active = await context.domain.activate(principal, retry.selected);
+    assert.deepEqual(active, { schemaVersion: "telemetry-domain-activation-v1.2", generationId: active.generationId,
+      manifestDigest: retry.selected.manifestDigest, fromDay: next, throughDay: next, replay: false });
+    assert.equal(await journalCount(context), priorCount + 1);
+    assert.equal(BigInt((await checkJournal(context, participant)).revision), BigInt(accepted.revision) + 1n);
+    assert.deepEqual(await usageCounts(context, participant, old, next), { [old]: 1, [next]: 2 });
+    assert.deepEqual(await immutableOriginals(context, vector), original);
+    assert.deepEqual(await context.domain.activate(principal, retry.selected), { ...active, replay: true });
+    const lost = await syncProposal(context, principal, vector);
+    assert.equal(lost.plan.state, "scoped");
+    const pinned = await snapshot(context);
+    const replay = await context.domain.activate(principal, lost.selected);
+    assert.deepEqual(replay, { ...active, replay: true, unchanged: true, requestedManifestDigest: lost.selected.manifestDigest });
+    assert.deepEqual(await snapshot(context), pinned);
+    const appended = await stageDay(next, { records: 3 });
+    await refused(context, principal, lost.selected, "state");
+    const patch = await syncProposal(context, principal, [disputed, appended]);
+    const second = await context.domain.activate(principal, patch.selected);
+    assert.notEqual(second.generationId, active.generationId);
+    assert.equal(await journalCount(context), priorCount + 2);
+    assert.deepEqual(await usageCounts(context, participant, old, next), { [old]: 1, [next]: 3 });
+    const same = await syncProposal(context, principal, [disputed, appended]);
+    await pool.query(`UPDATE ${context.table("device_credentials")} SET state='revoked',revoked_at=now() WHERE id=$1`,
+      [principal.deviceId]);
+    for (const attempt of [
+      () => context.domain.createSyncPlan(principal, same.request),
+      () => context.domain.activate(principal, same.selected),
+      () => context.domain.activate(principal, patch.selected),
+    ]) await assert.rejects(attempt(), { status: 401, code: "DEVICE_AUTH_INVALID" });
+  });
+
+scopedOwnerTest("device plan selects the latest refused day and never turns a newly disputed day into an acknowledgement",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [first, middle, last], stageDay } = await syncV11Baseline(context, participant, 3);
+    await checkJournal(context, participant);
+    const a = await stageDay(first, { rekey: true });
+    const b = await stageDay(middle, { rekey: true });
+    const before = await journalCount(context);
+    const full = await syncProposal(context, principal, [a, b]);
+    await refused(context, principal, full.selected, "rekey");
+    const held = await syncProposal(context, principal, [a, b]);
+    assert.deepEqual(held.plan, { state: "held", schemaVersion: "telemetry-sync-plan-v1.2",
+      heldThroughDay: middle, daysDigest: held.request.daysDigest });
+    const c = await stageDay(last, { rekey: true });
+    const retry = await syncProposal(context, principal, [a, b, c]);
+    assert.equal(retry.plan.state, "scoped");
+    assert.equal(retry.selected.fromDay, last);
+    await refused(context, principal, retry.selected, "rekey");
+    assert.deepEqual(await syncHold(context, principal), [{ day: last, digest: retry.selected.manifestDigest }]);
+    const blocked = await syncProposal(context, principal, [a, b, c]);
+    assert.equal(blocked.plan.state, "held");
+    assert.equal(await journalCount(context), before);
+    assert.equal(await head(context, principal), undefined);
+    assert.deepEqual(await usageCounts(context, participant, first, last), { [first]: 1, [middle]: 1, [last]: 1 });
+  });
+
+scopedOwnerTest("device plan retains the exact accepted prefix and invalidates stale positive and negative evidence",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [prior, today], stageDay } = await syncV11Baseline(context, participant, 2);
+    await checkJournal(context, participant);
+    const accepted = await stageDay(prior, { records: 2 });
+    const base = await context.domain.activate(principal, await prepared(context, principal, [accepted]));
+    const before = await journalCount(context);
+    const disputed = await stageDay(prior, { rekey: true });
+    const upcoming = await stageDay(today, { records: 2 });
+    const full = await syncProposal(context, principal, [disputed, upcoming]);
+    await refused(context, principal, full.selected, "rekey");
+    const pending = await syncProposal(context, principal, [disputed, upcoming]);
+    const dayRef = ({ day, manifestId, manifestDigest }) => ({ day, manifestId, manifestDigest });
+    assert.deepEqual(pending.plan.retainedDays, [dayRef(accepted)]);
+    assert.deepEqual(pending.selected.days, [dayRef(accepted), dayRef(upcoming)]);
+    assert.equal(pending.plan.predecessor.previousGenerationId, base.generationId);
+    const updated = await stageDay(prior, { rekey: true, suffix: "-updated" });
+    await refused(context, principal, pending.selected, "state");
+    await assert.rejects(context.domain.createSyncPlan(principal, pending.request), CONFLICT);
+    const recheck = await syncProposal(context, principal, [updated, upcoming]);
+    assert.equal(recheck.plan.state, "full", "changed refused evidence needs a fresh full proof");
+    await refused(context, principal, recheck.selected, "rekey");
+    const refreshed = await syncProposal(context, principal, [updated, upcoming]);
+    assert.equal(refreshed.plan.state, "scoped");
+    assert.notEqual(refreshed.selected.manifestDigest, pending.selected.manifestDigest);
+    await refused(context, principal, domainManifest(refreshed.plan.predecessor, [updated, upcoming]), "state");
+    const active = await context.domain.activate(principal, refreshed.selected);
+    assert.deepEqual(await usageCounts(context, participant, prior, today), { [prior]: 2, [today]: 2 });
+    assert.equal(await journalCount(context), before + 1);
+    const latest = await syncProposal(context, principal, [updated, upcoming]);
+    assert.equal(latest.plan.predecessor.previousGenerationId, active.generationId);
+    assert.equal((await context.domain.activate(principal, latest.selected)).unchanged, true);
+    // An independently proven complete repair can retire the advisory hold.
+    const resolved = await stageDay(prior, { records: 3 });
+    const repaired = await syncProposal(context, principal, [resolved, upcoming]);
+    assert.equal(repaired.plan.state, "full");
+    const result = await context.domain.activate(principal, repaired.selected);
+    assert.equal(result.replay, false);
+    assert.deepEqual(await syncHold(context, principal), []);
+    assert.equal((await syncProposal(context, principal, [resolved, upcoming])).plan.state, "full");
+    assert.deepEqual(await usageCounts(context, participant, prior, today), { [prior]: 3, [today]: 2 });
+    assert.equal(await journalCount(context), before + 2);
+  });
+
+test("READY admission waits for the participant's selection and commit lock", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => withSchema(async context => {
+  const participant = await seedParticipant(context, "admission-lock");
+  const principal = await seedDevice(context, participant, "admission-lock");
+  const holder = await pool.connect();
+  let admission;
+  try {
+    await holder.query("BEGIN");
+    await holder.query(`SELECT 1 FROM ${context.table("community_analytical_input_versions")}
+      WHERE participant_id=$1 FOR UPDATE`, [participant.participantId]);
+    admission = stage(context, principal, DAY_ONE, "usage", usageAt(DAY_ONE, 0));
+    // Keep the rejection handled even if the primary assertion fails.
+    admission.catch(() => {});
+    let blocked = false;
+    for (let i = 0; i < 150 && !blocked; i++) {
+      // PostgreSQL caches the stats snapshot for this transaction. Refresh
+      // it so a waiter that arrived after the first probe is visible.
+      await holder.query("SELECT pg_stat_clear_snapshot()");
+      const result = await holder.query(`SELECT 1 FROM pg_stat_activity a
+        WHERE pg_backend_pid() = ANY(pg_blocking_pids(a.pid))
+          AND a.query LIKE '%community_analytical_input_versions%' AND a.query LIKE '%FOR SHARE%'`);
+      blocked = result.rows.length > 0;
+      if (!blocked) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(blocked, true);
+    assert.equal((await holder.query(`SELECT 1 FROM ${context.table("telemetry_v12_day_manifests")}
+      WHERE participant_id=$1`, [participant.participantId])).rows.length, 0);
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+    if (admission) await admission;
+  }
+  const ready = await admission;
+  const actual = await context.domain.activate(principal, await prepared(context, principal, [ready]));
+  assert.equal(actual.replay, false);
+}));
+
+test("complete device sync cannot retract an append that the first READY baseline never contained", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => withSchema(async context => {
+  const participant = await seedParticipant(context, "admitted-append");
+  const principal = await seedDevice(context, participant, "admitted-append");
+  const a = usageAt(DAY_ONE, 0, KNOWN), b = usageAt(DAY_ONE, 1, KNOWN);
+  await stage(context, principal, DAY_ONE, "usage", a);
+  const full = await stage(context, principal, DAY_ONE, "usage", [a, b]);
+  await context.domain.activate(principal, await prepared(context, principal, [full]));
+  const after = await journalCount(context);
+  const lost = await stage(context, principal, DAY_ONE, "usage", a, { parserVersion: "synthetic-later-parser" });
+  const request = await syncProposal(context, principal, [lost]);
+  assert.equal(request.plan.state, "full");
+  await refused(context, principal, request.selected, "closure");
+  assert.equal(await journalCount(context), after);
+  assert.deepEqual(await syncHold(context, principal), []);
+  assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_ONE), { [DAY_ONE]: 2 });
+}));
+
+for (const mode of ["rekey", "quantity", "append"]) {
+  test(`a returning device preserves its earlier accepted append after a different device publishes: ${mode}`, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => {
+    await withSchema(async context => {
+      const participant = await seedParticipant(context, "reentry");
+      const a = await seedDevice(context, participant, "reentry-a");
+      const b = await seedDevice(context, participant, "reentry-b");
+      const day = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+      const base = usageAt(day, 0, KNOWN);
+      const appended = usageAt(day, 1, KNOWN);
+      const other = usageAt(day, 20, KNOWN);
+      const extra = usageAt(day, 2, KNOWN);
+      const aFirst = await stage(context, a, day, "usage", [base]);
+      await context.domain.activate(a, await prepared(context, a, [aFirst]));
+      const aAppend = await stage(context, a, day, "usage", [base, appended]);
+      await context.domain.activate(a, await prepared(context, a, [aAppend]));
+      const bDay = await stage(context, b, day, "usage", [other]);
+      await context.domain.activate(b, await prepared(context, b, [bDay]));
+      assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 3 });
+      const next = mode === "rekey" ? { ...appended, eventId: rekeyedId("reentry-replacement") }
+        : mode === "quantity" ? { ...appended, components: { ...appended.components, outputTextTokens: 51 } }
+        : appended;
+      const aReturn = await stage(context, a, day, "usage", mode === "append"
+        ? [base, next, extra] : [base, next]);
+      const manifest = await prepared(context, a, [aReturn]);
+      const before = await snapshot(context);
+      if (mode !== "append") {
+        await assert.rejects(context.domain.activate(a, manifest), CONFLICT,
+          "a device cannot replace an accepted occurrence after switching devices");
+        assert.deepEqual(await snapshot(context), before);
+        assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 3 });
+      } else {
+        const active = await context.domain.activate(a, manifest);
+        assert.equal(active.replay, false);
+        assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 4 });
+        const published = await snapshot(context);
+        assert.deepEqual(await context.domain.activate(a, manifest), { ...active, replay: true });
+        assert.deepEqual(await snapshot(context), published);
+      }
+    });
+  });
+}
+
+scopedOwnerTest("device plan retries a corrected fully held day without an owner operation",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [day], stageDay } = await syncV11Baseline(context, participant, 1);
+    await checkJournal(context, participant);
+    await stageDay(day);
+    const disputed = await stageDay(day, { rekey: true });
+    const proposal = await syncProposal(context, principal, [disputed]);
+    const before = await journalCount(context);
+    await refused(context, principal, proposal.selected, "rekey");
+    assert.equal((await syncProposal(context, principal, [disputed])).plan.state, "held");
+    const fixed = await stageDay(day, { records: 2 });
+    const repair = await syncProposal(context, principal, [fixed]);
+    assert.equal(repair.plan.state, "full");
+    assert.equal((await context.domain.activate(principal, repair.selected)).replay, false);
+    assert.equal((await context.domain.activate(principal, repair.selected)).replay, true);
+    assert.deepEqual(await syncHold(context, principal), []);
+    assert.deepEqual(await usageCounts(context, participant, day, day), { [day]: 2 });
+    assert.equal(await journalCount(context), before + 1);
+  });
+
+scopedOwnerTest("device plan preserves the active prefix across an unaccepted gap until a complete repair",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [first, next, today], stageDay } = await syncV11Baseline(context, participant, 3);
+    await checkJournal(context, participant);
+    const a = await stageDay(first);
+    await context.domain.activate(principal, await prepared(context, principal, [a]));
+    await stageDay(next);
+    const b = await stageDay(next, { rekey: true });
+    const c = await stageDay(today, { records: 2 });
+    const before = await journalCount(context);
+    const proposal = await syncProposal(context, principal, [a, b, c]);
+    await refused(context, principal, proposal.selected, "rekey");
+    const pending = await syncProposal(context, principal, [a, b, c]);
+    assert.deepEqual(pending.plan, { state: "held", schemaVersion: "telemetry-sync-plan-v1.2",
+      daysDigest: pending.request.daysDigest, heldThroughDay: today });
+    assert.equal(await journalCount(context), before);
+    const fixed = await stageDay(next, { records: 2 });
+    const repair = await syncProposal(context, principal, [a, fixed, c]);
+    assert.equal(repair.plan.state, "full");
+    await context.domain.activate(principal, repair.selected);
+    assert.deepEqual(await syncHold(context, principal), []);
+    assert.equal(await journalCount(context), before + 1);
+    assert.deepEqual(await usageCounts(context, participant, first, today), { [first]: 1, [next]: 2, [today]: 2 });
+  });
+
+scopedOwnerTest("device plan rechecks after another device publishes and never inherits that device's manifests",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [prior, today], stageDay } = await syncV11Baseline(context, participant, 2);
+    await checkJournal(context, participant);
+    await stageDay(prior);
+    const disputed = await stageDay(prior, { rekey: true });
+    const newer = await stageDay(today, { records: 2 });
+    const vector = [disputed, newer];
+    await refused(context, principal, (await syncProposal(context, principal, vector)).selected, "rekey");
+    const stale = await syncProposal(context, principal, vector);
+    assert.equal(stale.plan.state, "scoped");
+    const other = await seedDevice(context, participant, "intervening");
+    const otherDay = await stage(context, other, today, "usage", [usageAt(today, 20, KNOWN)]);
+    const published = await context.domain.activate(other, await prepared(context, other, [otherDay]));
+    const before = await journalCount(context);
+    await refused(context, principal, stale.selected, "state");
+    const again = await syncProposal(context, principal, vector);
+    assert.equal(again.plan.state, "full");
+    assert.equal(again.selected.predecessor.previousGenerationId, published.generationId);
+    await refused(context, principal, again.selected, "rekey");
+    assert.equal((await syncProposal(context, principal, vector)).plan.state, "held");
+    assert.equal(await journalCount(context), before);
+    const fixed = await stageDay(prior, { records: 2 });
+    const repair = await syncProposal(context, principal, [fixed, newer]);
+    assert.equal(repair.plan.state, "full");
+    await context.domain.activate(principal, repair.selected);
+    assert.deepEqual(await syncHold(context, principal), []);
+    assert.equal(await journalCount(context), before + 1);
+    assert.deepEqual(await usageCounts(context, participant, prior, today), { [prior]: 2, [today]: 3 });
+  });
+
+scopedOwnerTest("device plan keeps an unproved earliest READY replacement pending and admits only later evidence",
+  async (context, participant, checkJournal) => {
+    const { principal, days: [prior, today], stageDay } = await syncV11Baseline(context, participant, 2);
+    await checkJournal(context, participant);
+    const wrong = await stageDay(prior, { rekey: true });
+    const before = await journalCount(context);
+    await refused(context, principal, (await syncProposal(context, principal, [wrong])).selected, "rekey");
+    const originalHold = await syncHold(context, principal);
+    const alternative = await stageDay(prior, { records: 2 });
+    const recheck = await syncProposal(context, principal, [alternative]);
+    assert.equal(recheck.plan.state, "full");
+    await refused(context, principal, recheck.selected, "closure");
+    assert.deepEqual(await syncHold(context, principal), originalHold);
+    assert.equal((await syncProposal(context, principal, [alternative])).plan.state, "held");
+    const newer = await stageDay(today, { records: 2 });
+    const clean = await syncProposal(context, principal, [alternative, newer]);
+    assert.equal(clean.plan.state, "scoped");
+    assert.equal(clean.selected.fromDay, today);
+    await context.domain.activate(principal, clean.selected);
+    assert.deepEqual(await usageCounts(context, participant, prior, today), { [prior]: 1, [today]: 2 });
+    assert.equal(await journalCount(context), before + 1);
+  });

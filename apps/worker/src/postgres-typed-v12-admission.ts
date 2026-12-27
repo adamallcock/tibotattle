@@ -362,6 +362,18 @@ export async function assertPostgresTypedV12WriteAllowed(
   await assertWriteAllowed(client, schemaName(options), principal, currentTime(nowEpoch));
 }
 
+/** Serialize READY transitions with domain selection. A new READY version
+ * does not bump the analytical revision. Sharing the same lock as stateRow
+ * prevents a concurrent registration or final chunk from changing the
+ * evidence between its activation recheck and the domain commit. */
+async function lockManifestAdmission(client: PostgresClient, schema: string, participantId: string): Promise<void> {
+  const locked = await client.query(
+    `SELECT 1 FROM ${table(schema, "community_analytical_input_versions")}
+       WHERE participant_id=$1 FOR SHARE`, [participantId],
+  );
+  if (locked.rows.length !== 1) throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
+}
+
 /** Fail closed unless the forward-only normalized runtime matches the codec. */
 export async function initializePostgresTypedV12Admission(
   pool: PostgresPool,
@@ -414,6 +426,7 @@ export async function registerPostgresTypedV12DayManifest(
       // authority and before any manifest row is read or written; a replay of
       // a manifest stored before the bound is refused the same way.
       assertDayAdmissible(manifest.day, now);
+      await lockManifestAdmission(client, schema, principal.participantId);
       async function registeredCandidate(row: ManifestRow): Promise<PostgresTypedV12DayCandidate> {
         if (row.manifest_json !== canonical || row.parser_version !== manifest.parserVersion
             || integer(row.expected_chunk_count, 0, MAX_TELEMETRY_V12_DAY_CHUNKS) !== manifest.chunks.length) {
@@ -947,6 +960,7 @@ export async function persistPostgresTypedV12StagedChunk(
       // The future-day bound; the origin's handler applies it before the
       // object write too, so this guards every other caller.
       assertDayAdmissible(day, now);
+      await lockManifestAdmission(client, schema, principal.participantId);
       const manifestResult = await client.query<ManifestRow>(
         `SELECT id, chunk_day, manifest_digest, expected_chunk_count, parser_version, state, manifest_json, ready_at
            FROM ${table(schema, "telemetry_v12_day_manifests")}

@@ -15,11 +15,18 @@ import { sha256Hex } from "./crypto";
 import { ApiError } from "./errors";
 import { assertPostgresCollectionControl } from "./postgres-collection-controls";
 import {
+  currentDeviceDays, readV12OwnerPlan, sameDayReference, type HistorySelection, type OwnerPlan,
+} from "./postgres-v12-owner-plan";
+import {
+  clearCoveredRekey, parseSyncPlanRequest, recheckExistingHold, rememberRekey, selectSyncPlan, syncPlanReceipt,
+  type SyncPlanRequest, type SyncPlanResponse, type SyncSelection,
+} from "./postgres-v12-sync-plan";
+import { V12_HISTORY_RECONCILIATION_METHOD } from "./v12-domain-recovery";
+import {
   createPostgresSchemaConfig,
   PostgresStorageError,
   quotePostgresIdentifier,
   withPostgresMutation,
-  withPostgresRead,
   type PostgresClient,
   type PostgresPool,
   type PostgresQueryResult,
@@ -72,14 +79,6 @@ interface ReadyManifestRow {
   manifest_digest: string;
 }
 
-interface ReadyManifestPairRow {
-  chunk_day: string;
-  earliest_id: string;
-  earliest_digest: string;
-  latest_id: string;
-  latest_digest: string;
-}
-
 interface ActiveDomainRow {
   id: string;
   manifest_digest: string;
@@ -109,6 +108,9 @@ type DomainDayReference = TelemetryV12DomainDayReference;
 export interface TelemetryV12OwnerRecoveryPredecessor {
   readonly predecessor: TelemetryV12DomainPredecessor;
   readonly candidateDays: readonly DomainDayReference[];
+  readonly daysCovered: number;
+  readonly daysDeferred: number;
+  readonly changes: number;
 }
 
 function table(schema: string, name: string): string {
@@ -121,6 +123,29 @@ function revision(value: string | number): number {
     throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
   }
   return parsed;
+}
+
+// Public tokens keep the shipped fingerprint. A private recovery token is
+// usable only for the locked head, explicit UTC boundary and exact plan it
+// captured. A new READY version does not always change the input revision.
+function predecessorFingerprint(principal: PostgresTypedV12Principal, state: StateRow,
+  history?: HistorySelection, plan?: OwnerPlan, selection?: SyncSelection): Promise<string> {
+  if (history && (!plan || history.generationId !== state.generation_id)) throw conflict("state");
+  return sha256Hex(canonicalJson({
+    method: DOMAIN_METHOD_VERSION,
+    participantId: principal.participantId,
+    inputRevision: revision(state.input_revision),
+    previousGenerationId: state.generation_id,
+    previousManifestDigest: state.manifest_digest,
+    ...(history && plan ? { recovery: {
+      version: selection ? "v12-participant-after-rekey-1" : V12_HISTORY_RECONCILIATION_METHOD,
+      deviceId: principal.deviceId,
+      ...(selection ? { refused: selection.refusedManifestDigest, held: selection.heldThroughDay,
+        accepted: plan.acceptedDays, latest: plan.latestDays } : {}),
+      fromDay: history.reconcileFromDay, candidate: plan.candidateDays,
+      earliest: plan.earliestDays, deferred: plan.deferredDays,
+    } } : {}),
+  }));
 }
 
 function utcDay(value: string): boolean {
@@ -275,6 +300,42 @@ async function assertSameDaySuccessorClosure(
   if (missing.rows.length !== 0) throw conflict("closure");
 }
 
+/** An owner has one current head across devices. Analytics also reads older
+ * accepted generations. Check distinct prior references on the server so a
+ * returning device cannot drop, re-key or alter an intervening append. An
+ * unchanged manifest proves itself. Never expand record payloads into JS. */
+async function assertRetainedDeviceClosure(
+  client: PostgresClient, schema: string, principal: PostgresTypedV12Principal,
+  daysJson: string, activationDigest: string, onFailureStage: (stage: TelemetryActivationFailureStage) => void,
+): Promise<void> {
+  const missing = await queryWithFailureStage<Record<string, never>>(client, "same_day_occurrence", onFailureStage,
+    `WITH proposed AS MATERIALIZED (
+       SELECT day, "manifestId" AS manifest_id
+         FROM jsonb_to_recordset($3::jsonb) AS day_ref(day date, "manifestId" text)
+     ), retained AS MATERIALIZED (
+       SELECT DISTINCT day.observed_day, day.manifest_id
+         FROM ${table(schema, "telemetry_v12_domains")} generation
+         JOIN ${table(schema, "telemetry_v12_domain_days")} day ON day.generation_id=generation.id
+        WHERE generation.participant_id=$1 AND generation.device_id=$2
+     )
+     SELECT 1 FROM retained
+       LEFT JOIN proposed ON proposed.day=retained.observed_day
+      WHERE proposed.manifest_id IS NULL OR (
+         proposed.manifest_id <> retained.manifest_id AND EXISTS (
+           SELECT 1 FROM ${table(schema, "telemetry_v12_typed_records")} old_record
+            WHERE old_record.manifest_id=retained.manifest_id AND NOT EXISTS (
+              SELECT 1 FROM ${table(schema, "telemetry_v12_typed_records")} new_record
+               WHERE new_record.manifest_id=proposed.manifest_id
+                 AND new_record.stream=old_record.stream AND new_record.occurrence_id=old_record.occurrence_id
+                 AND (new_record.canonical_digest=old_record.canonical_digest
+                   OR ${postgresClassificationLinkPredicate(schema,"old_record.id","new_record.id",12,12,"$4::text")})
+            )
+         )
+       ) LIMIT 1`,
+    [principal.participantId, principal.deviceId, daysJson, activationDigest]);
+  if (missing.rows.length) throw conflict("closure");
+}
+
 async function stateRow(client: PostgresClient, schema: string, participantId: string): Promise<StateRow> {
   // Acquire the participant's serialization row before reading the head. A
   // joined SELECT ... FOR UPDATE can wait on v while retaining the statement's
@@ -314,20 +375,27 @@ async function stateRow(client: PostgresClient, schema: string, participantId: s
   };
 }
 
-async function activeDomainByDigest(
+/** Both a lost response and a concurrent commit require the same locked
+ * readback. A matching old digest cannot vouch for a new input revision. */
+async function replayCurrentDomain(
   client: PostgresClient,
   schema: string,
   principal: PostgresTypedV12Principal,
-  digest: string,
+  state: StateRow,
+  manifest: ReturnType<typeof parseTelemetryV12DomainManifest>,
 ): Promise<ActiveDomainRow | null> {
+  if (state.generation_id === null || state.manifest_digest !== manifest.manifestDigest) return null;
   const result = await client.query<ActiveDomainRow>(
     `SELECT d.id, d.manifest_digest,
             to_char(d.from_day, 'YYYY-MM-DD') AS from_day,
             to_char(d.through_day, 'YYYY-MM-DD') AS through_day
        FROM ${table(schema, "telemetry_v12_domain_heads")} h
-       JOIN ${table(schema, "telemetry_v12_domains")} d ON d.id = h.generation_id
-      WHERE h.participant_id = $1 AND d.device_id = $2 AND d.manifest_digest = $3`,
-    [principal.participantId, principal.deviceId, digest],
+       JOIN ${table(schema, "telemetry_v12_domains")} d ON d.id = h.generation_id AND d.participant_id=h.participant_id
+      WHERE h.participant_id=$1 AND d.device_id=$2 AND d.manifest_digest=$3
+        AND d.id=$4 AND d.input_revision=$5 AND d.from_day=$6::date AND d.through_day=$7::date
+        AND d.days_json=$8 FOR SHARE OF h, d`,
+    [principal.participantId, principal.deviceId, manifest.manifestDigest, state.generation_id,
+      revision(state.input_revision), manifest.fromDay, manifest.throughDay, canonicalTelemetryV12Json(manifest.days)],
   );
   return result.rows[0] ?? null;
 }
@@ -356,9 +424,15 @@ export function createPostgresTypedV12Domain(
     principal: PostgresTypedV12Principal,
     nowEpoch?: number,
   ): Promise<TelemetryV12DomainPredecessor>;
+  createSyncPlan(
+    principal: PostgresTypedV12Principal,
+    request: unknown,
+    nowEpoch?: number,
+  ): Promise<SyncPlanResponse>;
   createOwnerRecoveryPredecessor(
     principal: PostgresTypedV12Principal,
     nowEpoch?: number,
+    history?: HistorySelection,
   ): Promise<TelemetryV12OwnerRecoveryPredecessor>;
   activate(
     principal: PostgresTypedV12Principal,
@@ -369,6 +443,7 @@ export function createPostgresTypedV12Domain(
     principal: PostgresTypedV12Principal,
     value: unknown,
     nowEpoch?: number,
+    history?: HistorySelection,
   ): Promise<TelemetryV12DomainActivation>;
 } {
   const config = createPostgresSchemaConfig(options.schema ?? {});
@@ -380,7 +455,9 @@ export function createPostgresTypedV12Domain(
     principal: PostgresTypedV12Principal,
     nowEpoch: number,
     ownerRecovery: boolean,
-  ): Promise<TelemetryV12DomainPredecessor | TelemetryV12OwnerRecoveryPredecessor> => {
+    history?: HistorySelection,
+    request?: SyncPlanRequest,
+  ): Promise<TelemetryV12DomainPredecessor | TelemetryV12OwnerRecoveryPredecessor | SyncPlanResponse> => {
       const now = iso(nowEpoch);
       const expiresAt = iso(nowEpoch + PREDECESSOR_TTL_MS);
       return withPostgresMutation(pool, async (client) => {
@@ -389,7 +466,20 @@ export function createPostgresTypedV12Domain(
         }
         await assertPostgresTypedV12WriteAllowed(client, principal, nowEpoch, authorityOptions);
         const state = await stateRow(client, schema, principal.participantId);
-        if (ownerRecovery && state.generation_id !== null) throw conflict("state");
+        if (ownerRecovery && state.generation_id !== (history?.generationId ?? null)) throw conflict("state");
+        // Only the authenticated device may request a plan. A request can
+        // neither specify a boundary nor select the owner maintenance path.
+        let selection: SyncSelection | undefined;
+        if (request) {
+          if (request.previousGenerationId !== state.generation_id
+              || request.legacyFingerprint !== await predecessorFingerprint(principal, state)) throw conflict("state");
+          const proposal = await selectSyncPlan(client, schema, principal, state.generation_id, request);
+          if (proposal && "state" in proposal) return proposal;
+          if (proposal) {
+            selection = proposal;
+            history = proposal.history;
+          }
+        }
         // One row per ready day: its earliest ready manifest, as D1 reads it.
         // A device keeps every earlier ready manifest of a day (new records or
         // a parser release re-digest the day, and 0035 retains ready rows), so
@@ -397,69 +487,12 @@ export function createPostgresTypedV12Domain(
         // row bound would refuse a small domain with a 400 the client treats
         // as final. COLLATE "C" keeps SQLite's BINARY tie-break on id.
         let days: ReadyManifestRow[];
-        let candidateDays: TelemetryV12DomainDayReference[] | null = null;
-        if (ownerRecovery) {
-          const paired = await client.query<ReadyManifestPairRow>(
-            `SELECT to_char(chunk_day, 'YYYY-MM-DD') AS chunk_day,
-                    max(id) FILTER (WHERE earliest_version = 1) AS earliest_id,
-                    max(manifest_digest) FILTER (WHERE earliest_version = 1) AS earliest_digest,
-                    max(id) FILTER (WHERE latest_version = 1) AS latest_id,
-                    max(manifest_digest) FILTER (WHERE latest_version = 1) AS latest_digest
-               FROM (
-                 SELECT id, chunk_day, manifest_digest,
-                        row_number() OVER (
-                          PARTITION BY chunk_day ORDER BY created_at, id COLLATE "C"
-                        ) AS earliest_version,
-                        row_number() OVER (
-                          PARTITION BY chunk_day ORDER BY created_at DESC, id COLLATE "C" DESC
-                        ) AS latest_version
-                   FROM ${table(schema, "telemetry_v12_day_manifests")}
-                  WHERE participant_id = $1 AND device_id = $2 AND state = 'ready'
-               ) ranked
-              GROUP BY chunk_day
-              ORDER BY chunk_day LIMIT $3`,
-            [principal.participantId, principal.deviceId, MAX_TELEMETRY_V12_DOMAIN_DAYS + 1],
-          );
-          if (paired.rows.length > MAX_TELEMETRY_V12_DOMAIN_DAYS) {
-            throw new ApiError(400, "SYNC_RANGE_TOO_LARGE");
-          }
-          const earliestByDay = new Map<string, ReadyManifestRow>();
-          const latestByDay = new Map<string, ReadyManifestRow>();
-          for (const row of paired.rows) {
-            if (!utcDay(row.chunk_day) || typeof row.earliest_id !== "string"
-                || typeof row.latest_id !== "string" || !SHA256.test(row.earliest_digest)
-                || !SHA256.test(row.latest_digest) || earliestByDay.has(row.chunk_day)
-                || latestByDay.has(row.chunk_day)) {
-              throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
-            }
-            earliestByDay.set(row.chunk_day, {
-              id: row.earliest_id, chunk_day: row.chunk_day, manifest_digest: row.earliest_digest,
-            });
-            latestByDay.set(row.chunk_day, {
-              id: row.latest_id, chunk_day: row.chunk_day, manifest_digest: row.latest_digest,
-            });
-          }
-          days = [...earliestByDay.values()].sort((a, b) => a.chunk_day.localeCompare(b.chunk_day));
-          candidateDays = [...latestByDay.values()].sort((a, b) => a.chunk_day.localeCompare(b.chunk_day))
-            .map((row) => ({ day: row.chunk_day, manifestId: row.id, manifestDigest: row.manifest_digest }));
-          if (days.length !== candidateDays.length || days.some((day, index) => day.chunk_day !== candidateDays![index]!.day)) {
-            throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
-          }
-          if (candidateDays.length === 0) throw new ApiError(409, "TELEMETRY_MANIFEST_INCOMPLETE");
-          const probe = {
-            schemaVersion: "telemetry-domain-manifest-v1.2",
-            fromDay: candidateDays[0]!.day,
-            throughDay: candidateDays.at(-1)!.day,
-            predecessor: { token: "00000000-0000-4000-8000-000000000000",
-              previousGenerationId: null, legacyFingerprint: "0".repeat(64) },
-            days: candidateDays,
-            manifestDigest: "0".repeat(64),
-          };
-          try {
-            parseTelemetryV12DomainManifest(probe);
-          } catch {
-            throw new ApiError(409, "TELEMETRY_MANIFEST_INCOMPLETE");
-          }
+        let ownerPlan: OwnerPlan | undefined;
+        if (ownerRecovery || selection) {
+          ownerPlan = selection?.plan ?? await readV12OwnerPlan(client, schema, principal, history);
+          if (ownerRecovery && history && !ownerPlan.changes) throw conflict("state");
+          days = ownerPlan.predecessorDays.map(({ day, manifestId, manifestDigest }) =>
+            ({ id: manifestId, chunk_day: day, manifest_digest: manifestDigest }));
         } else {
           const result = await client.query<ReadyManifestRow>(
             `SELECT id, to_char(chunk_day, 'YYYY-MM-DD') AS chunk_day, manifest_digest
@@ -499,17 +532,12 @@ export function createPostgresTypedV12Domain(
             > MAX_TELEMETRY_V12_DOMAIN_DAYS) {
           throw new ApiError(400, "SYNC_RANGE_TOO_LARGE");
         }
-        // Pin predecessor state only. The client re-reads the predecessor
+        // Public predecessors pin state only. The client re-reads the predecessor
         // after staging its own days and stops on a changed fingerprint, so
         // this run's newly ready manifests must not move it. days_json still
         // records the ready days for activation's same-day closure proof.
-        const legacyFingerprint = await sha256Hex(canonicalJson({
-          method: DOMAIN_METHOD_VERSION,
-          participantId: principal.participantId,
-          inputRevision: revision(state.input_revision),
-          previousGenerationId: state.generation_id,
-          previousManifestDigest: state.manifest_digest,
-        }));
+        // A scoped owner proposal also binds the exact selected evidence.
+        const legacyFingerprint = await predecessorFingerprint(principal, state, history, ownerPlan, selection);
         const token = crypto.randomUUID();
         const tokenHash = await sha256Hex(token);
         const daysJson = canonicalTelemetryV12Json(days.map((item) => ({
@@ -563,7 +591,11 @@ export function createPostgresTypedV12Domain(
           token, previousGenerationId: state.generation_id,
           legacyFingerprint, fromDay, throughDay, expiresAt,
         };
-        return ownerRecovery ? { predecessor, candidateDays: candidateDays! } : predecessor;
+        if (request) return syncPlanReceipt(request, predecessor, selection);
+        return ownerPlan ? {
+          predecessor, candidateDays: ownerPlan.candidateDays, daysCovered: ownerPlan.daysCovered,
+          daysDeferred: ownerPlan.deferredDays.length, changes: ownerPlan.changes,
+        } : predecessor;
       }, {
         operation: ownerRecovery ? "telemetry.v12.owner_recovery.predecessor" : "telemetry.v12.domain.predecessor",
         preserveSafeError,
@@ -577,6 +609,7 @@ export function createPostgresTypedV12Domain(
     value: unknown,
     nowEpoch: number,
     ownerRecovery: boolean,
+    history?: HistorySelection,
   ): Promise<TelemetryV12DomainActivation> => {
       let manifest: ReturnType<typeof parseTelemetryV12DomainManifest>;
       try {
@@ -593,16 +626,18 @@ export function createPostgresTypedV12Domain(
       let transactionQueryStage: TelemetryActivationFailureStage = "activation_preflight";
       let preciseQueryStageActive = false;
       const operation = ownerRecovery ? "telemetry.v12.owner_recovery.activate" : "telemetry.v12.domain.activate";
-      return withPostgresMutation(pool, async (connection) => {
+      let authorized = false;
+      const result = await withPostgresMutation(pool, async (connection) => {
         const client = trackActivationQueryFailures(connection, () => transactionQueryStage,
           () => !preciseQueryStageActive, (stage) => { classificationFailureStage ??= stage; });
         if (ownerRecovery) {
           await assertPostgresCollectionControl(client, config.primarySchema, "processing", { forShare: true });
         }
         await assertPostgresTypedV12WriteAllowed(client, principal, nowEpoch, authorityOptions);
-        const ownerState = ownerRecovery ? await stateRow(client, schema, principal.participantId) : null;
-        if (ownerState && ownerState.generation_id !== null) throw conflict("state");
-        const replay = await activeDomainByDigest(client, schema, principal, manifest.manifestDigest);
+        authorized = true;
+        const state = await stateRow(client, schema, principal.participantId);
+        if (ownerRecovery && state.generation_id !== (history?.generationId ?? null)) throw conflict("state");
+        const replay = await replayCurrentDomain(client, schema, principal, state, manifest);
         if (replay) return activationResult(replay, true);
         const predecessorResult = await client.query<PredecessorRow>(
           `SELECT input_revision, to_char(from_day, 'YYYY-MM-DD') AS from_day,
@@ -628,15 +663,28 @@ export function createPostgresTypedV12Domain(
           throw conflict("state");
         }
         await assertPostgresTypedV12WriteAllowed(client, principal, actualNow.getTime(), authorityOptions);
-        const state = ownerState ?? await stateRow(client, schema, principal.participantId);
         if (revision(state.input_revision) !== revision(predecessor.input_revision)
             || state.generation_id !== predecessor.previous_generation_id
-            || (ownerRecovery && state.generation_id !== null)
             || manifest.fromDay > predecessor.from_day
             || manifest.throughDay < predecessor.through_day) {
           throw conflict("state");
         }
         const daysJson = canonicalTelemetryV12Json(manifest.days);
+        // The public activation body is still an exact v1.2 vector. Only
+        // a server-issued, device-bound plan token can restrict its range.
+        let selection: SyncSelection | undefined;
+        if (!ownerRecovery && predecessor.legacy_fingerprint !== await predecessorFingerprint(principal, state)) {
+          const proposal = await selectSyncPlan(client, schema, principal, state.generation_id);
+          if (!proposal || "state" in proposal) throw conflict("state");
+          selection = proposal;
+          history = proposal.history;
+        }
+        const plan = selection?.plan ?? (history ? await readV12OwnerPlan(client, schema, principal, history) : undefined);
+        if (predecessor.legacy_fingerprint !== await predecessorFingerprint(principal, state, history, plan, selection)
+            || (plan && (daysJson !== canonicalTelemetryV12Json(plan.candidateDays)
+              || predecessor.days_json !== canonicalTelemetryV12Json(plan.predecessorDays)))) {
+          throw conflict("state");
+        }
         // A fresh predecessor token does not make an unchanged day vector new
         // data. The admission, head and input-revision checks above already
         // passed under their locks; acknowledge only when this device's current
@@ -691,34 +739,69 @@ export function createPostgresTypedV12Domain(
           throw markTelemetryActivationRefusalPhase(new ApiError(409, "TELEMETRY_MANIFEST_INCOMPLETE"), "state");
         }
         const generationId = crypto.randomUUID();
+        // A refused proof must leave no links or generation behind. Retain
+        // just its last conflicting day, even if the HTTP client timed out.
+        if (!ownerRecovery) await client.query("SAVEPOINT before_activation_proof");
         preciseQueryStageActive = true;
         try {
           await preparePostgresClassificationActivation(client,schema,{
             participantId:principal.participantId,deviceId:principal.deviceId,format:12,
+            ...(plan ? { deferredDays: plan.deferredEvidence } : {}),
             previousGenerationId:predecessor.previous_generation_id,generationId,
             predecessorTokenHash:tokenHash,inputRevision:revision(predecessor.input_revision),
             manifestDigest:manifest.manifestDigest,days:manifest.days,predecessorDays:existingDays as DomainDayReference[],
             catalogedCodexModelIds:classificationCatalog?.catalogedCodexModelIds(),
           }, (stage) => { classificationFailureStage = stage; });
         } catch(error) {
-          if(error instanceof PostgresClassificationActivationRefusalError) throw conflict(error.phase);
+          if (error instanceof PostgresClassificationActivationRefusalError) {
+            if (!ownerRecovery && error.phase === "rekey" && error.rekeyThroughDay) {
+              preciseQueryStageActive = false;
+              await client.query("ROLLBACK TO SAVEPOINT before_activation_proof");
+              await rememberRekey(client, schema, principal, state.generation_id, error.rekeyThroughDay,
+                manifest.manifestDigest, selection?.plan.latestDays ?? manifest.days);
+              return { refused: "rekey" as const };
+            }
+            throw conflict(error.phase);
+          }
           if(error instanceof PostgresClassificationCorrectionError) throw conflict();
           throw error;
         } finally {
           preciseQueryStageActive = false;
         }
-        for (const previous of existingDays as DomainDayReference[]) {
-          const successor = manifest.days.find((day) => day.day === previous.day)!;
-          if (previous.manifestId !== successor.manifestId
-              || previous.manifestDigest !== successor.manifestDigest) {
+        // A later accepted day can contain appends absent from its first
+        // READY version. A repair must close over BOTH baselines.
+        const baselines = [...(existingDays as DomainDayReference[])];
+        const pinned = new Map(baselines.map(day => [day.day, day]));
+        const acceptedDays = plan?.acceptedDays ?? (state.generation_id === null ? [] :
+          await currentDeviceDays(client, schema, principal, state.generation_id, "complete"));
+        for (const active of acceptedDays) {
+          if (!sameDayReference(pinned.get(active.day), active)) baselines.push(active);
+        }
+        const successors = new Map(manifest.days.map(day => [day.day, day]));
+        for (const previous of baselines) {
+          const successor = successors.get(previous.day);
+          if (!successor) throw conflict("closure");
+          if (!sameDayReference(previous, successor)) {
             preciseQueryStageActive = true;
             try {
               await assertSameDaySuccessorClosure(client, schema, principal, previous, successor,manifest.manifestDigest,
                 (stage) => { classificationFailureStage = stage; });
+            } catch (error) {
+              if (ownerRecovery || selection || !(error instanceof ApiError)
+                  || error.code !== "TELEMETRY_MANIFEST_CONFLICT" || error.status !== 409) throw error;
+              await client.query("ROLLBACK TO SAVEPOINT before_activation_proof");
+              if (!await recheckExistingHold(client, schema, principal, state.generation_id, previous.day, manifest.days)) {
+                throw error;
+              }
+              return { refused: "closure" as const };
             } finally {
               preciseQueryStageActive = false;
             }
           }
+        }
+        if (state.generation_id !== null) {
+          await assertRetainedDeviceClosure(client, schema, principal, daysJson, manifest.manifestDigest,
+            (stage) => { classificationFailureStage = stage; });
         }
         transactionQueryStage = "activation_publish";
         const committedAt = actualNow.toISOString();
@@ -764,6 +847,7 @@ export function createPostgresTypedV12Domain(
           [committedAt, tokenHash, principal.participantId, principal.deviceId],
         );
         if (consumed.rowCount !== 1) throw conflict("state");
+        if (!history) await clearCoveredRekey(client, schema, principal, manifest.fromDay, manifest.throughDay);
         return activationResult({
           id: generationId,
           manifest_digest: manifest.manifestDigest,
@@ -775,32 +859,47 @@ export function createPostgresTypedV12Domain(
         statementTimeoutMilliseconds: ACTIVATION_STATEMENT_TIMEOUT_MS,
         preserveSafeError,
       }).catch(async (error) => {
-        // A concurrent replay can commit while this transaction waits on the
-        // predecessor lock. Prove the active head after rollback, without
+        // A concurrent replay or an uncertain commit can leave a matching
+        // active head. Re-prove it after rollback, without
         // treating any other storage failure as a successful activation.
-        const replay = await withPostgresRead(pool,
-          (client) => activeDomainByDigest(client, schema, principal, manifest.manifestDigest),
-          { operation: "telemetry.v12.domain.replay" }).catch(() => null);
+        const replay = authorized ? await withPostgresMutation(pool, async (client) => {
+          if (ownerRecovery) {
+            await assertPostgresCollectionControl(client, config.primarySchema, "processing", { forShare: true });
+          }
+          await assertPostgresTypedV12WriteAllowed(client, principal, nowEpoch, authorityOptions);
+          const state = await stateRow(client, schema, principal.participantId);
+          return replayCurrentDomain(client, schema, principal, state, manifest);
+        }, { operation: "telemetry.v12.domain.replay", preserveSafeError }).catch(() => null) : null;
         if (replay) return activationResult(replay, true);
         const lifecycle = transactionFailureStage(error, operation);
         const failureStage = lifecycle.matched ? lifecycle.stage : classificationFailureStage;
         const safeError = postgresTelemetryV12StorageFailure(error);
         throw failureStage === null ? safeError : markTelemetryActivationFailureStage(safeError, failureStage);
       });
+      if ("refused" in result) {
+        if (result.refused === "closure") throw conflict("closure");
+        throw markTelemetryActivationRefusalPhase(new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT", {
+          responseHeaders: { "x-tibotattle-sync-hold": "rekey" },
+        }), "rekey");
+      }
+      return result;
     };
 
   return Object.freeze({
     createPredecessor(principal, nowEpoch = Date.now()) {
       return issuePredecessor(principal, nowEpoch, false) as Promise<TelemetryV12DomainPredecessor>;
     },
-    createOwnerRecoveryPredecessor(principal, nowEpoch = Date.now()) {
-      return issuePredecessor(principal, nowEpoch, true) as Promise<TelemetryV12OwnerRecoveryPredecessor>;
+    async createSyncPlan(principal, request, nowEpoch = Date.now()) {
+      return issuePredecessor(principal, nowEpoch, false, undefined, parseSyncPlanRequest(request)) as Promise<SyncPlanResponse>;
+    },
+    createOwnerRecoveryPredecessor(principal, nowEpoch = Date.now(), history) {
+      return issuePredecessor(principal, nowEpoch, true, history) as Promise<TelemetryV12OwnerRecoveryPredecessor>;
     },
     activate(principal, value, nowEpoch = Date.now()) {
       return activateDomain(principal, value, nowEpoch, false);
     },
-    activateOwnerRecovery(principal, value, nowEpoch = Date.now()) {
-      return activateDomain(principal, value, nowEpoch, true);
+    activateOwnerRecovery(principal, value, nowEpoch = Date.now(), history) {
+      return activateDomain(principal, value, nowEpoch, true, history);
     },
   });
 }

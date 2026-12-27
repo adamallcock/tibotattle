@@ -687,6 +687,17 @@ because the same-day closure keeps its occurrences in every successor, that day
 stays refused. Twins are exact so that this permanence applies only to real
 double counts, except for the accepted tie-group false positive above.
 
+To advance later complete days independently, an authenticated owner can
+request [scoped v1.2 history reconciliation](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#reconcile-newer-v12-days-while-a-previous-upload-remains-disputed).
+The default owner action still requires complete receipts. Compatible clients can
+use the separately negotiated [participant sync plan](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#negotiated-participant-sync-source-candidate).
+The scoped action pins earlier accepted head days, holds back earlier pending
+versions and checks the latest in-range versions against both the earliest
+READY and accepted head records. It retains the session checks across the
+boundary. Deferred records can veto a repair but cannot supply a correction.
+The operation is explicit on each pass and never retries a refused upload
+with a different manifest.
+
 The working sets have no indexes, so the statements over them run with
 `enable_nestloop` off transaction-locally and restored before returning, as
 `work_mem` is. These are the provisional twin statement (the kept anti-join,
@@ -777,6 +788,23 @@ correction step and then appends another event. Only explicit `--explain`
 steps retain SQL and bind values for plan reconstruction. Timings depend on
 the machine. Migration, image rollout and installed-client acceptance remain
 separate operational gates.
+
+## GCP primary migration 0081 and negotiated v1.2 sync
+
+`0081_telemetry_v12_activation_holds.sql` adds a device-scoped advisory hold
+for the last conflicting day and refused manifest digest. Proof writes roll
+back before the hold is recorded. The row follows participant and device
+erasure and cannot authorize activation.
+
+The authenticated predecessor route advertises plan support with
+`x-tibotattle-sync-plan: v1`. The closed plan request binds the complete
+staged vector and current predecessor. A plan may return `full`, `held`, or
+`scoped`. The scoped receipt carries exact previously accepted references and
+allows a later candidate only after all ordinary proofs and authority checks.
+A recognized re-key refusal carries `x-tibotattle-sync-hold: rekey`. The edge
+forwards these signals only on their allowed routes and statuses. See the
+[recovery runbook](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#negotiated-participant-sync-source-candidate)
+for retry behavior, privacy and separate rollout gates.
 
 ## GCP primary migrations 0077 to 0080
 

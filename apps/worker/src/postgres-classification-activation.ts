@@ -29,6 +29,9 @@ const CLASSIFICATION_WORK_MEM = "64MB";
 const V12_CHUNKS_PER_BATCH = 512;
 
 export interface PostgresClassificationActivation {
+  /** Owner reconciliation only. Refusal evidence for cross-day sessions,
+   * never a candidate, accepted source, or basis for a correction link. */
+  readonly deferredDays?: readonly { readonly day: string; readonly manifestId: string }[];
   readonly participantId: string; readonly deviceId: string; readonly format: 11 | 12;
   readonly previousGenerationId: string | null; readonly generationId: string;
   readonly predecessorTokenHash: string; readonly inputRevision: number;
@@ -110,7 +113,15 @@ async function prepareAdmittedCorrection(input: {
 /** Typed refusal boundaries translated by the owning activation domain. */
 export type PostgresClassificationActivationRefusalPhase = "rekey" | "classification" | "session_closure";
 export class PostgresClassificationActivationRefusalError extends PostgresClassificationCorrectionError {
-  constructor(readonly phase: PostgresClassificationActivationRefusalPhase) { super(); }
+  constructor(readonly phase: PostgresClassificationActivationRefusalPhase, readonly rekeyThroughDay?: string) { super(); }
+}
+
+/** A PostgreSQL date rendered for a v1.2 refusal must be a real UTC day. */
+function rekeyDay(value: unknown): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(value) || value.startsWith("0000-")) fail();
+  const instant = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(instant) || new Date(instant).toISOString().slice(0, 10) !== value) fail();
+  return value;
 }
 
 type FailureStageContext = {
@@ -161,8 +172,9 @@ function v11CandidateSql(s: string): string {
 }
 
 /** Resolve the two v1.2 scopes once, before paging. Each typed record is
- * admitted against a chunk with the same manifest. Head and predecessor
- * membership overlap. Membership tests keep one entry per chunk. */
+ * admitted against a chunk with the same manifest. An intervening device
+ * can move the participant head. The reader still uses every previously
+ * admitted manifest of the returning device. Deduplicate before paging. */
 function v12ChunkScope(s: string, candidate: boolean): string {
   if (candidate) return `SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
     FROM ${t(s,"telemetry_v12_chunks")} chunk
@@ -172,7 +184,11 @@ function v12ChunkScope(s: string, candidate: boolean): string {
       AND manifest.state='ready' AND manifest.chunk_day=day.day`;
   return `WITH retained_heads AS MATERIALIZED (
       SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domain_heads")} head
-        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id WHERE head.participant_id=$2)
+        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id WHERE head.participant_id=$2
+      UNION
+      SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domains")} prior
+        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=prior.id
+       WHERE prior.participant_id=$2 AND prior.device_id=$3)
     SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
     FROM ${t(s,"telemetry_v12_chunks")} chunk
     JOIN ${t(s,"telemetry_v12_day_manifests")} retained_manifest ON retained_manifest.id=chunk.manifest_id
@@ -246,11 +262,11 @@ function predecessorCte():string{
  * selected chunks or legacy rows, then paged by index.
  * Session-private: dropped once the proof passes, and discarded with the
  * caller's rollback on any refusal or error (ON COMMIT DROP otherwise). */
-type RecordSet = "candidate" | `source_${PostgresClassificationFormat}`;
+type RecordSet = "candidate" | "deferred" | `source_${PostgresClassificationFormat}`;
 type WorkSet = RecordSet | "v12_chunks" | "rekey_twins" | "rekey_accepted"
   | `${"foreign" | "exact"}_${PostgresClassificationFormat}`;
 function work(name: WorkSet): string { return `pg_temp.${quotePostgresIdentifier(`classification_${name}`)}`; }
-const WORK_SETS: readonly WorkSet[] = ["candidate", "rekey_twins", "rekey_accepted", "source_10", "source_11", "source_12",
+const WORK_SETS: readonly WorkSet[] = ["candidate", "deferred", "rekey_twins", "rekey_accepted", "source_10", "source_11", "source_12",
   "foreign_10", "foreign_11", "foreign_12", "exact_10", "exact_11", "exact_12"];
 // Typed stream codes (STREAM_CODES of the effective readers) whose v1
 // occurrence ids each successor format keeps. The clients' v1.1 records reuse
@@ -272,15 +288,16 @@ class ClassificationWork {
   private sessionIndexed = false;
   constructor(private readonly client: PostgresClient, private readonly s: string,
     private readonly input: PostgresClassificationActivation, private readonly stages: FailureStageContext) {}
-  private async v12Records(name: "candidate" | "source_12", values: unknown[]): Promise<number> {
+  private async v12Records(name: "candidate" | "deferred" | "source_12", values: unknown[]): Promise<number> {
     const chunks = work("v12_chunks");
-    // Ready manifests may use legacy-only storage. Select only chunks with
-    // typed rows, like the original inner join. The first row's id also
-    // groups physically adjacent admissions without depending on that order.
+    // Ordinary activation keeps the legacy-only storage contract. Scoped
+    // history recovery needs complete typed evidence. Include even a chunk
+    // without its first typed row so the count check below refuses it.
+    const join = this.input.deferredDays ? "LEFT JOIN" : "JOIN";
     const selected = await this.client.query(`CREATE TEMP TABLE ${chunks} ON COMMIT DROP AS ${workPrelude()}
       SELECT chunk.*, (row_number() OVER (ORDER BY first_record.id) - 1) / ${V12_CHUNKS_PER_BATCH} AS batch
-      FROM (${v12ChunkScope(this.s, name === "candidate")}) chunk
-      JOIN LATERAL (
+      FROM (${v12ChunkScope(this.s, name !== "source_12")}) chunk
+      ${join} LATERAL (
         SELECT id FROM ${t(this.s,"telemetry_v12_typed_records")}
         WHERE chunk_id=chunk.id ORDER BY record_index LIMIT 1
       ) first_record ON true`, values);
@@ -312,9 +329,10 @@ class ClassificationWork {
     const analyzeStage: TelemetryActivationFailureStage = operation === "candidate" ? "candidate_analyze"
       : operation === "source_10" ? "source_10_analyze"
         : operation === "source_11" ? "source_11_analyze" : "source_12_analyze";
-    const values = [vector(this.input), this.input.participantId, this.input.deviceId];
+    const scope = operation === "deferred" ? { ...this.input, days: this.input.deferredDays ?? [] } : this.input;
+    const values = [vector(scope), this.input.participantId, this.input.deviceId];
     const count = await this.stages.run(ctasStage, async () => {
-      if (operation === "source_12" || (operation === "candidate" && this.input.format === 12)) {
+      if (operation === "source_12" || operation === "deferred" || (operation === "candidate" && this.input.format === 12)) {
         return this.v12Records(operation, values);
       }
       const sql = operation === "candidate" ? v11CandidateSql(this.s) : oldSql(this.s, operation === "source_10" ? 10 : 11);
@@ -328,6 +346,10 @@ class ClassificationWork {
     return count;
   }
   candidate(): Promise<number> { return this.records("candidate"); }
+  private async deferred(): Promise<string> {
+    if (!this.built.has("deferred")) await this.records("deferred");
+    return work("deferred");
+  }
   async source(format: PostgresClassificationFormat): Promise<string> {
     if (!this.built.has(`source_${format}`)) await this.records(`source_${format}`);
     return work(`source_${format}`);
@@ -394,7 +416,7 @@ class ClassificationWork {
    * lookup and the v1.2 history probe look rows up by key in indexed tables
    * (the probe's accepted manifests in a keyed temporary table) and keep the
    * planner default. */
-  async rekeyed(): Promise<boolean> {
+  async rekeyed(): Promise<false | { readonly throughDay?: string }> {
     // Built here under the planner defaults: each is the v1.1 baseline or
     // legacy history the pair work reads next for either activation format
     // (source_12 is the v1.2 pair work's history).
@@ -434,11 +456,23 @@ class ClassificationWork {
            AND matched.occurrence_id=twin.occurrence_id)`, v12 ? [this.input.deviceId, others] : []))).rowCount);
     this.built.add("rekey_twins");
     let introduced = 0;
+    let throughDay: string | undefined;
     if (remaining > 0) {
       await this.stages.run("rekey_pairs_analyze", () => this.client.query(`ANALYZE ${pairs}`));
       const streams = new Set((await this.stages.run("rekey_streams", () => this.client.query<{stream:number}>(`SELECT DISTINCT stream FROM ${pairs}`)))
         .rows.map(row => Number(row.stream)));
       if (streams.has(3)) {
+        // A retained occurrence on an earlier, deferred day may be the
+        // only evidence linking a session to its new ID. Load it only for
+        // a provisional twin, using the usual indexed chunk batches.
+        let incoming = candidate;
+        if (this.input.deferredDays?.length) {
+          await this.stages.run("rekey_nestloop_restore", () => planner(nestloop));
+          const deferred = await this.deferred();
+          await this.stages.run("rekey_planner_disable", () => planner("off"));
+          incoming = `(SELECT stream,occurrence_id,session_id FROM ${candidate}
+            UNION ALL SELECT stream,occurrence_id,session_id FROM ${deferred})`;
+        }
         // Only usage rows of the provisional sessions join, by occurrence id.
         const usage = [`SELECT occurrence_id,session_id FROM ${v1} WHERE stream=1`];
         if (v12) {
@@ -448,7 +482,7 @@ class ClassificationWork {
         remaining -= number((await this.stages.run("rekey_session_links", () => this.client.query(`WITH linked AS MATERIALIZED (
             SELECT DISTINCT old_usage.session_id AS legacy_session,new_usage.session_id AS twin_session
               FROM (${usage.join(" UNION ALL ")}) old_usage
-              JOIN ${candidate} new_usage ON new_usage.stream=1 AND new_usage.occurrence_id=old_usage.occurrence_id
+              JOIN ${incoming} new_usage ON new_usage.stream=1 AND new_usage.occurrence_id=old_usage.occurrence_id
              WHERE old_usage.session_id IN (SELECT legacy_session FROM ${pairs} WHERE stream=3)
                AND new_usage.session_id IN (SELECT occurrence_id FROM ${pairs} WHERE stream=3))
           DELETE FROM ${pairs} pair WHERE pair.stream=3 AND NOT EXISTS (SELECT 1 FROM linked
@@ -502,21 +536,31 @@ class ClassificationWork {
         // probe. A session's first-event instant can move, so a session twin
         // (few per day) is looked up in each accepted manifest of its day by
         // the (manifest_id, stream, occurrence_id) unique key.
-        introduced = number((await this.stages.run("rekey_v12_acceptance_count", () => this.client.query<{introduced:string}>(`WITH twins AS MATERIALIZED (
+        const result = (await this.stages.run("rekey_v12_acceptance_count", () => this.client.query<{
+          introduced:string; rekey_through_day:string|null;
+        }>(`WITH twins AS MATERIALIZED (
             SELECT DISTINCT twin.stream,twin.observed_day,twin.observed_at_ms,twin.occurrence_id FROM ${pairs} twin)
-          SELECT count(*)::text AS introduced FROM (
-            SELECT 1 FROM twins twin WHERE twin.stream<>3 AND NOT EXISTS (SELECT 1 FROM ${v12Records} record
+          SELECT count(*)::text AS introduced,
+            to_char(DATE '1970-01-01' + max(observed_day), 'YYYY-MM-DD') AS rekey_through_day FROM (
+            SELECT twin.observed_day FROM twins twin WHERE twin.stream<>3 AND NOT EXISTS (SELECT 1 FROM ${v12Records} record
               JOIN ${accepted} accepted ON accepted.observed_day=record.observed_day AND accepted.manifest_id=record.manifest_id
              WHERE record.observed_day=twin.observed_day AND record.stream=CASE twin.stream WHEN 1 THEN 'usage' ELSE 'quota' END
                AND record.observed_at_ms=twin.observed_at_ms AND record.occurrence_id=twin.occurrence_id)
-            UNION ALL SELECT 1 FROM twins twin WHERE twin.stream=3 AND NOT EXISTS (SELECT 1 FROM ${accepted} accepted
+            UNION ALL SELECT twin.observed_day FROM twins twin WHERE twin.stream=3 AND NOT EXISTS (SELECT 1 FROM ${accepted} accepted
               JOIN ${v12Records} record ON record.manifest_id=accepted.manifest_id
              WHERE accepted.observed_day=twin.observed_day AND record.stream='session'
-               AND record.occurrence_id=twin.occurrence_id)) introduced`))).rows[0]?.introduced);
+               AND record.occurrence_id=twin.occurrence_id)) introduced`))).rows;
+        if (result.length !== 1) fail();
+        if (typeof result[0]!.introduced !== "string" || !/^\d+$/u.test(result[0]!.introduced)) fail();
+        introduced = number(result[0]!.introduced);
+        if (introduced > 0) {
+          throughDay = rekeyDay(result[0]!.rekey_through_day);
+          if (!this.input.days.some(day => day.day === throughDay)) fail();
+        } else if (result[0]!.rekey_through_day !== null) fail();
       }
     }
     await this.stages.run("rekey_nestloop_restore", () => planner(nestloop));
-    return introduced > 0;
+    return introduced > 0 ? { throughDay } : false;
   }
   /** The exact pair multiset each original per-page statement joined. */
   async pairs(kind: "foreign" | "exact", format: PostgresClassificationFormat): Promise<void> {
@@ -557,10 +601,19 @@ class ClassificationWork {
     recordCursor: string): Promise<readonly {format:PostgresClassificationFormat;id:string}[]> {
     const sources = [await this.source(10), await this.source(11), await this.source(12)];
     if (!this.sessionIndexed) {
-      for (const name of ["candidate", "source_10", "source_11", "source_12"] as const) {
+      if (this.input.deferredDays?.length) await this.deferred();
+      for (const name of ["candidate", "source_10", "source_11", "source_12", "deferred"] as const) {
+        if (!this.built.has(name)) continue;
         await this.stages.run("session_closure_usage_index", () => this.client.query(`CREATE INDEX ON ${work(name)} (session_id) WHERE stream=1`));
       }
       this.sessionIndexed = true;
+    }
+    // A session whose provider would depend on a deferred day must wait
+    // for that day. Its pending usage cannot supply positive evidence.
+    if (formatCursor === 0 && this.built.has("deferred")) {
+      const pending = await this.stages.run("session_closure_usage_page", () => this.client.query(
+        `SELECT 1 FROM ${work("deferred")} WHERE stream=1 AND session_id=$1 LIMIT 1`, [sessionId]));
+      if (pending.rows.length) fail();
     }
     return (await this.stages.run("session_closure_usage_page", () => this.client.query<{format:PostgresClassificationFormat;id:string}>(`WITH
       original AS (
@@ -646,7 +699,8 @@ export async function preparePostgresClassificationActivation(client: PostgresCl
   // pair, so a pinned catalog cannot admit a re-key as a relabel; a relabel
   // keeps its occurrence and is no twin.
   if(await sets.candidate()>0){
-    if(await sets.rekeyed()) throw new PostgresClassificationActivationRefusalError("rekey");
+    const rekey = await sets.rekeyed();
+    if (rekey) throw new PostgresClassificationActivationRefusalError("rekey", rekey.throughDay);
     try {
       await prepareClassificationPairs(client,s,input,owner,sets,stages,cataloged);
     } catch(error) {

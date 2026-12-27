@@ -1641,6 +1641,49 @@ describe("upstream failure mapping", () => {
   }
 });
 
+describe("v1.2 sync response signals", () => {
+  it.each([
+    ["telemetry_v12_domain_predecessor", 201, "x-tibotattle-sync-plan", "v1", true],
+    ["telemetry_v12_domain_activate", 409, "x-tibotattle-sync-hold", "rekey", true],
+    ["telemetry_v12_domain_predecessor", 200, "x-tibotattle-sync-plan", "v1", false],
+    ["telemetry_v12_domain_predecessor", 201, "x-tibotattle-sync-plan", "v2", false],
+    ["telemetry_v12_domain_predecessor", 201, "x-tibotattle-sync-plan", "v1, v1", false],
+    ["telemetry_v12_domain_activate", 409, "x-tibotattle-sync-hold", "rekey, rekey", false],
+    ["telemetry_v12_domain_activate", 201, "x-tibotattle-sync-hold", "rekey", false],
+    ["telemetry_v12_day_manifests", 409, "x-tibotattle-sync-hold", "rekey", false],
+  ] as const)("%s %i %s %s", async (routeId, status, header, value, expected) => {
+    const h = harness({ fetcher: async () => markedResponse("{}", {
+      status, headers: { [header]: value, "retry-after": "17" },
+    }) });
+    const response = await h.proxy(
+      admittedRequestFor(PUBLIC_ORIGIN, exactRoute(routeId), {
+        headers: { authorization: "Device synthetic-device-bearer-value-0001" }, body: "{}",
+      }),
+      localEnv(), guardEnv(),
+    );
+    expect(response.status).toBe(status);
+    expect(response.headers.get(header)).toBe(expected ? value : null);
+    expect(response.headers.get("retry-after")).toBe("17");
+    expect(response.headers.has(EDGE_HEADERS.originMarker)).toBe(false);
+  });
+
+  it("preserves retry guidance on authenticated v1.2 throttling and service failures", async () => {
+    for (const status of [429, 503]) {
+      const h = harness({ fetcher: async () => markedResponse("{}", {
+        status, headers: { "retry-after": "60" },
+      }) });
+      const response = await h.proxy(
+        admittedRequestFor(PUBLIC_ORIGIN, exactRoute("telemetry_v12_day_manifests"), {
+          headers: { authorization: "Device synthetic-device-bearer-value-0001" }, body: "{}",
+        }),
+        localEnv(), guardEnv(),
+      );
+      expect(response.status).toBe(status);
+      expect(response.headers.get("retry-after")).toBe("60");
+    }
+  });
+});
+
 describe("response pass-through", () => {
   it("drops exactly the contract's dropped headers and keeps the rest byte-exact", async () => {
     const kept: Record<string, string> = {
