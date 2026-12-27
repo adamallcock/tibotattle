@@ -182,6 +182,14 @@ days its active exclusions do not cover, where d43c8f92 withholds every day
 (round 19). The frozen interim export, served before GCP's first
 publication, keeps the breakdown version Cloudflare published.
 
+For authenticated v0.5 allowance preview responses, the GCP origin attaches
+`admin-allowance-catalog-binding-v0.1` to the verified projection. The binding
+identifies the model roster used by the computation and the historical rosters
+referenced by its days. The browser checks the version, exact configuration
+and every historical reference before rendering. An older response without a
+binding must match a known roster. A stored preview can still be unavailable
+if validation fails. The public daily contract remains separate.
+
 The current GCP projection serves `community-allowance-breakdowns-v1.5` from
 a newly computed `admin-community-allowance-preview-v0.5` (owner option B',
 2026-10-10). It reports every personal plan in Pro 20x-week units. Its exact
@@ -315,7 +323,18 @@ origin returns the closed full-refresh version 4: journal head, bounded v1.2
 source counts and unconsumed activation authorizations; refresh cursor and
 pending journal changes; distinct queued days; daily publication heads and
 preview presence; and the last recorded run's start, finish, kernel and
-aggregate owner/owner-day counts. Both allowed query shapes return v4 on GCP.
+aggregate owner/owner-day counts. Both original query shapes still return v4
+on GCP.
+
+The exact query `detail=preparation&freshness=v1` requests v5 on GCP. It adds
+`v12Freshness` with the most recent head update, the latest activation receipt
+for a currently active head and the latest through-day of such a range. They
+can refer to different heads. The range can include empty days. Only
+`publication.latestEvidenceDay` describes the latest published evidence.
+The reader reports availability separately and refuses to infer freshness
+from uploads or job completion. Its head scan is capped at 100,000 plus one
+overflow check. The edge retries the v4 query only when an older origin
+explicitly rejects the selector with HTTP 400 `BODY_INVALID`.
 The PostgreSQL reader uses one REPEATABLE READ READ ONLY snapshot, 2-second
 statement and 500-millisecond lock timeouts, at most 100,001 pending journal
 events and 10,001 queued days. Counts exceeding their limits are unavailable,
@@ -333,9 +352,10 @@ unavailable and the slot is not an ETA. Responses contain no owner, event or
 run identifiers and remain `no-store` behind the existing owner chokepoint.
 
 The admin UI is served by the edge Worker's `admin-ui.ts` from generated,
-embedded assets even in GCP mode. Version 4 therefore needs a separate edge
-client deploy before the origin rollout. Regenerating the assets or rebuilding
-the Cloud Run bundle does not publish either surface.
+embedded assets even in GCP mode. Deploy the compatible edge reader before
+enabling the new origin response. Verify both the authenticated preview and
+the freshness panel after rollout. Regenerating the assets or rebuilding the
+Cloud Run bundle does not publish either surface.
 
 The owner explicitly approved dollar estimates and sample counts even when
 based on one account. This can reveal that contributor's estimated capacity;

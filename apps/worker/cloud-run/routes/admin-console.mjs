@@ -192,7 +192,7 @@ export function createAdminConsoleAdapters(deps) {
       pool: pools.primary, schema, env, nowEpoch, diagnosticReference, sources: overviewSources,
     }),
     readAllowancePreview: ({ nowEpoch }) => readPostgresAdminAllowancePreview(
-      pools.primary, schema, nowEpoch, deps.catalogBinding?.snapshot(),
+      pools.primary, schema, nowEpoch, deps.catalogBinding?.snapshot(), { includeCatalogBinding: true },
     ),
     readDatabaseHealth: () => readPostgresAdminDatabaseHealth({
       env, clock, pools: { primary: pools.primary, analytics: analyticsPool },
@@ -206,8 +206,8 @@ export function createAdminConsoleAdapters(deps) {
     }),
     ...(deps.readMetricsHistory === undefined ? {} : { readMetricsHistory: deps.readMetricsHistory }),
     readReconstructionProgress: deps.readReconstructionProgress === undefined
-      ? ({ nowEpoch, includePreparation }) => readPostgresAdminReconstructionProgress({
-        pool: pools.primary, schema, nowEpoch, includePreparation,
+      ? ({ nowEpoch, includePreparation, includeFreshness }) => readPostgresAdminReconstructionProgress({
+        pool: pools.primary, schema, nowEpoch, includePreparation, includeFreshness,
       })
       : deps.readReconstructionProgress,
     setCollectionControls: (input) => setPostgresCollectionControls(pools.primary, schema, input),

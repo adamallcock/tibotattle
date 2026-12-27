@@ -1,3 +1,9 @@
+import {
+  ADMIN_MODEL_CONFIG, ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  NOVEMBER17_ADMIN_MODEL_CONFIG, NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  OCTOBER26_ADMIN_MODEL_CONFIG, OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+  SEPTEMBER29_ADMIN_MODEL_CONFIG, SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION,
+} from "@app-usagemonitor/telemetry-contract";
 /**
  * GET /api/v1/admin/community/allowance-preview over analytics_v2 (GCP,
  * C-ADMIN).
@@ -42,7 +48,7 @@ import {
 } from "./analytics-v2/origin-catalog";
 // Not re-exported by the vendor facade; the same vendored module the
 // validator and the public route read it from.
-import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "./admin-community-allowance";
+import { PREVIEW_CACHE_JSON_LIMIT_BYTES, type BoundAllowanceCatalog } from "./admin-community-allowance";
 
 const READ_TIMEOUT_MILLISECONDS = 5_000;
 
@@ -95,6 +101,7 @@ export async function readPostgresAdminAllowancePreview(
   schema: string,
   nowMs: number,
   catalog: OriginCatalogSnapshot = COMPILED_ORIGIN_CATALOG_SNAPSHOT,
+  options: { readonly includeCatalogBinding?: boolean } = {},
 ): Promise<Record<string, unknown> | null> {
   if (pool === null || typeof pool !== "object" || typeof pool.connect !== "function"
       || !Number.isSafeInteger(nowMs) || nowMs < 0) {
@@ -117,5 +124,60 @@ export async function readPostgresAdminAllowancePreview(
   if (new TextEncoder().encode(payloadJson).byteLength > PREVIEW_CACHE_JSON_LIMIT_BYTES) return null;
   const served: unknown = JSON.parse(payloadJson);
   if (!validReadableAdminCommunityAllowancePreview(served, generatedAt, nowMs, admission.catalog)) return null;
-  return JSON.parse(payloadJson) as Record<string, unknown>;
+  const result = JSON.parse(payloadJson) as Record<string, unknown>;
+  if (!options.includeCatalogBinding) return result;
+  if (admission.catalog !== undefined) return bindAdminAllowancePreviewForBrowser(result, admission.catalog);
+  // An unbound stamp uses the compiled catalog. Only attach its roster when
+  // the stored model metadata is an exact match; older compatible previews
+  // continue to use the frozen browser reader.
+  return bindAdminAllowancePreviewForBrowser(result, {
+    version: ADMIN_MODEL_HISTORY_CATALOG_VERSION, models: ADMIN_MODEL_CONFIG,
+  }) ?? result;
+}
+
+/**
+ * Attach the origin's verified catalog inputs to the browser response. The
+ * stored preview remains unchanged. Only the snapshot admitted by the reader
+ * can supply this binding; retained schemas keep their original contract.
+ */
+function bindAdminAllowancePreviewForBrowser(
+  preview: Record<string, unknown>, catalog: BoundAllowanceCatalog,
+): Record<string, unknown> | null {
+  if (preview.schemaVersion !== "admin-community-allowance-preview-v0.5") return preview;
+  const models = preview.models;
+  if (models === null || typeof models !== "object" || Array.isArray(models)) return null;
+  const { modelConfig: config, days } = models as Record<string, unknown>;
+  if (!Array.isArray(config) || !Array.isArray(days) || config.length !== catalog.models.length
+      || !catalog.models.every((expected, index) => {
+        const actual: unknown = config[index];
+        return actual !== null && typeof actual === "object" && !Array.isArray(actual)
+          && Object.entries(expected).every(([key, value]) =>
+            (actual as Record<string, unknown>)[key] === value);
+      })) return null;
+
+  // A browser may predate these retained catalogs. Carry only the exact frozen
+  // rosters referenced by the already validated preview; never infer coverage
+  // from a tuple or from the length of the current roster.
+  const frozen = new Map<string, BoundAllowanceCatalog["models"]>([
+    [ADMIN_MODEL_HISTORY_CATALOG_VERSION, ADMIN_MODEL_CONFIG],
+    [NOVEMBER17_ADMIN_MODEL_HISTORY_CATALOG_VERSION, NOVEMBER17_ADMIN_MODEL_CONFIG],
+    [OCTOBER26_ADMIN_MODEL_HISTORY_CATALOG_VERSION, OCTOBER26_ADMIN_MODEL_CONFIG],
+    [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, SEPTEMBER29_ADMIN_MODEL_CONFIG],
+    ["reviewed-model-catalog-2026-09-23.1", SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42)],
+  ]);
+  const history = new Map<string, BoundAllowanceCatalog["models"]>();
+  for (const day of days) {
+    const version: unknown = day?.catalogVersion;
+    if (version === catalog.version) continue;
+    if (typeof version !== "string") return null;
+    const roster = frozen.get(version);
+    if (roster === undefined) return null;
+    history.set(version, roster);
+  }
+  return { ...preview, catalogBinding: {
+    schemaVersion: "admin-allowance-catalog-binding-v0.1",
+    catalogVersion: catalog.version,
+    models: catalog.models,
+    historicalCatalogs: [...history].map(([catalogVersion, models]) => ({ catalogVersion, models })),
+  } };
 }

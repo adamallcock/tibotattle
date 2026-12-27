@@ -13,7 +13,8 @@
  * recorded full refresh in one bounded read-only snapshot. GCP has no
  * incremental lanes/checkpoints or observable active execution; these remain
  * explicitly unavailable. Query-free and detail=preparation reads have the
- * same v4 shape. An absent custom reader or a failed snapshot answers 503
+ * same v4 shape. Opt-in freshness=v1 adds v5 aggregate freshness evidence.
+ * An absent custom reader or a failed snapshot answers 503
  * BACKEND_STORAGE_UNAVAILABLE after authorization and query validation.
  */
 
@@ -32,7 +33,7 @@ export const ADMIN_RECONSTRUCTION_PROGRESS_PATHNAMES = Object.freeze([
   "/api/v1/admin/reconstruction-progress",
 ]);
 
-/** deps.admin.readReconstructionProgress({nowEpoch, includePreparation}) -> body, optional. */
+/** deps.admin.readReconstructionProgress({nowEpoch, includePreparation, includeFreshness}) -> body, optional. */
 export function createAdminReconstructionProgressDispatch(deps) {
   assertAdminFamilyDeps("admin_reconstruction_progress", deps);
   const readReconstructionProgress = optionalFunction("admin_reconstruction_progress",
@@ -42,12 +43,15 @@ export function createAdminReconstructionProgressDispatch(deps) {
     requireAdminIdentity(deps, request);
     assertAdminMethod(request, "GET");
     const params = [...new URL(request.url).searchParams];
-    const includePreparation = params.length === 1
+    const includePreparation = (params.length === 1 || params.length === 2)
       && params[0]?.[0] === "detail" && params[0]?.[1] === "preparation";
-    if (params.length !== 0 && !includePreparation) throw new ApiError(400, "BODY_INVALID");
+    const includeFreshness = includePreparation && params.length === 2
+      && params[1]?.[0] === "freshness" && params[1]?.[1] === "v1";
+    if (params.length !== 0 && (!includePreparation || (params.length === 2 && !includeFreshness))) throw new ApiError(400, "BODY_INVALID");
     if (readReconstructionProgress === undefined) {
       throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
     }
-    return adminOk(await readReconstructionProgress({ nowEpoch: clock(), includePreparation }));
+    return adminOk(await readReconstructionProgress({ nowEpoch: clock(), includePreparation,
+      ...(includeFreshness ? { includeFreshness } : {}) }));
   });
 }

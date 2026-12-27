@@ -365,3 +365,70 @@ test("one read-only repeatable snapshot, bounded statements and sanitized lock f
     assert.equal(statements.at(-1), "ROLLBACK");
   } finally { await blocker.query("ROLLBACK"); blocker.release(); }
 });
+
+test("opt-in v5 separates current head updates, active bridge receipts and range ends", { skip }, async () => {
+  await fixture(async client => {
+    const active = "00000000-0000-4000-8000-0000000000a1";
+    const other = "00000000-0000-4000-8000-0000000000a2";
+    const participant2 = "synthetic-participant-2";
+    for (const [participant_id, id, through_day] of [[PARTICIPANT, active, "2026-10-10"], [participant2, other, "2026-10-12"]]) {
+      await insert(client, "participants", { id: participant_id, owner_kind: "accountless", state: "active", created_at: "2026-10-01T00:00:00.000Z" });
+      await insert(client, "telemetry_v12_domains", { id, participant_id, device_id: DEVICE,
+        predecessor_token_hash: "a".repeat(64), manifest_digest: (id === active ? "c" : "d").repeat(64),
+        legacy_fingerprint: "e".repeat(64), input_revision: 1, from_day: "2026-10-01", through_day,
+        days_json: "[]", created_at: "2026-10-11T07:00:00.000Z" });
+      await insert(client, "telemetry_v12_domain_heads", { participant_id, generation_id: id, revision: 1,
+        updated_at: id === active ? "2026-10-11T07:15:00.000Z" : "2026-10-11T07:25:00.000Z" });
+    }
+    await insert(client, "storage_v11_owner_links", { participant_id: PARTICIPANT, owner_digest: OWNER, state: "active" });
+    await insert(client, "storage_owner_revisions", { source_id: SOURCE, owner_digest: OWNER, revision: 1,
+      authority_epoch: 1, state: "active", last_sequence: 1, object_digest: "c".repeat(64), content_digest: "d".repeat(64), seeded_partial: false });
+    await insert(client, "storage_v12_event_sources", { event_digest: "1".repeat(64), owner_digest: OWNER,
+      participant_id: PARTICIPANT, device_id: DEVICE, generation_id: active, previous_generation_id: null,
+      manifest_digest: "c".repeat(64), head_revision: 1, recorded_ms: NOW - 600_000 });
+  });
+  const legacy = await read();
+  assert.equal(legacy.schemaVersion, 4);
+  assert.equal(Object.hasOwn(legacy, "v12Freshness"), false);
+  const body = await read({ includeFreshness: true });
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+  assert.deepEqual(body.v12Freshness, { state: "available", latestHeadUpdatedAt: "2026-10-11T07:25:00.000Z",
+    latestActivationRecordedAt: "2026-10-11T07:20:00.000Z", latestActivatedThroughDay: "2026-10-10" });
+  await pool.query(`UPDATE ${q("storage_v11_owner_links")} SET state='withdrawn' WHERE participant_id=$1`, [PARTICIPANT]);
+  const withdrawn = await read({ includeFreshness: true });
+  assert.equal(withdrawn.v12Freshness.latestHeadUpdatedAt, "2026-10-11T07:25:00.000Z");
+  assert.equal(withdrawn.v12Freshness.latestActivationRecordedAt, null);
+  assert.equal(withdrawn.v12Freshness.latestActivatedThroughDay, null);
+});
+
+test("v1.2 freshness overflow is unavailable and never a partial maximum", { skip }, async () => {
+  await fixture(async client => {
+    await client.query(`INSERT INTO ${q("telemetry_v12_domain_heads")} (participant_id,generation_id,revision,updated_at)
+      SELECT 'synthetic-bound-'||n,'synthetic-generation-'||n,1,$1::timestamptz FROM generate_series(1,100001) n`, [new Date(NOW).toISOString()]);
+  });
+  const body = await read({ includeFreshness: true });
+  assert.equal(body.pipeline.ingestion.v12Heads, null);
+  assert.deepEqual(body.v12Freshness, { state: "unavailable", latestHeadUpdatedAt: null,
+    latestActivationRecordedAt: null, latestActivatedThroughDay: null });
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+});
+
+test("owner route negotiates v5 without changing the v4 default", { skip }, async () => {
+  const context = { requestId: "00000000-0000-4000-8000-000000000012", routeId: "admin_reconstruction_progress",
+    adminIdentityKey: "synthetic-owner@example.invalid" };
+  const handlers = adminConsole.createAdminConsoleHandlers({ requestContext: () => context, env: ENV,
+    clock: () => NOW, pools: { primary: pool }, schemaOptions: { primarySchema: schema } });
+  const handler = handlers.get("admin_reconstruction_progress");
+  const url = "https://admin.example.invalid/api/v1/admin/reconstruction-progress";
+  const response = await handler(new Request(`${url}?detail=preparation&freshness=v1`));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.equal(body.schemaVersion, 5);
+  assert.deepEqual(body.v12Freshness, { state: "available", latestHeadUpdatedAt: null,
+    latestActivationRecordedAt: null, latestActivatedThroughDay: null });
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+  for (const query of ["?freshness=v1", "?detail=preparation&freshness=v2", "?detail=preparation&freshness=v1&freshness=v1"]) {
+    assert.equal((await handler(new Request(url + query))).status, 400);
+  }
+});

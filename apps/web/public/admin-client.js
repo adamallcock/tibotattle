@@ -321,6 +321,7 @@ export function projectAdminReconstructionProgress(value) {
   const nullableEnum = (value, values) => value === null ? null : enumValue(value, new Set(values), code);
   const candidate = record(value, code);
   if (candidate.schemaVersion === 4) return projectFullRefreshProgress(candidate, code, closed, nullableTime);
+  if (candidate.schemaVersion === 5) return projectFreshFullRefreshProgress(candidate, code, closed, nullableTime);
   if (![1, 2, 3].includes(candidate.schemaVersion)) invalid(code);
   // v3 keeps every v2 key and adds `graph`; `preparation` becomes optional
   // there, so a v2 payload relabelled as v3 still fails the closed-key check.
@@ -404,6 +405,24 @@ export function projectAdminReconstructionProgress(value) {
 
 /** Full-refresh origin evidence. Unobserved execution and incremental counters
  * have closed unavailable states; missing cursors and bounded totals are null. */
+function projectFreshFullRefreshProgress(candidate, code, closed, nullableTime) {
+  const source = closed(candidate, ["schemaVersion", "generatedAt", "pipeline", "publication", "work", "history", "graph", "v12Freshness"]);
+  const { v12Freshness, ...base } = source;
+  const progress = projectFullRefreshProgress({ ...base, schemaVersion: 4 }, code, closed, nullableTime);
+  const freshness = closed(v12Freshness, ["state", "latestHeadUpdatedAt", "latestActivationRecordedAt", "latestActivatedThroughDay"]);
+  const state = enumValue(freshness.state, new Set(["available", "unavailable"]), code);
+  const latestHeadUpdatedAt = nullableTime(freshness.latestHeadUpdatedAt);
+  const latestActivationRecordedAt = nullableTime(freshness.latestActivationRecordedAt);
+  const latestActivatedThroughDay = freshness.latestActivatedThroughDay === null ? null : calendarDay(freshness.latestActivatedThroughDay, code);
+  if ((state === "unavailable") !== (progress.pipeline.ingestion.v12Heads === null)
+      || (state === "unavailable" && (latestHeadUpdatedAt !== null || latestActivationRecordedAt !== null || latestActivatedThroughDay !== null))
+      || (state === "available" && (progress.pipeline.ingestion.v12Heads === 0) !== (latestHeadUpdatedAt === null))
+      || (latestActivationRecordedAt === null) !== (latestActivatedThroughDay === null)
+      || (latestHeadUpdatedAt === null && latestActivationRecordedAt !== null)) invalid(code);
+  return Object.freeze({ ...progress, schemaVersion: 5,
+    v12Freshness: Object.freeze({ state, latestHeadUpdatedAt, latestActivationRecordedAt, latestActivatedThroughDay }) });
+}
+
 function projectFullRefreshProgress(candidate, code, closed, nullableTime) {
   const nullableCount = value => value === null ? null : count(value, code);
   const nullableDay = value => value === null ? null : calendarDay(value, code);
