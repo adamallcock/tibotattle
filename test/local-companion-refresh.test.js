@@ -2801,7 +2801,7 @@ test("unified-index progress replaces quick result with bounded deep counts", as
     {
       kind: "unified_index",
       status: "scanning",
-      phase: "rollout_index",
+      phase: "rollout_discovery",
       filesDiscovered: 0,
       filesSelected: 0,
       filesProcessed: 0,
@@ -2820,6 +2820,33 @@ test("unified-index progress replaces quick result with bounded deep counts", as
   assert.equal(JSON.stringify(progress).includes("must-not-escape"), false);
   assert.equal(JSON.stringify(progress).includes("sourceBytes"), false);
 });
+
+for (const outcome of ["unchanged", "failed"]) {
+  test(`unified refresh with ${outcome} outcome does not present the earlier quick headline as deep progress`, async () => {
+    const discovery = {
+      kind: "unified_index", status: "scanning", phase: "rollout_discovery",
+      filesDiscovered: 12, filesSelected: 12, filesProcessed: 4, recordsWritten: 0,
+    };
+    const controller = new LocalCompanionRefreshController({
+      runner: async ({ onProgress }) => {
+        await onProgress({ ...COMPLETE_INDEX, phase: "quick_result" });
+        await onProgress(discovery);
+        return {
+          indexing: COMPLETE_INDEX,
+          unifiedIndex: outcome === "failed"
+            ? { status: "failed", errorCode: "local_unified_index_aborted" }
+            : { status: "ingested", unchanged: true, generation: { status: "complete" } },
+        };
+      },
+      dataStore: { async reload() {} },
+    });
+    assert.equal(controller.start(), true);
+    await flushControllerSettlement(controller);
+    const status = controller.getStatus();
+    assert.equal(status.status, outcome === "failed" ? "degraded" : "succeeded");
+    assert.deepEqual(status.progress, outcome === "failed" ? discovery : null);
+  });
+}
 
 test("unified-index progress rejects malformed and broadened payloads", async () => {
   const progress = [];
@@ -2846,6 +2873,9 @@ test("unified-index progress rejects malformed and broadened payloads", async ()
         recordsWritten: 27,
       };
       await onProgress({ ...valid, privatePath: "/must/not/escape" });
+      await onProgress({ ...valid, phase: "rollout_discovery", privatePath: "/must/not/escape" });
+      await onProgress({ ...valid, phase: "rollout_discovery", filesSelected: 12 });
+      await onProgress({ ...valid, phase: "rollout_discovery", filesSelected: 12, recordsWritten: 0 });
       await onProgress({ ...valid, recordsWritten: -1 });
       await onProgress({ ...valid, filesSelected: 13 });
       await onProgress({ ...valid, filesProcessed: 11 });
@@ -2868,7 +2898,15 @@ test("unified-index progress rejects malformed and broadened payloads", async ()
   });
 
   await runner({ onProgress: (value) => progress.push(value) });
-  assert.deepEqual(progress.slice(-1), [{
+  assert.deepEqual(progress.slice(-2), [{
+    kind: "unified_index",
+    status: "scanning",
+    phase: "rollout_discovery",
+    filesDiscovered: 12,
+    filesSelected: 12,
+    filesProcessed: 4,
+    recordsWritten: 0,
+  }, {
     kind: "unified_index",
     status: "scanning",
     phase: "rollout_index",
@@ -2877,7 +2915,7 @@ test("unified-index progress rejects malformed and broadened payloads", async ()
     filesProcessed: 4,
     recordsWritten: 27,
   }]);
-  assert.equal(progress.length, 3);
+  assert.equal(progress.length, 4);
 });
 
 test("seven changed sources hand off to accounting until the full snapshot is published", async (t) => {
@@ -4771,15 +4809,39 @@ const PUBLISHED_INDEX_FOR_UPLOAD = Object.freeze({
 });
 
 test("index publication observer follows validated detailed reload, excluding non-publications", async (t) => {
+  const toolPartial = { ...PUBLISHED_INDEX_FOR_UPLOAD.generation, status: "partial",
+    blockReason: "tool_provenance_incomplete", toolProvenanceComplete: false };
   for (const [name, mode, unifiedIndex, expected] of [
     ["changed detailed", "detailed", PUBLISHED_INDEX_FOR_UPLOAD, 1],
+    ["changed with incomplete tool provenance", "detailed", {
+      ...PUBLISHED_INDEX_FOR_UPLOAD, generation: toolPartial,
+    }, 1],
     ["quick", "quick", PUBLISHED_INDEX_FOR_UPLOAD, 0],
     ["unchanged", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, unchanged: true }, 0],
+    ["unchanged partial", "detailed", {
+      ...PUBLISHED_INDEX_FOR_UPLOAD, unchanged: true, generation: toolPartial,
+    }, 0],
     ["unknown change status", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, unchanged: undefined }, 0],
     ["failed", "detailed", { status: "failed" }, 0],
     ["missing descriptor", "detailed", { status: "ingested" }, 0],
     ["partial", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, generation: {
       ...PUBLISHED_INDEX_FOR_UPLOAD.generation, status: "partial",
+    } }, 0],
+    ["quarantined", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, generation: {
+      ...toolPartial, blockReason: "codex_rollout_sources_quarantined",
+      skippedSourceCount: 1, skippedThreadCount: 1,
+    } }, 0],
+    ...["discoveryComplete", "diagnosticsComplete", "usageProvenanceComplete",
+      "sourceOrderComplete", "quotaProvenanceComplete"].map((field) => [
+      `partial without ${field}`, "detailed", {
+        ...PUBLISHED_INDEX_FOR_UPLOAD, generation: { ...toolPartial, [field]: false },
+      }, 0,
+    ]),
+    ["unproved partial reason", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, generation: {
+      ...toolPartial, blockReason: "unknown",
+    } }, 0],
+    ["inconsistent tool provenance", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, generation: {
+      ...toolPartial, toolProvenanceComplete: true,
     } }, 0],
     ["unproven completeness", "detailed", { ...PUBLISHED_INDEX_FOR_UPLOAD, generation: {
       ...PUBLISHED_INDEX_FOR_UPLOAD.generation, discoveryComplete: false,

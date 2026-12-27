@@ -3,6 +3,23 @@ const INTERVAL = 4 * 60 * 60 * 1000;
 const RETRY = 60 * 1000;
 const MAX_PASS = 5 * 60 * 1000;
 const MAX_RETRY_AFTER = 7 * 24 * 60 * 60 * 1000;
+const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const utcDay = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value)
+  && Number.isFinite(Date.parse(value + "T00:00:00.000Z"))
+  && new Date(value + "T00:00:00.000Z").toISOString().slice(0, 10) === value;
+
+function isHistoryHold(result) {
+  const count = (value) => Number.isSafeInteger(value) && value >= 0;
+  return result?.status === "partial" && result.failure?.code === "history_conflict"
+    && result.failure.retryable === true && result.failure.deviceUnavailable === false
+    && result.failure.retryAfterMilliseconds === null
+    && count(result.daysTotal) && count(result.daysSynced) && count(result.daysPending)
+    && result.daysPending > 0 && result.daysSynced + result.daysPending === result.daysTotal
+    && result.acknowledgedThroughDay === null
+    && (result.domainGenerationId === null
+      || (typeof result.domainGenerationId === "string" && GENERATION_ID.test(result.domainGenerationId)))
+    && (result.daysSynced === 0 || result.domainGenerationId !== null);
+}
 function untilAborted(operation, signal) {
   return new Promise((resolve, reject) => {
     const stop = () => reject(Object.assign(new Error("Contribution interrupted"), { retryable: true }));
@@ -63,18 +80,18 @@ export function createAccountlessContributionScheduler({
     if (!started || stopped) return false;
     // Never override authorization or a server/backoff deadline. A running
     // pass may have captured the previous index, so retain one bounded rerun.
-    if (pending !== null && ["uploading", "up_to_date", "pending"].includes(status.state)) {
+    if (pending !== null && ["uploading", "up_to_date", "pending", "history_hold"].includes(status.state)) {
       publicationPending = true;
       return true;
     }
-    if (pending !== null || !["up_to_date", "pending"].includes(status.state)) return false;
+    if (pending !== null || !["up_to_date", "pending", "history_hold"].includes(status.state)) return false;
     const next = now() + retryMilliseconds;
     const scheduled = Date.parse(status.nextAttemptAt ?? "");
     if (timer !== null && Number.isFinite(scheduled) && scheduled <= next) {
-      if (status.state !== "pending") publish("pending", status.nextAttemptAt);
+      if (status.state === "up_to_date") publish("pending", status.nextAttemptAt);
       return true;
     }
-    publish("pending", new Date(next).toISOString());
+    publish(status.state === "history_hold" ? "history_hold" : "pending", new Date(next).toISOString());
     schedule(retryMilliseconds);
     return true;
   };
@@ -113,7 +130,14 @@ export function createAccountlessContributionScheduler({
         if (stopped || epoch !== generation) return status;
         if (!["complete", "partial", "failed"].includes(result?.status)
             || (result.chunksUploaded !== undefined && (!Number.isSafeInteger(result.chunksUploaded)
-              || result.chunksUploaded < 0 || result.chunksUploaded > 2000))) {
+              || result.chunksUploaded < 0 || result.chunksUploaded > 2000))
+            || (result.activationAccepted !== undefined && typeof result.activationAccepted !== "boolean")
+            || (typeof result.activationAccepted === "boolean" && result.status === "complete"
+              && (typeof result.domainGenerationId !== "string" || !GENERATION_ID.test(result.domainGenerationId)
+                || !utcDay(result.acknowledgedThroughDay)))
+            || (result.activationAccepted === true && (typeof result.domainGenerationId !== "string"
+              || !GENERATION_ID.test(result.domainGenerationId)
+              || (result.status !== "complete" && !isHistoryHold(result))))) {
           throw Object.assign(new Error("Contribution result unavailable"), { retryable: true });
         }
         if (result?.failure?.code === "credential_recovery_required") {
@@ -129,19 +153,38 @@ export function createAccountlessContributionScheduler({
           publish("paused");
           return status;
         }
+        // A disputed historical prefix can coexist with a verified newer
+        // generation. Keep the hold visible and retry on the regular interval
+        // or after a new local publication. Repeated passes cannot resolve
+        // unchanged history and must not create a rapid retry loop.
+        if (!controller.signal.aborted && isHistoryHold(result)) {
+          const firstUnacknowledgedConflict = result.domainGenerationId === null
+            && lastFailureCode !== "history_conflict";
+          const delay = firstUnacknowledgedConflict ? retryMilliseconds : intervalMilliseconds;
+          failures = 0;
+          lastFailureCode = "history_conflict";
+          publish("history_hold", new Date(now() + delay).toISOString(), result.activationAccepted === true);
+          schedule(delay);
+          return status;
+        }
         if (controller.signal.aborted || result?.status === "failed" || result?.failure) {
           throw Object.assign(new Error("Contribution retry required"), {
             retryable: true, retryAfterMilliseconds: result?.failure?.retryAfterMilliseconds,
           });
         }
         failures = 0;
-        lastSuccessfulSyncAt = new Date(now()).toISOString();
+        // A partial v1.2 pass may only have staged chunks. A complete pass
+        // includes a verified receipt, including an unchanged or replayed one.
+        if (result.status === "complete" || result.activationAccepted === undefined) {
+          lastSuccessfulSyncAt = new Date(now()).toISOString();
+        }
         lastFailureCode = null;
         const more = result?.status === "partial" || result?.hasMore === true || publicationPending;
         publicationPending = false;
         const delay = more ? retryMilliseconds : intervalMilliseconds;
         publish(more ? "pending" : "up_to_date", new Date(now() + delay).toISOString(),
-          result?.chunksUploaded > 0);
+          result.activationAccepted === true
+            || (result.activationAccepted === undefined && result.chunksUploaded > 0));
         schedule(delay);
       } catch (error) {
         if (stopped || epoch !== generation) return status;

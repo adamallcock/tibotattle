@@ -1495,10 +1495,10 @@ const CONTRIBUTION_DIAGNOSTIC_PREVIEW_STATES = new Set([
   ...CONTRIBUTION_DIAGNOSTIC_QUEUE_STATES,
 ]);
 const ACCOUNTLESS_DIAGNOSTIC_STATES = new Set([
-  "off", "unavailable", "uploading", "recovery_required", "paused", "pending", "up_to_date", "retry_wait",
+  "off", "unavailable", "uploading", "recovery_required", "paused", "pending", "up_to_date", "retry_wait", "history_hold",
 ]);
 const ACCOUNTLESS_DIAGNOSTIC_FAILURE_CODES = new Set([
-  null, "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable",
+  null, "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable", "history_conflict",
 ]);
 
 function validAccountlessDiagnostics(value) {

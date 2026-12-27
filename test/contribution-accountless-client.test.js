@@ -1227,6 +1227,36 @@ test("new accountless client negotiates an exact successor policy before selecti
   assert.equal(calls.length, 2);
 });
 
+test("accountless successor preserves scoped receipts and throttle headers through its guarded transport", async () => {
+  const held = { status: "partial", daysTotal: 5, daysSynced: 2, daysPending: 3,
+    acknowledgedThroughDay: null, domainGenerationId: "11111111-1111-4111-8111-111111111111",
+    chunksUploaded: 0, failure: { code: "history_conflict", retryable: true,
+      deviceUnavailable: false, retryAfterMilliseconds: null } };
+  const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+    negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("sync-capabilities-v1.2")) return jsonResponse(successorCapabilities());
+      if (path.endsWith("telemetry-v1.2-authorization")) {
+        return jsonResponse({ schemaVersion: "accountless-upload-owner-v1.2",
+          policyVersion: "accountless-telemetry-v1.2-policy-v1",
+          authorizationBasis: "accountless-policy-v1.2",
+          telemetrySchemaVersion: "telemetry-contribution-v1.2" }, 201);
+      }
+      if (path.endsWith("domain-predecessor")) return jsonResponse({}, 201, { "x-tibotattle-sync-plan": "v1" });
+      return jsonResponse({ error: { code: "ATTEMPT_LIMIT_REACHED" } }, 429, { "retry-after": "120" });
+    },
+    runIncrementalSync: async (options) => {
+      const predecessor = await options.fetchImpl(new URL("/api/v1/me/telemetry-v12/domain-predecessor", LABORATORY_ORIGIN));
+      assert.equal(predecessor.headers.get("x-tibotattle-sync-plan"), "v1");
+      const throttle = await options.fetchImpl(new URL("/api/v1/device/telemetry/v1.2/day-manifests", LABORATORY_ORIGIN));
+      assert.equal(throttle.headers.get("retry-after"), "120");
+      return held;
+    },
+  }));
+  assert.deepEqual(result, { ...held, networkActivity: true });
+});
+
 for (const state of ["staged", "unavailable", "malformed"]) {
   test(`accountless successor ${state} leaves legacy contribution available`, async () => {
     const calls = [];

@@ -38,3 +38,14 @@ test("failed private diagnostic writes are swallowed and rate limited", async ()
   assert.equal(await record({ state: "paused", lastFailureCode: "terminal_failure" }), false);
   assert.equal(calls, 1);
 });
+
+test("history holds record only the fixed reason and do not report success", async () => {
+  const notes = [];
+  const record = createAccountlessDiagnosticRecorder({ clock: () => 1000,
+    createReference: () => "TT-ABC123", recordNote: async (note) => notes.push(note) });
+  const snapshot = { state: "history_hold", lastFailureCode: "history_conflict", detail: "private" };
+  assert.equal(await record(snapshot), true);
+  assert.equal(await record(snapshot), false);
+  assert.deepEqual(notes, [{ reference: "TT-ABC123", surface: "automatic_contribution",
+    code: "accountless_history_conflict", requestId: "" }]);
+});

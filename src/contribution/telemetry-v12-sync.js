@@ -46,6 +46,7 @@ const protocol = createTelemetrySyncProtocol(Object.freeze({
   accountlessPolicyVersion: ACCOUNTLESS_UPLOAD_OWNER_POLICY_VERSION,
   accountlessAuthorizationBasis: ACCOUNTLESS_UPLOAD_OWNER_AUTHORIZATION_BASIS,
   progressVersion: "telemetry-v12-sync-progress-v1",
+  scopedSyncPlan: true,
   failureName: "TelemetryV12SyncFailure",
   capabilitiesVersion: "device-sync-capabilities-v1.2",
   predecessorVersion: "telemetry-domain-predecessor-v1.2",

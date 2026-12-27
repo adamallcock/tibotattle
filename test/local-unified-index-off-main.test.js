@@ -710,12 +710,53 @@ test("cooperative worker cancellation retains completed groups for retry", async
       [10, 20],
     );
 
-    const resumed = await runLocalUnifiedIndexOffMainWorker(options);
+    // Cancelling during a later discovery pass must leave the previously
+    // committed checkpoint and published index untouched.
+    const discoveryAbort = new AbortController();
+    const checkpointBeforeDiscovery = await readFile(`${indexFile}.incremental-checkpoint`);
+    await assert.rejects(runLocalUnifiedIndexOffMainWorker(options, {
+      signal: discoveryAbort.signal,
+      onProgress: (value) => {
+        if (value.phase === "rollout_discovery") discoveryAbort.abort();
+      },
+    }), { code: "local_unified_index_aborted" });
+    assert.deepEqual(await readFile(indexFile), before);
+    assert.deepEqual(
+      await readFile(`${indexFile}.incremental-checkpoint`),
+      checkpointBeforeDiscovery,
+    );
+
+    const progress = [];
+    const discovery = [];
+    const resumed = await runLocalUnifiedIndexOffMainWorker(options, {
+      onProgress: (value) => {
+        if (value.kind === "unified_index") {
+          discovery.push(value);
+          return;
+        }
+        progress.push({
+          processed: value.sourcesProcessed,
+          scanned: value.sourcesScanned,
+          discovered: value.sources,
+        });
+      },
+    });
     const clean = await runLocalUnifiedIndexOffMainWorker({
       ...options, indexFile: cleanFile,
     });
     assert.equal(resumed.generation.status, "complete");
     assert.equal(resumed.sourcesScanned, 1);
+    assert.deepEqual(discovery[0], {
+      kind: "unified_index", status: "scanning", phase: "rollout_discovery",
+      filesDiscovered: 3, filesSelected: 3, filesProcessed: 0, recordsWritten: 0,
+    });
+    assert.equal(discovery.at(-1).filesProcessed, 3);
+    assert.ok(discovery.every((value, index) => value.phase === "rollout_discovery"
+      && value.filesDiscovered === 3
+      && (index === 0 || value.filesProcessed > discovery[index - 1].filesProcessed)));
+    assert.deepEqual(progress.at(-1), { processed: 3, scanned: 1, discovered: 3 });
+    assert.ok(progress.every((value, index) => value.processed <= value.discovered
+      && (index === 0 || value.processed >= progress[index - 1].processed)));
     assert.equal(clean.sourcesScanned, 2);
     const usage = readIndexedUsage(indexFile);
     assert.deepEqual(usage.map((row) => row.tokens_in_uncached), [10, 20, 30]);
@@ -723,6 +764,32 @@ test("cooperative worker cancellation retains completed groups for retry", async
     assert.deepEqual(await incrementalArtifacts(root), []);
   } finally {
     controller.abort();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("cold rebuild forwards count-only progress for both discovery passes", {
+  skip: process.platform === "win32",
+}, async () => {
+  const root = await createRolloutRoot("unified-index-cold-discovery-");
+  try {
+    const discovery = [];
+    const result = await runLocalUnifiedIndexOffMainWorker({
+      codexHome: root,
+      indexFile: join(root, "index.sqlite"),
+      secretFile: join(root, "salt"),
+      contractVersion: CONTRACT,
+      coldRebuildIfMissing: true,
+    }, {
+      onProgress: (value) => {
+        if (value.kind === "unified_index") discovery.push(value);
+      },
+    });
+    assert.equal(result.rebuilt, true);
+    assert.deepEqual(discovery.map((value) => value.filesProcessed), [0, 1, 0, 1]);
+    assert.ok(discovery.every((value) => value.phase === "rollout_discovery"
+      && value.filesDiscovered === 1 && value.recordsWritten === 0));
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -27,6 +27,9 @@ import {
   LOCAL_COMPANION_SCHEMA_VERSION,
 } from "../../src/local-companion-data.js";
 import {
+  LocalCompanionRefreshController,
+} from "../../src/local-companion-refresh.js";
+import {
   readLocalUnifiedCompanionProjection,
 } from "../../src/local-unified-companion-source.js";
 import {
@@ -128,6 +131,7 @@ function writeParserUpgradeTimeoutIndex(indexFile, {
   parserVersion = "unified-rollout-typed-v10",
   parserContractVersion = TELEMETRY_SCHEMA_VERSION,
   generation = {},
+  workload = null,
   metadata = {},
   compatibility = {
     compatibility_format_user_version: String(LOCAL_UNIFIED_INDEX_USER_VERSION),
@@ -191,6 +195,16 @@ function writeParserUpgradeTimeoutIndex(indexFile, {
         selected.diagnosticsComplete, selected.usageProvenanceComplete,
         selected.sourceOrderComplete, selected.quotaProvenanceComplete,
         selected.toolProvenanceComplete, selected.skippedSourceCount);
+    }
+    if (workload !== null) {
+      database.exec(`
+        ALTER TABLE index_generation ADD COLUMN discovered_source_count INTEGER;
+        ALTER TABLE index_generation ADD COLUMN discovered_source_bytes INTEGER;
+      `);
+      database.prepare(`
+        UPDATE index_generation SET discovered_source_count = ?, discovered_source_bytes = ?
+        WHERE id = 2
+      `).run(workload.count, workload.bytes);
     }
   } finally {
     database.close();
@@ -468,6 +482,122 @@ test("published v10 through v23 upgrades to v24 receive a cold deadline without 
     await rm(root, { recursive: true });
   }
 });
+
+test("only verified large current publications receive the detailed rescan window", async () => {
+  const root = await mkdtemp(join(tmpdir(), "local-timeout-retained-"));
+  const cases = [
+    { name: "small", workload: { count: 9_999, bytes: 16 * 1024 ** 3 - 1 }, long: false },
+    { name: "count-boundary", workload: { count: 10_000, bytes: 1 }, long: true },
+    { name: "bytes-boundary", workload: { count: 1, bytes: 16 * 1024 ** 3 }, long: true },
+    { name: "single-large-source", workload: { count: 1, bytes: 20 * 1024 ** 3 }, long: true },
+    { name: "retained", workload: { count: 15_562, bytes: 68 * 1024 ** 3 }, long: true },
+    { name: "null-count", workload: { count: null, bytes: 68 * 1024 ** 3 }, long: false },
+    { name: "empty-with-bytes", workload: { count: 0, bytes: 68 * 1024 ** 3 }, long: false },
+    { name: "negative", workload: { count: 15_562, bytes: -1 }, long: false },
+    { name: "future", parserVersion: "unified-rollout-typed-v25",
+      workload: { count: 15_562, bytes: 68 * 1024 ** 3 }, long: false },
+    { name: "bad-contract", parserContractVersion: "unknown",
+      workload: { count: 15_562, bytes: 68 * 1024 ** 3 }, long: false },
+    { name: "incomplete", generation: { discoveryComplete: 0 },
+      workload: { count: 15_562, bytes: 68 * 1024 ** 3 }, long: false },
+  ];
+  try {
+    for (const { name, long, ...options } of cases) {
+      const file = join(root, `${name}.sqlite`);
+      writeParserUpgradeTimeoutIndex(file, {
+        parserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+        ...options,
+      });
+      await chmod(file, 0o600);
+      const before = await readFile(file);
+      assert.equal(localCompanionRefreshTimeoutForUnifiedIndex(file),
+        long ? 14_400_000 : LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS, name);
+      assert.equal(localCompanionRefreshTimeoutForUnifiedIndex(file, { mode: "quick" }),
+        LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS, name);
+      assert.deepEqual(await readFile(file), before, name);
+    }
+    const old = join(root, "v12.sqlite");
+    writeTimeoutClassifierIndex(old, {
+      userVersion: 12,
+      schemaVersion: LOCAL_UNIFIED_INDEX_SCHEMA_VERSION,
+      compatibility: {
+        compatibility_format_user_version: "12",
+        compatibility_minimum_reader_user_version: "12",
+        compatibility_minimum_writer_user_version: "12",
+      },
+    });
+    await chmod(old, 0o600);
+    assert.equal(localCompanionRefreshTimeoutForUnifiedIndex(old), 14_400_000);
+    assert.equal(localCompanionRefreshTimeoutForUnifiedIndex(old, { mode: "quick" }),
+      LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS);
+    assert.throws(() => localCompanionRefreshTimeoutForUnifiedIndex(old, { mode: "other" }),
+      /mode must be quick or detailed/u);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+for (const ending of ["timeout", "cancel"]) {
+  test(
+    `a retained detailed refresh keeps its deep progress through ${ending} settlement`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "local-timeout-retained-run-"));
+      const file = join(root, "retained.sqlite");
+      try {
+        writeParserUpgradeTimeoutIndex(file, {
+          parserVersion: LOCAL_UNIFIED_INDEX_PARSER_VERSION,
+          workload: { count: 15_562, bytes: 68 * 1024 ** 3 },
+        });
+        await chmod(file, 0o600);
+        let deadline;
+        let timerDelay;
+        let reloads = 0;
+        const quickIndex = {
+          mode: "recent_7d", status: "recent_7d_complete", phase: "complete",
+          boundedBy: "modified_at_and_collection_start",
+          filesDiscovered: 4, filesSelected: 4, filesProcessed: 4, recordsWritten: 8,
+          coveredAt: { startAt: "2026-12-01T00:00:00.000Z", endAt: "2026-12-26T00:00:00.000Z" },
+        };
+        const controller = new LocalCompanionRefreshController({
+          timeoutMsForRun: ({ mode }) => localCompanionRefreshTimeoutForUnifiedIndex(file, { mode }),
+          setTimeoutImpl(callback, delay) {
+            deadline = callback;
+            timerDelay = delay;
+            return { unref() {} };
+          },
+          clearTimeoutImpl() {},
+          monotonicClock: () => 0,
+          dataStore: { async reload() { reloads += 1; } },
+          runner: async ({ signal, onProgress }) => {
+            await onProgress({ ...quickIndex, phase: "quick_result" });
+            await onProgress({ sources: 15_562, sourcesProcessed: 7_569,
+              sourcesScanned: 7_500, usageEvents: 42 });
+            return new Promise((resolve) => signal.addEventListener("abort", () => {
+              resolve({ indexing: quickIndex });
+            }, { once: true }));
+          },
+        });
+        assert.equal(controller.start({ mode: "detailed" }), true);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(timerDelay, 14_400_000);
+        assert.equal(controller.getStatus().progress.filesProcessed, 7_569);
+        if (ending === "timeout") deadline();
+        else assert.equal(controller.cancel(), true);
+        for (let attempt = 0; attempt < 20 && controller.isRunning(); attempt += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        const status = controller.getStatus();
+        assert.equal(status.errorCode, ending === "timeout" ? "refresh_timed_out" : "refresh_cancelled");
+        assert.equal(status.progress.kind, "unified_index");
+        assert.equal(status.progress.filesDiscovered, 15_562);
+        assert.equal(status.progress.filesProcessed, 7_569);
+        assert.equal(reloads, 1);
+      } finally {
+        await rm(root, { recursive: true });
+      }
+    },
+  );
+}
 
 test("cold refresh window admits v23 predecessors and the v12 to v14 upgrade", async () => {
   const root = await mkdtemp(join(tmpdir(), "local-timeout-v24-upgrade-"));
@@ -3063,7 +3193,10 @@ test("Darwin loopback stays responsive and cancels a real off-main cold ingest w
           signal,
           onProgress: async (progress) => {
             await onProgress(progress);
-            if (heldProgress) return;
+            // Discovery progress arrives before the cold stage exists. Hold
+            // the first ingestion report after the writer has opened it.
+            if (heldProgress || progress.kind !== undefined
+                || !Number.isSafeInteger(progress.sources)) return;
             heldProgress = true;
             progressReached.resolve();
             await releaseProgress.promise;
@@ -3103,6 +3236,7 @@ test("Darwin loopback stays responsive and cancels a real off-main cold ingest w
     const runningPayload = await whileRunning.json();
     assert.equal(runningPayload.refresh.status, "running");
     assert.equal(runningPayload.refresh.progress.kind, "unified_index");
+    assert.equal(runningPayload.refresh.progress.phase, "rollout_index");
     await assert.rejects(
       lstat(indexFile),
       (error) => error?.code === "ENOENT",
@@ -3136,8 +3270,15 @@ test("Darwin loopback stays responsive and cancels a real off-main cold ingest w
       [],
     );
   } finally {
+    // The HTTP server's close does not own the refresh worker. Even if an
+    // assertion fails, stop and await that worker before removing its files.
+    if (app?.refresh.isRunning()) app.refresh.cancel();
     releaseProgress.resolve();
-    await app?.close();
+    try {
+      if (app) await waitFor(() => !app.refresh.isRunning(), 10_000);
+    } finally {
+      await app?.close();
+    }
     await rm(files.root, { recursive: true });
   }
 });

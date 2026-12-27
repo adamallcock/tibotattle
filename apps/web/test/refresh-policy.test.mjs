@@ -317,14 +317,21 @@ test("a terminal refresh recovers the prior stable state when the dashboard stil
 test("refresh polling preserves counted indexing and count-free accounting phases", async () => {
   const harness = refreshHarness({ refreshStates: [
     { status: "running", progress: {
+      kind: "unified_index", status: "scanning", phase: "rollout_discovery",
+      filesProcessed: 4, filesSelected: 100,
+    } },
+    { status: "running", progress: {
       kind: "unified_index", status: "scanning", phase: "rollout_index",
       filesProcessed: 9, filesSelected: 100,
     } },
     { status: "running", progress: { kind: "accounting", status: "calculating" } },
   ] });
   await harness.context.requestRefresh({ detailed: true });
+  const discovery = harness.progressFrames.find((frame) => frame.slots[0] === "Checking local history…");
   const indexed = harness.progressFrames.find((frame) => frame.slots[0] === "Analyzing files…");
   const accounting = harness.progressFrames.find((frame) => frame.slots[0] === "Calculating accounting…");
+  assert.ok(discovery, "the discovery progress reaches the production renderer");
+  assert.equal(discovery.slots[1], "4/100");
   assert.ok(indexed, "the indexed-file progress reaches the production renderer");
   assert.equal(indexed.slots[1], "9/100");
   assert.match(indexed.slots[2], /^\d+:\d{2}$/u);
@@ -332,7 +339,7 @@ test("refresh polling preserves counted indexing and count-free accounting phase
   assert.equal(accounting.slots[1], "", "accounting cannot inherit an earlier source count");
   assert.match(accounting.slots[2], /^\d+:\d{2}$/u);
   assert.equal(accounting.description, `Calculating accounting… · ${accounting.slots[2]}`);
-  assert.deepEqual(harness.calls, ["detailed", "status", "status", "status", "reload", "continuation-check"]);
+  assert.deepEqual(harness.calls, ["detailed", "status", "status", "status", "status", "reload", "continuation-check"]);
   assert.deepEqual(harness.notices, []);
 });
 
