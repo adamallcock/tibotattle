@@ -48,7 +48,8 @@ import {
 } from "./analytics-v2/origin-catalog";
 // Not re-exported by the vendor facade; the same vendored module the
 // validator and the public route read it from.
-import { PREVIEW_CACHE_JSON_LIMIT_BYTES, type BoundAllowanceCatalog } from "./admin-community-allowance";
+import { PREVIEW_CACHE_JSON_LIMIT_BYTES } from "./admin-community-allowance";
+import type { BoundAllowanceCatalog } from "./admin-community-allowance";
 
 const READ_TIMEOUT_MILLISECONDS = 5_000;
 

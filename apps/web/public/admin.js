@@ -722,6 +722,18 @@ function showNotice(message, kind = "warning") {
   notice.hidden = false;
 }
 
+// The opt-in response remains compatible with older origins and Workers.
+async function readAdminReconstructionProgress(signal) {
+  let body;
+  try {
+    body = await request("/api/v1/admin/reconstruction-progress?detail=preparation&freshness=v1", { signal });
+  } catch (error) {
+    if (error?.httpStatus !== 400 || error.code !== "BODY_INVALID") throw error;
+    body = await request("/api/v1/admin/reconstruction-progress?detail=preparation", { signal });
+  }
+  return projectAdminReconstructionProgress(body);
+}
+
 async function request(path, init = {}) {
   const response = await fetch(path, {
     credentials: "same-origin",
@@ -1410,7 +1422,7 @@ function collectAttentionItems(overview) {
       "At least one required database could not be read, or the storage configuration is invalid. Review each role and check Cloudflare D1 before retrying.",
       "#database-health-title", "Review databases");
   }
-  if (state.reconstructionProgress?.schemaVersion === 4 && state.reconstructionProgress.work.lastRun?.state === "failed") {
+  if ([4, 5].includes(state.reconstructionProgress?.schemaVersion) && state.reconstructionProgress.work.lastRun?.state === "failed") {
     addAttentionItem(items, "full-refresh-failed", "maintenance", "warning", "Last recorded analytics refresh failed",
       "Published evidence remains visible. Current execution and unrecorded failures are unavailable.",
       "#admin-reconstruction-title", "Review refresh");
@@ -3691,11 +3703,11 @@ function renderPipeline(progress, { stale = false } = {}) {
   const description = $("#pipeline-description");
   if (description) {
     description.dataset.incrementalCopy ??= description.textContent;
-    description.textContent = progress?.schemaVersion === 4
+    description.textContent = [4, 5].includes(progress?.schemaVersion)
       ? "Accepted changes are recorded in the ingestion journal. One full analytics refresh consumes the journal cursor and rebuilds daily publication and the graph. The cards show recorded source counts and journaled rebuilds. Current execution and incremental progress are unavailable."
       : description.dataset.incrementalCopy;
   }
-  if (progress?.schemaVersion === 4) {
+  if ([4, 5].includes(progress?.schemaVersion)) {
     renderFullRefreshPipeline(progress, stages, badge, stale);
     return;
   }
@@ -3803,8 +3815,16 @@ function renderFullRefreshPipeline(progress, stages, badge, stale) {
 }
 
 function renderFullRefreshReconstruction(progress, panel, badge, details) {
-  const { work, publication } = progress;
+  const { work, publication, pipeline } = progress;
   const run = work.lastRun;
+  const accepted = state.overview?.counts.contributions.latestAcceptedAt ?? null;
+  const acceptedMs = typeof accepted === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(accepted)
+    ? Date.parse(accepted) : NaN;
+  const hasAcceptedTime = Number.isFinite(acceptedMs);
+  const acceptedLabel = !state.overview ? "Unavailable"
+    : accepted === null ? "None recorded"
+      : !hasAcceptedTime ? "Unavailable"
+        : `${state.overviewUnavailable ? "Last known · " : ""}${formatReportingTime(accepted)}`;
   panel.className = "admin-reconstruction";
   const heading = $("#admin-reconstruction-title");
   if (heading) heading.textContent = "Graph reconstruction";
@@ -3821,11 +3841,24 @@ function renderFullRefreshReconstruction(progress, panel, badge, details) {
     group.append(term, description);
     grid.append(group);
   };
-  metric("Refresh started", run === null ? "Not recorded" : formatReportingTime(run.startedAt));
+  metric("Latest accepted upload", acceptedLabel);
+  metric("Latest journal change", pipeline.ingestion.latestRecordedAt === null ? "None recorded"
+    : formatReportingTime(pipeline.ingestion.latestRecordedAt));
+  const v12Freshness = progress.v12Freshness;
+  metric("Latest stored v1.2 head update", !v12Freshness || v12Freshness.state === "unavailable" ? "Unavailable"
+    : v12Freshness.latestHeadUpdatedAt === null ? "None recorded" : formatReportingTime(v12Freshness.latestHeadUpdatedAt));
+  metric("Latest recorded v1.2 activation", !v12Freshness || v12Freshness.state === "unavailable" ? "Unavailable"
+    : v12Freshness.latestActivationRecordedAt === null ? "None recorded" : formatReportingTime(v12Freshness.latestActivationRecordedAt));
+  metric("Newest activated v1.2 range through", !v12Freshness || v12Freshness.state === "unavailable" ? "Unavailable"
+    : v12Freshness.latestActivatedThroughDay ?? "None recorded");
+  metric("Latest published evidence day", publication.latestEvidenceDay ?? "None recorded");
   metric("Refresh finished", run === null ? "Not recorded" : formatReportingTime(run.finishedAt));
+  metric("Refresh started", run === null ? "Not recorded" : formatReportingTime(run.startedAt));
   metric("Refresh kernel", run?.kernelId == null ? "Unavailable" : formatNumber(run.kernelId));
   metric("Recorded owners / owner-days", run === null ? "Unavailable" : `${formatNumber(run.owners)} / ${formatNumber(run.ownerDays)}`);
-  metric("Published daily heads", `${formatNumber(publication.publishedDays)}${publication.latestEvidenceDay === null ? "" : ` · latest ${publication.latestEvidenceDay}`}`);
+  metric("Published daily heads", formatNumber(publication.publishedDays));
+  metric("Unconsumed activation authorizations", pipeline.ingestion.pendingActivations === null
+    ? "Unavailable" : formatNumber(pipeline.ingestion.pendingActivations));
   const preview = publication.preview;
   metric("Graph preview", preview.state === "recorded" ? `Recorded · computed ${formatReportingTime(preview.computedAt)}`
     : preview.state === "not_recorded" ? "Not recorded" : `Unavailable · computed ${formatReportingTime(preview.computedAt)}`);
@@ -3835,7 +3868,29 @@ function renderFullRefreshReconstruction(progress, panel, badge, details) {
   const freshness = document.createElement("p");
   freshness.className = "admin-reconstruction-freshness";
   freshness.textContent = `${state.reconstructionProgressFailed ? "Progress read unavailable. " : ""}Observed ${formatTime(progress.generatedAt)}. Last recorded work does not establish current execution. No time estimate is available.`;
-  details.replaceChildren(grid, freshness);
+  const note = document.createElement("p");
+  note.textContent = "Activation time is the bridge receipt for a currently active v1.2 head. The newest range can belong to a different head and can include empty days. Journal changes can include other events. An accepted upload does not establish which evidence days were published.";
+  const warnings = [];
+  if (!state.overviewUnavailable && !state.reconstructionProgressFailed && hasAcceptedTime) {
+    if (pipeline.ingestion.latestRecordedAt !== null && acceptedMs > Date.parse(pipeline.ingestion.latestRecordedAt)) {
+      warnings.push("The latest accepted upload is newer than the latest journal change.");
+    } else if (pipeline.ingestion.latestRecordedAt === null) {
+      warnings.push("No ingestion journal change is recorded.");
+    }
+    if (publication.latestEvidenceDay !== null && new Date(acceptedMs).toISOString().slice(0, 10) > publication.latestEvidenceDay) {
+      warnings.push("The latest accepted upload is newer than the latest published evidence day.");
+    }
+    if (run !== null && acceptedMs > Date.parse(run.finishedAt)) {
+      warnings.push("The latest accepted upload arrived after the last recorded refresh finished.");
+    }
+  }
+  if (!state.reconstructionProgressFailed && pipeline.ingestion.pendingActivations > 0) {
+    warnings.push("Activation authorizations remain unconsumed.");
+  }
+  const warning = document.createElement("p");
+  warning.className = "admin-reconstruction-warning";
+  warning.textContent = warnings.join(" ");
+  details.replaceChildren(grid, ...(warnings.length ? [warning] : []), note, freshness);
 }
 
 function renderCurrentReconstructionProgress() {
@@ -3848,7 +3903,7 @@ function renderCurrentReconstructionProgress() {
   const badge = $("#admin-reconstruction-status");
   const details = $("#admin-reconstruction-details");
   if (!panel || !badge || !details) return;
-  if (progress.schemaVersion === 4) {
+  if ([4, 5].includes(progress.schemaVersion)) {
     renderFullRefreshReconstruction(progress, panel, badge, details);
     return;
   }
@@ -3970,6 +4025,8 @@ function renderOverviewUnavailable() {
   }
   if (state.reconstructionProgress === null) {
     renderReconstructionProgress(state.overview?.reconstruction, { stale: hasPreviousData });
+  } else if ([4, 5].includes(state.reconstructionProgress.schemaVersion)) {
+    renderCurrentReconstructionProgress();
   }
   const serviceState = $("#service-state");
   if (serviceState) {
@@ -4098,7 +4155,7 @@ const adminReadLanes = {
     },
   }),
   progress: createAdminReadLane({
-    read: async ({ signal }) => projectAdminReconstructionProgress(await request("/api/v1/admin/reconstruction-progress?detail=preparation", { signal })),
+    read: async ({ signal }) => readAdminReconstructionProgress(signal),
     publish: progress => {
       state.reconstructionProgress = progress;
       state.reconstructionProgressFailed = false;
