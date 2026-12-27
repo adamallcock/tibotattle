@@ -535,8 +535,62 @@ function documentationReferences(contents) {
   return references;
 }
 
+// Check literal examples only. Do not execute documentation or treat past
+// release notes, decisions and test receipts as instructions for this checkout.
+const SCRIPT_COMMAND = /(?<![\w./-])(p?npm)\s+(?:(?:--prefix|--dir|-C)(?:=|\s+)["']?([\w./-]+)["']?\s+)?(?:(run(?:-script)?)\s+)?([\w][\w:.-]*)/gu;
+
+function documentsCommands(path) {
+  return /^(?:README|AGENTS|SKILL|CONTRIBUTING|SUPPORT|SECURITY|PULL_REQUEST_TEMPLATE)\.md$/u.test(basename(path))
+    || /^docs\/(?:[^/]+\.md$|reference\/|runbooks\/)/u.test(path)
+    || path.startsWith(".github/ISSUE_TEMPLATE/")
+    || /^apps\/web\/public\/(?:docs|privacy)\.html$/u.test(path);
+}
+
+async function scriptManifests(root) {
+  const manifests = new Map();
+  // Only open known manifests, never a path supplied by a command example.
+  for (const dir of [".", "apps/worker", "apps/worker/cloud-run", "apps/worker/gcp-test"]) {
+    const path = posix.join(dir, "package.json");
+    const file = resolve(root, path);
+    const metadata = await lstatIfPresent(file);
+    if (!metadata?.isFile()) continue;
+    const { scripts } = JSON.parse(await readFile(file, "utf8"));
+    manifests.set(path, new Set(Object.keys(scripts ?? {}).filter((name) =>
+      typeof scripts[name] === "string" && scripts[name].trim())));
+  }
+  return manifests;
+}
+
+function validateScriptCommands(path, contents, manifests, failures) {
+  if (!documentsCommands(path)) return;
+  const status = parseFrontmatter(contents)?.get("status") ?? "";
+  if (OBSOLETE_AUTHORITY_STATUS.test(status)) return;
+  const worker = path.startsWith("apps/worker/") && basename(path) === "README.md";
+  for (const [index, line] of contents.split("\n").entries()) {
+    for (const [, manager, prefix, run, token] of line.matchAll(SCRIPT_COMMAND)) {
+      const name = token.replace(/\.+$/u, "");
+      // Accept explicit runs, test/start and namespaced pnpm shorthand.
+      if (!run && name !== "test" && name !== "start"
+          && !(manager === "pnpm" && name.includes(":"))) continue;
+      const manifest = posix.join(worker ? "apps/worker" : ".", prefix ?? ".", "package.json");
+      if (prefix && (posix.isAbsolute(prefix) || !manifests.has(manifest))) {
+        addFailure(failures, path, index + 1, `unknown package directory ${prefix}`);
+        continue;
+      }
+      // Runbooks switch between the root and Worker in prose. A prefix is
+      // always exact. Bare pnpm examples in runbooks use the root workspace.
+      const candidates = !prefix && manager === "npm" && path.startsWith("docs/runbooks/")
+        ? ["package.json", "apps/worker/package.json"] : [manifest];
+      if (!candidates.some((file) => manifests.get(file)?.has(name))) {
+        addFailure(failures, path, index + 1, `missing script ${name} in ${candidates.join(" or ")}`);
+      }
+    }
+  }
+}
+
 async function validateSourceReferences({
   root,
+  manifests,
   paths,
   failures,
 }) {
@@ -556,6 +610,7 @@ async function validateSourceReferences({
     }
     checkedFiles += 1;
     const contents = await readFile(sourceFile, "utf8");
+    if (manifests) validateScriptCommands(path, contents, manifests, failures);
     for (const reference of documentationReferences(contents)) {
       let decoded;
       try {
@@ -696,7 +751,9 @@ export async function validateDocumentation({
     }
   }
 
+  const manifests = linksOnly ? null : await scriptManifests(selectedRoot);
   const checkedSourceFiles = await validateSourceReferences({
+    manifests,
     root: selectedRoot,
     paths: sourceReferencePaths,
     failures,
@@ -704,6 +761,7 @@ export async function validateDocumentation({
 
   if (!linksOnly) {
     for (const [path, contents] of contentsByPath) {
+      validateScriptCommands(path, contents, manifests, failures);
       if (!path.startsWith("docs/")) continue;
       const dated = DATED_DOCUMENT.exec(basename(path));
       if (!dated) continue;
@@ -804,8 +862,8 @@ function usage() {
   console.log(`Usage: node tools/operations/validate-documentation.mjs [--links-only]
 
 Checks every tracked or unignored Markdown file. Local link targets and Markdown
-anchors must exist. The full check also validates dated-record frontmatter and
-the current-authority section in docs/README.md.`);
+anchors must exist. The full check also validates documented package scripts,
+dated-record frontmatter and the current-authority section in docs/README.md.`);
 }
 
 export async function main(argv = process.argv.slice(2)) {

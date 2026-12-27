@@ -160,6 +160,71 @@ test("full policy accepts valid links, snapshot metadata, and indexed authority"
   assert.deepEqual(result.failures, []);
 });
 
+test("current instructions resolve scripts in the right package without executing examples", async () => {
+  const selected = await fixture({
+    "package.json": JSON.stringify({ scripts: { check: "exit 1", "test:portable": "exit 1" } }),
+    "apps/worker/package.json": JSON.stringify({ scripts: { test: "exit 1", "edge:e2e:check": "exit 1" } }),
+    "apps/worker/cloud-run/package.json": JSON.stringify({ scripts: { build: "exit 1" } }),
+    "README.md": [
+      "Use `npm run check` and `pnpm test:portable`.",
+      "npm --prefix apps/worker run edge:e2e:check",
+      "npm --prefix apps/worker/cloud-run run build",
+      "npm --prefix apps/worker run test:portable",
+      "npm --prefix ../../elsewhere run check",
+      "pnpm install --frozen-lockfile",
+    ].join("\n"),
+    "apps/worker/README.md": [
+      "Run `npm run test:scale`.",
+      "```sh",
+      "npm test && npm --prefix cloud-run run build",
+      "npm run test:portable",
+      "```",
+    ].join("\n"),
+    "docs/README.md": "## Current authoritative documentation\n\n[Guide](./guide.md)\n",
+    "docs/guide.md": "---\nstatus: current\n---\nUse `pnpm run missing`.\n",
+    "docs/runbooks/operations.md": "npm --prefix apps/worker run test:scale\npnpm test:macos:source\n",
+    "docs/receipts/2026-08-27-run.md": frontmatter({
+      title: "Run", date: "2026-08-27", type: "receipt", status: "historical",
+    }) + "Ran `npm run retired`.\n",
+    "release-notes/0.1.0.md": "Ran `pnpm run retired`.\n",
+  });
+  const files = selected.files.filter((path) => path.endsWith(".md"));
+  const result = await validateDocumentation({ root: selected.root, files });
+  assert.deepEqual(result.failures, [
+    "apps/worker/README.md:1: missing script test:scale in apps/worker/package.json",
+    "apps/worker/README.md:4: missing script test:portable in apps/worker/package.json",
+    "docs/guide.md:4: missing script missing in package.json",
+    "docs/runbooks/operations.md:1: missing script test:scale in apps/worker/package.json",
+    "docs/runbooks/operations.md:2: missing script test:macos:source in package.json",
+    "README.md:4: missing script test:portable in apps/worker/package.json",
+    "README.md:5: unknown package directory ../../elsewhere",
+  ]);
+  const links = await validateDocumentation({ root: selected.root, files, linksOnly: true });
+  assert.deepEqual(links.failures, []);
+});
+
+test("public forms and help must use real scripts even when only the manifest changes", async () => {
+  const { root } = await fixture({
+    "package.json": JSON.stringify({ scripts: { "diagnose:dashboard": "exit 1" } }),
+    "docs/README.md": "## Current authoritative documentation\n\n[Guide](./guide.md)\n",
+    "docs/guide.md": "---\nstatus: current\n---\nGuide\n",
+    ".github/ISSUE_TEMPLATE/bug_report.yml": "description: Use `npm run diagnose:dashboard`.\n",
+    "apps/web/public/docs.html": "<code>npm run diagnose:dashboard</code>",
+  });
+  const options = {
+    root,
+    files: ["docs/README.md", "docs/guide.md"],
+    sourceFiles: [".github/ISSUE_TEMPLATE/bug_report.yml", "apps/web/public/docs.html"],
+  };
+  assert.deepEqual((await validateDocumentation(options)).failures, []);
+  await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { "diagnose:dashboard": " " } }));
+  assert.deepEqual((await validateDocumentation(options)).failures, [
+    ".github/ISSUE_TEMPLATE/bug_report.yml:1: missing script diagnose:dashboard in package.json",
+    "apps/web/public/docs.html:1: missing script diagnose:dashboard in package.json",
+  ]);
+  assert.deepEqual((await validateDocumentation({ ...options, linksOnly: true })).failures, []);
+});
+
 test("link validation reports missing files, missing anchors, and escapes", async () => {
   const selected = await fixture({
     "README.md": [
@@ -460,6 +525,7 @@ test("package, preflight, and CI all execute the full documentation gate", async
   assert.match(testLanes, /test\/documentation-governance\.test\.js/u);
   assert.match(workflow, /- "\*\.md"/u);
   assert.match(workflow, /- "\*\*\/\*\.md"/u);
+  assert.equal(workflow.split('- ".github/ISSUE_TEMPLATE/**"').length - 1, 2);
   assert.match(workflow, /^permissions:\n  contents: read$/mu);
   assert.match(
     workflow,
