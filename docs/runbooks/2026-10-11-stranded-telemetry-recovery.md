@@ -152,8 +152,13 @@ Every pending READY variant on deferred dates participates in negative session
 checks, even if a device selected an older version again. These variants cannot
 justify merging or accepting a new observation. The plan binds the ordered
 references and refuses more than two full domain vectors of deferred evidence
-without truncation. The service checks authority and expiry after the proof
-and again before consuming the token. A late refusal rolls back the entire write.
+without truncation. A participant lock can outlast an otherwise valid grant.
+The API checks grant expiry against the database clock before acknowledging
+day registration, chunk storage, plan issuance, a hold or a replay. For an
+accountless device the credential, ledger, owner and authorization must agree
+on the expiry instant. It checks authority and the predecessor after the
+proof and again before consuming the token. A late refusal rolls back the
+entire write.
 
 A changed prefix or intervening device head requires a new full proof.
 Appending later days alone leaves the original hold in force. If a correction
@@ -175,11 +180,17 @@ legacy complete-vector behavior.
 
 On automatic desktop sync, ordinary requests have 15 seconds. The v1.2
 activation request may use up to 105 seconds within a 150-second sync pass
-and the enclosing five-minute scheduler deadline. A proof can outlive the
-request, so a timeout still needs readback. Throttling and transient grant
+and the enclosing five-minute scheduler deadline. The edge normally waits
+100 seconds for origin headers, leaving time to deliver a timeout to the
+client. A proof can outlive either connection. On a lost response retain
+the staged journal, negotiate again and verify the committed day references
+under current authority. A refusal can leave a hold. A successful write
+can leave a head that the next pass acknowledges once. Only a confirmed
+receipt advances the client. Throttling and transient grant
 failures preserve bounded `Retry-After` delays and stop the pass. Only an
 absent capability route or an explicitly unsupported lifecycle permits the
-older protocol. The foreground scheduler still controls all retries. A history hold uses a paced retry and remains visible
+older protocol. The foreground scheduler controls retries. A history hold
+uses a paced retry and remains visible
 in sharing status and sanitized diagnostics. Changing the local publication or
 head requires revalidation of saved references. Following a negotiated
 manifest conflict, one fresh authenticated discovery response can prove a

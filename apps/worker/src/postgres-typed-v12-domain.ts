@@ -456,6 +456,19 @@ export function createPostgresTypedV12Domain(
   const authorityOptions = { schema: config };
   const classificationCatalog = postgresClassificationCatalogOption(options.classificationCatalog);
 
+  // The state lock can wait behind a whole-domain proof. Authority rows
+  // remain locked, but their time limits keep advancing during that wait.
+  const recheckAuthority = async (
+    client: PostgresClient, principal: PostgresTypedV12Principal, expiresAt?: Date | string,
+  ): Promise<string> => {
+    const clock = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+    const at = new Date(clock.rows[0]?.now ?? NaN).getTime();
+    if (!Number.isFinite(at) || (expiresAt !== undefined && !(new Date(expiresAt).getTime() > at))) {
+      throw conflict("state");
+    }
+    await assertPostgresTypedV12WriteAllowed(client, principal, at, authorityOptions);
+    return iso(at);
+  };
   const issuePredecessor = async (
     principal: PostgresTypedV12Principal,
     nowEpoch: number,
@@ -479,7 +492,10 @@ export function createPostgresTypedV12Domain(
           if (request.previousGenerationId !== state.generation_id
               || request.legacyFingerprint !== await predecessorFingerprint(principal, state)) throw conflict("state");
           const proposal = await selectSyncPlan(client, schema, principal, state.generation_id, request);
-          if (proposal && "state" in proposal) return proposal;
+          if (proposal && "state" in proposal) {
+            await recheckAuthority(client, principal);
+            return proposal;
+          }
           if (proposal) {
             selection = proposal;
             history = proposal.history;
@@ -591,6 +607,9 @@ export function createPostgresTypedV12Domain(
             legacyFingerprint, revision(state.input_revision), fromDay, throughDay,
             daysJson, now, expiresAt],
         );
+        // Keep the original request time as the upper bound on token life.
+        // A late refusal rolls back both pruning and insertion.
+        await recheckAuthority(client, principal);
         const predecessor: TelemetryV12DomainPredecessor = {
           schemaVersion: "telemetry-domain-predecessor-v1.2" as const,
           token, previousGenerationId: state.generation_id,
@@ -634,12 +653,7 @@ export function createPostgresTypedV12Domain(
       const readReplay = async (client: PostgresClient, state: StateRow): Promise<ActiveDomainRow | null> => {
         const current = await replayCurrentDomain(client, schema, principal, state, manifest);
         if (!current) return null;
-        // Locks serialize mutations but do not freeze credential expiry. A
-        // delayed receipt is valid only for a device still authorized now.
-        const clock = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
-        const at = new Date(clock.rows[0]?.now ?? NaN).getTime();
-        if (!Number.isFinite(at)) throw conflict("state");
-        await assertPostgresTypedV12WriteAllowed(client, principal, at, authorityOptions);
+        await recheckAuthority(client, principal);
         return current;
       };
       let preparedPublication = false;
@@ -740,6 +754,7 @@ export function createPostgresTypedV12Domain(
           );
           const current = unchanged.rows[0];
           if (current) {
+            await recheckAuthority(client, principal, predecessor.expires_at);
             return {
               ...activationResult(current, true),
               unchanged: true as const,
@@ -790,6 +805,7 @@ export function createPostgresTypedV12Domain(
               await client.query("ROLLBACK TO SAVEPOINT before_activation_proof");
               await rememberRekey(client, schema, principal, state.generation_id, error.rekeyThroughDay,
                 manifest.manifestDigest, selection?.plan.latestDays ?? manifest.days);
+              await recheckAuthority(client, principal, predecessor.expires_at);
               return { refused: "rekey" as const };
             }
             throw conflict(error.phase);
@@ -824,6 +840,7 @@ export function createPostgresTypedV12Domain(
               if (!await recheckExistingHold(client, schema, principal, state.generation_id, previous.day, manifest.days)) {
                 throw error;
               }
+              await recheckAuthority(client, principal, predecessor.expires_at);
               return { refused: "closure" as const };
             } finally {
               preciseQueryStageActive = false;
@@ -837,14 +854,7 @@ export function createPostgresTypedV12Domain(
         transactionQueryStage = "activation_publish";
         // The proof can run past a credential or predecessor expiry. Row
         // locks prevent revocation changes, but cannot stop the clock.
-        const publicationTime = async (): Promise<string> => {
-          const clock = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
-          const now = new Date(clock.rows[0]?.now ?? NaN);
-          if (!Number.isFinite(now.getTime())
-              || new Date(predecessor.expires_at).getTime() <= now.getTime()) throw conflict("state");
-          await assertPostgresTypedV12WriteAllowed(client, principal, now.getTime(), authorityOptions);
-          return now.toISOString();
-        };
+        const publicationTime = () => recheckAuthority(client, principal, predecessor.expires_at);
         const committedAt = await publicationTime();
         await client.query(
           `INSERT INTO ${table(schema, "telemetry_v12_domains")} (

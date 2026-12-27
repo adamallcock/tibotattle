@@ -247,12 +247,22 @@ async function runtimeRow(client: PostgresClient, schema: string): Promise<Runti
   return row;
 }
 
+// Registration and staging hold the authority rows FOR SHARE until commit.
+// Only time can invalidate that grant while waiting on the participant,
+// manifest or upload locks. Recheck it before acknowledging any write.
+async function checkLockedGrant(client: PostgresClient, expiresAt: number): Promise<void> {
+  const result = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+  const at = new Date(result.rows[0]?.now ?? NaN).getTime();
+  if (!Number.isFinite(at)) throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
+  if (!(expiresAt > at)) throw new ApiError(401, "DEVICE_AUTH_INVALID");
+}
+
 async function assertWriteAllowed(
   client: PostgresClient,
   schema: string,
   principal: PostgresTypedV12Principal,
   now: Date,
-): Promise<void> {
+): Promise<number> {
   if (typeof principal.participantId !== "string" || !PARTICIPANT.test(principal.participantId)
       || typeof principal.deviceId !== "string" || !PARTICIPANT.test(principal.deviceId)) {
     throw new ApiError(401, "DEVICE_AUTH_INVALID");
@@ -280,8 +290,9 @@ async function assertWriteAllowed(
     [principal.participantId, principal.deviceId],
   );
   const identity = authority.rows[0];
+  const deviceUntil = new Date(identity?.device_expires_at ?? NaN).getTime();
   if (!identity || identity.participant_state !== "active" || identity.device_state !== "active"
-      || new Date(identity.device_expires_at).getTime() <= now.getTime()
+      || !(deviceUntil > now.getTime())
       || identity.owner_kind !== identity.authority_kind) {
     throw new ApiError(401, "DEVICE_AUTH_INVALID");
   }
@@ -308,11 +319,13 @@ async function assertWriteAllowed(
         || grant.privacy_contract_version !== TELEMETRY_V12_PRIVACY_CONTRACT_VERSION) {
       throw new ApiError(403, "TELEMETRY_TRANSPORT_BLOCKED");
     }
-    return;
+    return deviceUntil;
   }
   if (identity.participant_consent_version !== null) {
     throw new ApiError(400, "TELEMETRY_REQUIRED");
   }
+  // Match the active-authority view in 0025 before any write, even a
+  // zero-chunk registration or predecessor without a typed-row trigger.
   const accountless = await client.query<{ enrollment_device_id: string }>(
     `SELECT authz.enrollment_device_id
        FROM ${table(schema, "accountless_v12_device_authorizations")} authz
@@ -338,6 +351,7 @@ async function assertWriteAllowed(
         AND ledger.state = 'active' AND ledger.expires_at = authz.expires_at
         AND ledger.expires_at > $6
         AND d.accountless_enrollment_device_id = authz.enrollment_device_id
+        AND d.expires_at = authz.expires_at
       FOR SHARE OF authz, owner, ledger`,
     [principal.participantId, principal.deviceId, TELEMETRY_V12_CONTRIBUTION_SCHEMA_VERSION,
       TELEMETRY_V12_FIELD_DICTIONARY_VERSION, TELEMETRY_V12_PRIVACY_CONTRACT_VERSION, now],
@@ -346,6 +360,7 @@ async function assertWriteAllowed(
       || accountless.rows[0]?.enrollment_device_id !== identity.enrollment_device_id) {
     throw new ApiError(403, "TELEMETRY_TRANSPORT_BLOCKED");
   }
+  return deviceUntil;
 }
 
 /**
@@ -421,7 +436,7 @@ export async function registerPostgresTypedV12DayManifest(
   const schema = schemaName(options);
   try {
     return await withPostgresMutation(pool, async (client) => {
-      await assertWriteAllowed(client, schema, principal, now);
+      const deviceExpiresAt = await assertWriteAllowed(client, schema, principal, now);
       // The future-day bound (decision 2026-10-12), after the device's own
       // authority and before any manifest row is read or written; a replay of
       // a manifest stored before the bound is refused the same way.
@@ -469,8 +484,10 @@ export async function registerPostgresTypedV12DayManifest(
                 >= row.expected_chunk_count) {
             throw new ApiError(409, "TELEMETRY_MANIFEST_INCOMPLETE");
           }
+          await checkLockedGrant(client, deviceExpiresAt);
           return manifestCandidate(reconciled.rows[0]);
         }
+        await checkLockedGrant(client, deviceExpiresAt);
         return manifestCandidate(row);
       }
       const existing = await client.query<ManifestRow>(
@@ -970,7 +987,7 @@ export async function persistPostgresTypedV12StagedChunk(
   const schema = schemaName(options);
   try {
     return await withPostgresMutation(pool, async (client) => {
-      await assertWriteAllowed(client, schema, principal, now);
+      const deviceExpiresAt = await assertWriteAllowed(client, schema, principal, now);
       // The future-day bound; the origin's handler applies it before the
       // object write too, so this guards every other caller.
       assertDayAdmissible(day, now);
@@ -1016,6 +1033,7 @@ export async function persistPostgresTypedV12StagedChunk(
           throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
         }
         await readyManifestIfComplete(client, schema, manifest, now);
+        await checkLockedGrant(client, deviceExpiresAt);
         return Object.freeze({ contributionId: existing.id, manifestId: manifest.id, chunkId: chunk.chunkId, replay: true });
       }
       if (manifest.state !== "staged") throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
@@ -1060,6 +1078,7 @@ export async function persistPostgresTypedV12StagedChunk(
       );
       if (consumed.rows.length !== 1) throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
       await readyManifestIfComplete(client, schema, manifest, now);
+      await checkLockedGrant(client, deviceExpiresAt);
       return Object.freeze({
         contributionId: metadata.chunkRowId,
         manifestId: manifest.id,

@@ -246,6 +246,7 @@ async function registerEmptyDay(context, principal, day, parserVersion = "synthe
 async function admitQuotaDay(context, principal, day, {
   registrationEpoch = Date.now(),
   readyEpoch = registrationEpoch,
+  stagePool = pool,
 } = {}) {
   const { table } = context;
   const nowEpoch = registrationEpoch;
@@ -310,7 +311,7 @@ async function admitQuotaDay(context, principal, day, {
   ]);
   await pool.query(`INSERT INTO ${table("pending_objects")}(contribution_id, object_key, object_kind)
     VALUES ($1,$2,'telemetry_v12')`, [chunkRowId, r2Key]);
-  await modules.persistPostgresTypedV12StagedChunk(pool, principal, chunk, {
+  await modules.persistPostgresTypedV12StagedChunk(stagePool, principal, chunk, {
     chunkRowId, r2Key, envelopeDigest, deviceUploadAuthorizationId: authorizationId,
   }, readyEpoch, context.options);
   const ready = await pool.query(`SELECT state, expected_chunk_count FROM ${table("telemetry_v12_day_manifests")}
@@ -2301,6 +2302,131 @@ test("an unrecognized owner-recovery ApiError fails the page closed instead of b
       "an unknown code cannot be reported as a manifest refusal or write an active head");
   });
 });
+
+async function setAccountlessExpiry(context, principal, remainingMs) {
+  const { rows: [times] } = await pool.query(`SELECT date_trunc('milliseconds',clock_timestamp()) AS started`);
+  const expires = new Date(times.started.getTime() + remainingMs);
+  for (const [table, column] of [["device_credentials", "id"], ["accountless_enrollment_ledger", "device_id"],
+    ["accountless_upload_owners", "enrollment_device_id"], ["accountless_v12_device_authorizations", "enrollment_device_id"]]) {
+    const result = await pool.query(`UPDATE ${context.table(table)} SET expires_at=$1 WHERE ${column}=$2`,
+      [expires, principal.deviceId]);
+    assert.equal(result.rowCount, 1);
+  }
+  return times.started.getTime();
+}
+
+for (const mode of ["discovery", "sync-plan"]) {
+  test("v1.2 predecessor rechecks device expiry after the participant lock: " + mode, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => {
+    await withSchema("v12issue", async (context) => {
+      const principal = await seedAccountlessDevice(context, "grant");
+      const day = await registerEmptyDay(context, principal, DAY_ONE);
+      const discovery = await context.domain.createPredecessor(principal);
+      const proposed = domainManifest(discovery, [day]);
+      const before = await devicePredecessors(context, principal);
+      const blocker = await pool.connect();
+      const sent = deferred();
+      const waiting = interleavingPool(pool, { beforeStateLock: sent });
+      const domain = modules.createPostgresTypedV12Domain(waiting, context.options);
+      let result;
+      try {
+        const start = await setAccountlessExpiry(context, principal, 500);
+        await blocker.query("BEGIN");
+        const locked = await blocker.query(`SELECT pg_backend_pid() AS pid
+          FROM ${context.table("community_analytical_input_versions")} WHERE participant_id=$1 FOR UPDATE`,
+        [principal.participantId]);
+        const operation = mode === "discovery" ? domain.createPredecessor(principal, start)
+          : domain.createSyncPlan(principal, {
+            schemaVersion: "telemetry-sync-plan-request-v1.2",
+            fromDay: proposed.fromDay, throughDay: proposed.throughDay,
+            daysDigest: sha256Hex(canonicalTelemetryV12Json(proposed.days)),
+            legacyFingerprint: discovery.legacyFingerprint, previousGenerationId: discovery.previousGenerationId,
+          }, start);
+        result = operation.then(() => ({ ok: true }), error => ({ ok: false, status: error.status, code: error.code }));
+        const pid = await rendezvous(sent.promise, result, "predecessor state lock");
+        await waitForStateLockWait(pid, locked.rows[0].pid);
+        await blocker.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM
+          (expires_at-clock_timestamp())))) FROM ${context.table("device_credentials")} WHERE id=$1`,
+        [principal.deviceId]);
+        await blocker.query("COMMIT");
+        assert.deepEqual(await result, { ok: false, status: 401, code: "DEVICE_AUTH_INVALID" });
+        assert.deepEqual(await devicePredecessors(context, principal), before);
+      } finally {
+        await blocker.query("ROLLBACK").finally(() => blocker.release());
+        if (result) await boundedDrain([result], "predecessor cleanup").finally(() => waiting.discardActive());
+      }
+    });
+  });
+}
+
+test("v1.2 registration cannot make a new day ready under an expired device grant", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema("v12late", async (context) => {
+    const principal = await seedAccountlessDevice(context, "late");
+    const before = await snapshot(context);
+    const expires = await setAccountlessExpiry(context, principal, 0);
+    await assert.rejects(registerEmptyDay(context, principal, DAY_ONE, "expired", expires - 1),
+      { status: 401, code: "DEVICE_AUTH_INVALID" });
+    assert.equal((await pool.query(`SELECT 1 FROM ${context.table("telemetry_v12_day_manifests")}`)).rowCount, 0);
+    assert.deepEqual(await snapshot(context), before);
+  });
+});
+
+test("v1.2 inconsistent accountless expiry is blocked before registration and discovery", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema("v12split", async context => {
+    const principal = await seedAccountlessDevice(context, "split");
+    await pool.query(`UPDATE ${context.table("device_credentials")} SET expires_at=expires_at + interval '2 days'
+      WHERE id=$1`, [principal.deviceId]);
+    const blocked = { status: 403, code: "TELEMETRY_TRANSPORT_BLOCKED" };
+    await assert.rejects(registerEmptyDay(context, principal, DAY_ONE), blocked);
+    await assert.rejects(context.domain.createPredecessor(principal), blocked);
+    assert.equal((await pool.query(`SELECT 1 FROM ${context.table("telemetry_v12_day_manifests")}`)).rowCount, 0);
+    assert.equal((await devicePredecessors(context, principal)).length, 0);
+  });
+});
+
+for (const mode of ["social", "accountless"]) {
+  test("v1.2 grant expiry rolls back a staged chunk and upload receipt: " + mode, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => {
+    await withSchema("v12latechunk", async context => {
+      const principal = mode === "accountless" ? await seedAccountlessDevice(context, "latechunk")
+        : await seedDevice(context, await seedParticipant(context, "latechunk"), "latechunk");
+      // Advance the final clock read only. All writes, row locks and the
+      // transaction rollback run on the disposable PostgreSQL connection.
+      let checks = 0;
+      const stagePool = {
+        async connect() {
+          const client = await pool.connect();
+          return {
+            async query(text, ...args) {
+              const result = await client.query(text, ...args);
+              if (text === "SELECT clock_timestamp() AS now") {
+                checks++;
+                result.rows = [{ now: new Date(Date.now() + 31 * 24 * HOUR_MS) }];
+              }
+              return result;
+            },
+            release: (...args) => client.release(...args),
+          };
+        },
+      };
+      await assert.rejects(admitQuotaDay(context, principal, DAY_ONE, { stagePool }),
+        { status: 401, code: "DEVICE_AUTH_INVALID" });
+      assert.equal(checks, 1);
+      const states = async name => (await pool.query(`SELECT state FROM ${context.table(name)}`)).rows;
+      assert.deepEqual(await states("telemetry_v12_day_manifests"), [{ state: "staged" }]);
+      assert.deepEqual(await states("device_upload_authorizations"), [{ state: "consuming" }]);
+      for (const table of ["telemetry_v12_chunks", "telemetry_v12_typed_records"]) {
+        assert.equal((await pool.query(`SELECT 1 FROM ${context.table(table)}`)).rowCount, 0);
+      }
+    });
+  });
+}
 
 async function negotiateVector(context, principal, days) {
   const before = await context.domain.createPredecessor(principal);

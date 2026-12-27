@@ -1600,7 +1600,7 @@ test("S5 v1.2: accountless sync holds a re-key and activates only the clean suff
   assert.equal(await journal(), priorJournal + 1);
 });
 
-test("S5 v1.2: a disconnected activation still records the re-key hold", {
+test("S5 v1.2: a disconnected activation still records the re-key hold and recovers a lost scoped commit", {
   skip: SKIP, timeout: LONG,
 }, async () => {
   const f = await fixture();
@@ -1620,22 +1620,29 @@ test("S5 v1.2: a disconnected activation still records the re-key hold", {
     assert.fail(`timed out waiting for ${description}`);
   }
   let disconnected = false;
+  let publishing = false;
   let refusedDigest;
   let interruptionError;
   const interrupt = async (url, init) => {
     if (!new URL(url).pathname.endsWith("/domain-activate")) return laboratory(url, init);
     assert.equal(disconnected, false);
-    refusedDigest = JSON.parse(init.body).manifestDigest;
+    if (!publishing) refusedDigest = JSON.parse(init.body).manifestDigest;
     const lock = await f.base.connect();
     const controller = new AbortController();
     let pending;
     try {
       await lock.query("BEGIN");
-      // This row is locked inside classification preparation, after authority,
-      // predecessor and ready-manifest validation. No other owner is blocked.
-      const locked = await lock.query(`SELECT 1 FROM ${f.t("telemetry_v11_domain_heads")}
-        WHERE participant_id=$1 FOR UPDATE`, [device.participantId]);
-      assert.equal(locked.rowCount, 1);
+      if (publishing) {
+        // In this isolated schema, let all reads and classification finish
+        // but hold the first head INSERT until the connection has gone away.
+        await lock.query(`LOCK TABLE ${f.t("telemetry_v12_domain_heads")} IN SHARE MODE`);
+      } else {
+        // Pause classification preparation after validation of the first
+        // proposal, which must be refused even if the response is lost.
+        const locked = await lock.query(`SELECT 1 FROM ${f.t("telemetry_v11_domain_heads")}
+          WHERE participant_id=$1 FOR UPDATE`, [device.participantId]);
+        assert.equal(locked.rowCount, 1);
+      }
       const headers = new Headers(init.headers);
       const token = f.frontEnd.mintToken(EDGE_E2E_INVOKER).split(".").slice(0, 2).join(".");
       headers.set("x-serverless-authorization", `Bearer ${token}.SIGNATURE_REMOVED_BY_GOOGLE`);
@@ -1647,8 +1654,10 @@ test("S5 v1.2: a disconnected activation still records the re-key hold", {
       }).then(response => ({ response }), error => ({ error }));
       await waitFor(async () => (await f.base.query(`SELECT 1 FROM pg_stat_activity
         WHERE application_name='edge-e2e-origin-primary' AND wait_event_type='Lock'
-          AND query LIKE $1 AND query LIKE '%FOR UPDATE%'`, [`%${f.schema}%telemetry_v11_domain_heads%`])).rowCount === 1,
-      "the origin classification proof to wait on its owner head");
+          AND query LIKE $1 AND query LIKE $2`, publishing
+        ? [`%${f.schema}%telemetry_v12_domain_heads%`, "%INSERT INTO%"]
+        : [`%${f.schema}%telemetry_v11_domain_heads%`, "%FOR UPDATE%"])).rowCount === 1,
+      publishing ? "the clean head insert" : "the origin classification proof to wait on its owner head");
       controller.abort();
       const result = await pending;
       assert.equal(result.error?.name, "AbortError", "the HTTP response was lost");
@@ -1670,11 +1679,25 @@ test("S5 v1.2: a disconnected activation still records the re-key hold", {
     WHERE participant_id=$1 AND device_id=$2 AND held_through_day=$3::date AND refused_manifest_digest=$4`,
   [device.participantId, device.deviceId, oldDay, refusedDigest])).rowCount === 1, "the durable re-key hold");
   assert.equal((await v12Counts(f, device.participantId)).domains, 0);
+  publishing = true;
+  disconnected = false;
+  const lostReceipt = await sync(interrupt);
+  assert.equal(disconnected, true, interruptionError?.stack);
+  assert.equal(lostReceipt.failure.code, "service_unavailable");
+  assert.equal(lostReceipt.domainGenerationId, null);
+  assert.equal(lostReceipt.daysSynced, 0);
+  assert.equal(lostReceipt.acknowledgedThroughDay, null);
+  await waitFor(async () => (await v12Counts(f, device.participantId)).domains === 1, "the committed clean suffix");
+  const committed = await v12Counts(f, device.participantId);
   const recovered = await sync(laboratory);
   assert.equal(recovered.status, "partial", JSON.stringify(recovered.failure));
   assert.equal(recovered.daysSynced, 1);
   assert.equal(recovered.daysPending, 1);
+  assert.equal(recovered.acknowledgedThroughDay, null);
+  assert.equal(recovered.activationAccepted, false);
+  assert.ok(recovered.domainGenerationId);
   const counts = await v12Counts(f, device.participantId);
+  assert.deepEqual(counts, committed);
   const replay = await sync(laboratory);
   assert.equal(replay.domainGenerationId, recovered.domainGenerationId);
   assert.deepEqual(await v12Counts(f, device.participantId), counts);
