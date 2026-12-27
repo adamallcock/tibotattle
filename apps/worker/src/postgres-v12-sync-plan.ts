@@ -134,8 +134,38 @@ export async function clearCoveredRekey(client: PostgresClient, schema: string,
   );
 }
 
-/** The participant cannot choose the boundary or switch to another READY
- * variant. Rebuild the same immutable vector under the lock at activation.
+/** A duplicate registration returns an existing immutable manifest. Its
+ * creation time cannot tell us which version this device just registered.
+ * The participant lock covers this read and the ordinary READY inventory.
+ * The owner maintenance path always keeps its own creation-order policy. */
+async function registeredDays(client: PostgresClient, schema: string, principal: PostgresTypedV12Principal,
+  created: OwnerPlan["latestDays"]): Promise<OwnerPlan["latestDays"]> {
+  const rows = (await client.query<{ day: string; id: string | null; digest: string }>(
+    `SELECT to_char(r.chunk_day,'YYYY-MM-DD') AS day, m.id, r.manifest_digest AS digest
+       FROM ${schema}.${quotePostgresIdentifier("telemetry_v12_day_registrations")} r
+       LEFT JOIN ${schema}.${quotePostgresIdentifier("telemetry_v12_day_manifests")} m
+         ON m.participant_id=r.participant_id AND m.device_id=r.device_id
+        AND m.chunk_day=r.chunk_day AND m.manifest_digest=r.manifest_digest AND m.state='ready'
+      WHERE r.participant_id=$1 AND r.device_id=$2 ORDER BY r.chunk_day LIMIT $3`,
+    [principal.participantId, principal.deviceId, MAX_TELEMETRY_V12_DOMAIN_DAYS + 1],
+  )).rows;
+  if (!rows.length) return created;
+  if (rows.length > created.length) conflict();
+  const byDay = new Map(rows.map(row => [row.day, row]));
+  if (byDay.size !== rows.length) conflict();
+  const result = created.map(day => {
+    const selected = byDay.get(day.day);
+    if (!selected) return day;
+    if (!selected.id || !GENERATION.test(selected.id) || !DIGEST.test(selected.digest)) conflict();
+    byDay.delete(day.day);
+    return { day: day.day, manifestId: selected.id, manifestDigest: selected.digest };
+  });
+  if (byDay.size) conflict();
+  return result;
+}
+
+/** The participant cannot choose the boundary or substitute another
+ * unregistered variant. Rebuild the same vector under the lock at activation.
  * A fully held plan has no predecessor token and never calls activation. */
 export async function selectSyncPlan(client: PostgresClient, schema: string,
   principal: PostgresTypedV12Principal, generationId: string | null, request?: SyncPlanRequest):
@@ -149,7 +179,8 @@ export async function selectSyncPlan(client: PostgresClient, schema: string,
   if (hold && (!isReconciliationDay(hold.held) || !DIGEST.test(hold.refused) || !DIGEST.test(hold.evidence))) conflict();
   if (request && hold && (hold.held < request.fromDay || hold.held > request.throughDay)) conflict();
   if (!request && !hold) conflict();
-  const { latestDays, earliestDays } = await readV12OwnerPlan(client, schema, principal);
+  const { latestDays: created, earliestDays } = await readV12OwnerPlan(client, schema, principal);
+  const latestDays = await registeredDays(client, schema, principal, created);
   if (request && (latestDays.length !== (Date.parse(request.throughDay) - Date.parse(request.fromDay)) / DAY + 1
       || request.fromDay !== latestDays[0]?.day || request.throughDay !== latestDays.at(-1)?.day
       || request.daysDigest !== await sha256Hex(canonicalTelemetryV12Json(latestDays)))) conflict();
@@ -173,7 +204,7 @@ export async function selectSyncPlan(client: PostgresClient, schema: string,
     return { schemaVersion: RESPONSE, state: "held", daysDigest: request.daysDigest, heldThroughDay: request.throughDay };
   }
   const history = { reconcileFromDay: new Date(Date.parse(hold.held) + DAY).toISOString().slice(0, 10), generationId };
-  const plan = scopedV12Plan(latestDays, earliestDays, accepted, history);
+  const plan = await scopedV12Plan(client, schema, principal, latestDays, earliestDays, accepted, history);
   return { history, heldThroughDay: hold.held, refusedManifestDigest: hold.refused, plan };
 }
 

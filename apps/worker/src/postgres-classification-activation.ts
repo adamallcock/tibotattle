@@ -204,7 +204,8 @@ function v12ChunkScope(s: string, candidate: boolean): string {
 function v12BatchSql(s: string): string {
   return `SELECT record.id,CASE record.stream WHEN 'usage' THEN 1 WHEN 'session' THEN 3 ELSE 2 END AS stream,
       record.occurrence_id,record.observed_at_ms,record.observed_day,record.canonical_digest,
-      record.provider_id,usage.model_id,usage.session_id,chunk.device_id AS source_device_id
+      record.provider_id,usage.model_id,usage.session_id,chunk.device_id AS source_device_id,
+      chunk.manifest_id AS source_manifest_id
     FROM ${work("v12_chunks")} chunk
     JOIN LATERAL (
       SELECT id,stream,occurrence_id,observed_at_ms,observed_day,canonical_digest,provider_id,manifest_id
@@ -398,14 +399,12 @@ class ClassificationWork {
    * machine's own (a random Codex session id or a salted stand-in), so a twin
    * across device ids is the same machine's. For v1.2 it also holds the usage
    * and session records of the participant's current head generation
-   * (source_12) that belong to another retained device, so a re-paired
-   * machine cannot re-key its old device's v1.2 history while that history
-   * is the head. Older generations are not legacy; the exemption above still
-   * reads them, so this subset only loses recall. Quota legacy stays this
-   * device's v1.1: a quota record names no session, so another device's
-   * observation at the same instant, limit and slot is no evidence of the
-   * same one. v1 quota is excluded (V1_STABLE_STREAMS): its id change is
-   * designed.
+   * (source_12) from other retained devices' heads and this device's
+   * accepted generations. An unaccepted READY version of this device is
+   * never a source of re-key evidence. Quota legacy is limited to this
+   * device's v1.1 and accepted v1.2: another device's observation at the
+   * same instant, limit and slot is no evidence of the same one. v1 quota
+   * is excluded (V1_STABLE_STREAMS): its id change is designed.
    *
    * The working sets have no indexes, so the statements over them (the twin
    * statement, the session link and the v1.1 history probe) run with nested
@@ -427,11 +426,25 @@ class ClassificationWork {
         FROM (${v12RetainedAuthorizationScopeSql(this.s, "now()", "reader")}) retained
        WHERE retained.participant_id=$1 AND retained.device_id<>$2 ORDER BY retained.device_id`,
       [this.input.participantId, this.input.deviceId]))).rows.map(row => String(row.device_id)) : [];
-    const legacy = [`SELECT ${columns} FROM ${v1} WHERE stream IN (${V1_STABLE_STREAMS})`];
+    const legacy = [`SELECT ${columns},10 AS source_format,false AS own_v12 FROM ${v1} WHERE stream IN (${V1_STABLE_STREAMS})`];
+    // source_12 also contains the earliest READY predecessor used by the
+    // closure proof. Only manifests from accepted generations can establish
+    // a same-device re-key hold.
+    const acceptedDeviceManifests = (device: string, participant: string) => `
+      SELECT day.manifest_id
+        FROM ${t(this.s,"telemetry_v12_domains")} generation
+        JOIN ${t(this.s,"telemetry_v12_domain_days")} day ON day.generation_id=generation.id
+        JOIN ${t(this.s,"telemetry_v12_day_manifests")} manifest ON manifest.id=day.manifest_id
+         AND manifest.participant_id=generation.participant_id AND manifest.device_id=generation.device_id
+         AND manifest.chunk_day=day.observed_day AND manifest.manifest_digest=day.manifest_digest
+         AND manifest.state='ready'
+       WHERE generation.participant_id=${participant} AND generation.device_id=${device}`;
     if (v12) {
       const v12Source = await this.source(12);
-      legacy.push(`SELECT ${columns} FROM ${v11} WHERE stream IN (${V1_STABLE_STREAMS}) OR source_device_id=$1`,
-        `SELECT ${columns} FROM ${v12Source} WHERE stream IN (1,3) AND source_device_id=ANY($2::text[])`);
+      legacy.push(`SELECT ${columns},11 AS source_format,false AS own_v12 FROM ${v11} WHERE stream IN (${V1_STABLE_STREAMS}) OR source_device_id=$1`,
+        `SELECT ${columns},12 AS source_format,source_device_id=$1 AS own_v12 FROM ${v12Source}
+          WHERE (stream IN (1,3) AND source_device_id=ANY($2::text[]))
+             OR (source_device_id=$1 AND source_manifest_id IN (${acceptedDeviceManifests("$1","$3")}))`);
     }
     const candidate = work("candidate"), pairs = work("rekey_twins");
     const nestloop = await this.setting("enable_nestloop", "rekey_planner_read");
@@ -442,25 +455,30 @@ class ClassificationWork {
     // id, which no session id is (2 to 257 bytes), so the key stays hashable.
     // Quota pairs carry the dropped legacy record, session pairs its session.
     // A usage pair is final here: its token quantities are not compared.
+    // Own v1.2 references establish the dropped side. A candidate already
+    // present in that history is still evaluated by the accepted-history
+    // probe, alongside twins found against older formats or other devices.
     let remaining = number((await this.stages.run("rekey_pairs_ctas", () => this.client.query(`CREATE TEMP TABLE ${pairs} ON COMMIT DROP AS
       WITH rekeyed_legacy AS NOT MATERIALIZED (${legacy.join(" UNION ALL ")}),
       dropped AS MATERIALIZED (SELECT DISTINCT legacy.stream,legacy.observed_day,legacy.observed_at_ms,
           COALESCE(legacy.session_id,''::bytea) AS session_key,CASE legacy.stream WHEN 2 THEN legacy.id END AS legacy_id,
+          CASE legacy.stream WHEN 2 THEN legacy.source_format END AS legacy_format,
           CASE legacy.stream WHEN 3 THEN legacy.occurrence_id END AS legacy_session
         FROM rekeyed_legacy legacy WHERE NOT EXISTS (SELECT 1 FROM ${candidate} kept WHERE kept.stream=legacy.stream
           AND kept.observed_day=legacy.observed_day AND kept.occurrence_id=legacy.occurrence_id))
-      SELECT twin.id,twin.stream,twin.observed_day,twin.observed_at_ms,twin.occurrence_id,dropped.legacy_id,dropped.legacy_session
+      SELECT twin.id,twin.stream,twin.observed_day,twin.observed_at_ms,twin.occurrence_id,dropped.legacy_id,dropped.legacy_format,dropped.legacy_session
         FROM ${candidate} twin JOIN dropped ON dropped.stream=twin.stream AND dropped.observed_day=twin.observed_day
          AND dropped.observed_at_ms=twin.observed_at_ms AND dropped.session_key=COALESCE(twin.session_id,''::bytea)
-       WHERE NOT EXISTS (SELECT 1 FROM rekeyed_legacy matched WHERE matched.stream=twin.stream
-           AND matched.occurrence_id=twin.occurrence_id)`, v12 ? [this.input.deviceId, others] : []))).rowCount);
+       WHERE NOT EXISTS (SELECT 1 FROM rekeyed_legacy matched WHERE NOT matched.own_v12 AND matched.stream=twin.stream
+           AND matched.occurrence_id=twin.occurrence_id)`, v12 ? [this.input.deviceId, others, this.input.participantId] : []))).rowCount);
     this.built.add("rekey_twins");
     let introduced = 0;
     let throughDay: string | undefined;
     if (remaining > 0) {
       await this.stages.run("rekey_pairs_analyze", () => this.client.query(`ANALYZE ${pairs}`));
-      const streams = new Set((await this.stages.run("rekey_streams", () => this.client.query<{stream:number}>(`SELECT DISTINCT stream FROM ${pairs}`)))
-        .rows.map(row => Number(row.stream)));
+      const pairKinds = (await this.stages.run("rekey_streams", () => this.client.query<{stream:number;legacy_format:number|null}>(
+        `SELECT DISTINCT stream,legacy_format FROM ${pairs}`))).rows;
+      const streams = new Set(pairKinds.map(row => Number(row.stream)));
       if (streams.has(3)) {
         // A retained occurrence on an earlier, deferred day may be the
         // only evidence linking a session to its new ID. Load it only for
@@ -477,7 +495,9 @@ class ClassificationWork {
         const usage = [`SELECT occurrence_id,session_id FROM ${v1} WHERE stream=1`];
         if (v12) {
           usage.push(`SELECT occurrence_id,session_id FROM ${v11} WHERE stream=1`,
-            `SELECT occurrence_id,session_id FROM ${work("source_12")} WHERE stream=1 AND source_device_id=ANY($1::text[])`);
+            `SELECT occurrence_id,session_id FROM ${work("source_12")} WHERE stream=1
+              AND (source_device_id=ANY($1::text[]) OR (source_device_id=$2
+                AND source_manifest_id IN (${acceptedDeviceManifests("$2","$3")})))`);
         }
         remaining -= number((await this.stages.run("rekey_session_links", () => this.client.query(`WITH linked AS MATERIALIZED (
             SELECT DISTINCT old_usage.session_id AS legacy_session,new_usage.session_id AS twin_session
@@ -487,20 +507,23 @@ class ClassificationWork {
                AND new_usage.session_id IN (SELECT occurrence_id FROM ${pairs} WHERE stream=3))
           DELETE FROM ${pairs} pair WHERE pair.stream=3 AND NOT EXISTS (SELECT 1 FROM linked
             WHERE linked.legacy_session=pair.legacy_session AND linked.twin_session=pair.occurrence_id)`,
-        v12 ? [others] : []))).rowCount);
+        v12 ? [others, this.input.deviceId, this.input.participantId] : []))).rowCount);
       }
       // The quota lookup and the v1.2 history probe probe primary keys: the
       // planner default from here. The v1.1 probe keeps nested loops off.
       if (v12) await this.stages.run("rekey_nestloop_restore", () => planner(nestloop));
       if (streams.has(2)) {
-        // Quota legacy is v1.1 only, so only a v1.2 activation has quota
-        // pairs. Both share the v1.2 dictionary, so limit and slot ids
-        // compare. A pair is dropped only when both detail rows exist and
-        // differ; one missing a detail row stays a twin.
-        remaining -= number((await this.stages.run("rekey_quota_filter", () => this.client.query(`DELETE FROM ${pairs} pair
-          USING ${t(this.s,"typed_telemetry_quota")} legacy_quota,${t(this.s,"telemetry_v12_typed_quota")} twin_quota
-          WHERE pair.stream=2 AND legacy_quota.record_id=pair.legacy_id AND twin_quota.record_id=pair.id
-            AND (legacy_quota.limit_id<>twin_quota.limit_id OR legacy_quota.slot_id<>twin_quota.slot_id)`))).rowCount);
+        // A pair is dropped only when both detail rows exist and differ.
+        // The source format selects the detail table because the two
+        // physical record ID sequences are independent.
+        for (const format of [11, 12] as const) {
+          if (!pairKinds.some(pair => pair.stream === 2 && pair.legacy_format === format)) continue;
+          const legacyQuota = t(this.s, format === 11 ? "typed_telemetry_quota" : "telemetry_v12_typed_quota");
+          remaining -= number((await this.stages.run("rekey_quota_filter", () => this.client.query(`DELETE FROM ${pairs} pair
+            USING ${legacyQuota} legacy_quota,${t(this.s,"telemetry_v12_typed_quota")} twin_quota
+            WHERE pair.stream=2 AND pair.legacy_format=${format} AND legacy_quota.record_id=pair.legacy_id AND twin_quota.record_id=pair.id
+              AND (legacy_quota.limit_id<>twin_quota.limit_id OR legacy_quota.slot_id<>twin_quota.slot_id)`))).rowCount);
+        }
       }
     }
     if (remaining > 0) {

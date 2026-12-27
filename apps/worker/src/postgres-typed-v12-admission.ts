@@ -432,6 +432,20 @@ export async function registerPostgresTypedV12DayManifest(
             || integer(row.expected_chunk_count, 0, MAX_TELEMETRY_V12_DAY_CHUNKS) !== manifest.chunks.length) {
           throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
         }
+        // Registration A -> B -> A reuses A's immutable row. Remember the
+        // device's choice when a day has variants. This runs under the
+        // admission lock and rolls back on any later integrity failure.
+        await client.query(
+          `INSERT INTO ${table(schema, "telemetry_v12_day_registrations")} AS selected
+             (participant_id, device_id, chunk_day, manifest_digest)
+           SELECT $1, $2, $3::date, $4 WHERE EXISTS (
+             SELECT 1 FROM ${table(schema, "telemetry_v12_day_manifests")}
+              WHERE participant_id=$1 AND device_id=$2 AND chunk_day=$3::date AND manifest_digest<>$4)
+           ON CONFLICT (participant_id, device_id, chunk_day) DO UPDATE
+             SET manifest_digest=EXCLUDED.manifest_digest
+           WHERE selected.manifest_digest<>EXCLUDED.manifest_digest`,
+          [principal.participantId, principal.deviceId, manifest.day, manifest.manifestDigest],
+        );
         // Imported staged candidates can already hold their complete typed
         // record vector. Use the admission integrity checks and ready trigger;
         // matching chunk counts alone never justify a ready receipt.

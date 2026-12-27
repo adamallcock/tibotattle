@@ -789,12 +789,17 @@ steps retain SQL and bind values for plan reconstruction. Timings depend on
 the machine. Migration, image rollout and installed-client acceptance remain
 separate operational gates.
 
-## GCP primary migration 0081 and negotiated v1.2 sync
+## GCP primary migrations 0081 and 0082 and negotiated v1.2 sync
 
 `0081_telemetry_v12_activation_holds.sql` adds a device-scoped advisory hold
 for the last conflicting day and refused manifest digest. Proof writes roll
 back before the hold is recorded. The row follows participant and device
 erasure and cannot authorize activation.
+
+`0082_telemetry_v12_day_registrations.sql` remembers the last explicitly
+registered manifest when a device has variants for one day. Re-registering a
+previous version reuses its immutable row. The reference follows that row on
+deletion and carries no permission to remove accepted observations.
 
 The authenticated predecessor route advertises plan support with
 `x-tibotattle-sync-plan: v1`. The closed plan request binds the complete

@@ -2470,7 +2470,7 @@ async function rekeyRefusal(context, format, principal, manifest, token, label) 
 }
 
 /** Plan a captured guard statement over synthetic working sets of `rows` rows, then roll back. */
-async function syntheticGuardPlan(text, deviceId, rows) {
+async function syntheticGuardPlan(text, { participantId, deviceId }, rows) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -2483,13 +2483,15 @@ async function syntheticGuardPlan(text, deviceId, rows) {
         SELECT i::bigint AS id,(i%3+1)::${streamType} AS stream,decode(md5(i::text),'hex') AS occurrence_id,
           (1780000000000+i*1000)::bigint AS observed_at_ms,((1780000000000+i*1000)/${DAY_MS})::integer AS observed_day,
           CASE WHEN i%3=0 THEN decode(md5('session:'||(i/500)),'hex') END AS session_id,
-          $1::text AS source_device_id FROM generate_series(1,$2::integer) i`, [deviceId, rows]);
+          CASE WHEN i%2=0 THEN $1::text ELSE 'synthetic-another-device' END AS source_device_id,
+          md5(i::text) AS source_manifest_id
+          FROM generate_series(1,$2::integer) i`, [deviceId, rows]);
       await client.query(`ANALYZE pg_temp."classification_${name}"`);
     }
-    // Only a v1.2 twin statement binds the device (its quota legacy is the
-    // device's) and the other retained devices (here the synthetic v1.2 set's
-    // own, so that branch contributes every row to the plan).
-    const values = /\$2\b/u.test(text) ? [deviceId, [deviceId]] : /\$1\b/u.test(text) ? [deviceId] : [];
+    // Keep all v1.2 working sets in the plan, including the participant's
+    // accepted-manifest lookup for its own device. The production list of
+    // other devices is bound separately.
+    const values = [deviceId, ["synthetic-another-device"], participantId];
     return (await client.query(`EXPLAIN (FORMAT JSON) ${text}`, values)).rows[0]["QUERY PLAN"][0].Plan;
   } finally {
     await client.query("ROLLBACK");
@@ -2555,11 +2557,10 @@ test("v1.2 activation refuses a same-instant re-key of this device's accepted v1
     assert.equal(accepted.usage.get(today).length, 4, "each preserved occurrence counts once");
     assert.ok(accepted.usage.get(today).every(row => JSON.parse(row.recordJson)?.modelId === MODEL));
 
-    // (a) The third event re-parsed under a new id at the same instant. The
-    // same-day closure passes (the earliest READY day's ids are all kept), so
-    // only the guard stands between this and a double count: with the guard
-    // bypassed it commits and the union counts five occurrences for four
-    // events. It refuses before any pair work and nothing is written.
+    // (a) The third event has a new id at the same instant. The earliest
+    // READY day alone would admit it and the union would count five events
+    // instead of four. The re-key check runs before pair work or the
+    // additional closure over the accepted append.
     const rekeyed = await fresh([await v12Day([known(legacy[0]), known(legacy[1]),
       known({ ...legacy[2], eventId: rekeyedId("v11") }), known(v11At(today, 3))])]);
     assert.equal((await rekeyRefusal(context, 12, principal, rekeyed.manifest, rekeyed.predecessor.token, "v1.1 re-key"))
@@ -2569,7 +2570,7 @@ test("v1.2 activation refuses a same-instant re-key of this device's accepted v1
     // The same statement plans as set joins over large working sets (the
     // kept anti-join, the same-instant-and-session join and the legacy-id
     // anti-join), never a per-row rescan of the candidate.
-    const joins = [...planNodes(await syntheticGuardPlan(guard, principal.deviceId, 20_000))]
+    const joins = [...planNodes(await syntheticGuardPlan(guard, principal, 20_000))]
       .filter(node => /Join|Nested Loop/u.test(node["Node Type"]));
     assert.ok(joins.length >= 3, `the twin statement joins three times (${joins.length})`);
     for (const node of joins) {
@@ -2586,7 +2587,13 @@ test("v1.2 activation refuses a same-instant re-key of this device's accepted v1
     const siblingProof = await proofParity(context, 12, principal, sibling.manifest, sibling.predecessor.token, ACCEPTED,
       "another session at a dropped event's instant");
     assert.deepEqual(historyProbes(siblingProof.live.statements), [], "a different session is no twin");
-    assert.equal((await context.domain.activate(principal, sibling.manifest)).replay, false);
+    // The later v1.2 generation accepted the third event in (c). This
+    // proposal passes the twin check, but cannot drop that accepted append.
+    await refused(context, principal, sibling.manifest, "closure");
+    assert.deepEqual((await evidence(context, participant, range)).usage, accepted.usage);
+    const complete = await fresh([await v12Day([...legacy.map(known), otherSession, known(v11At(today, 3))])]);
+    assert.equal((await context.domain.activate(principal, complete.manifest)).replay, false);
+    assert.deepEqual(await syncHold(context, principal), []);
     assert.equal((await evidence(context, participant, range)).usage.get(today).length, 5,
       "the four events and the other session's event each count once");
   });
@@ -2894,7 +2901,10 @@ scopedOwnerTest("history reconciliation pins accepted days across a v22 to v24 A
     assert.equal(await journalCount(context), start);
     assert.deepEqual(await links(context), []);
     const repaired = await stage(context, principal, DAY_TWO, "usage", astra, parser);
-    await refused(context, principal, await prepared(context, principal, [blocked, repaired]), "closure");
+    const rejected = await prepared(context, principal, [blocked, repaired]);
+    await refused(context, principal, rejected, "rekey");
+    assert.deepEqual(await syncHold(context, principal), [{ day: DAY_ONE, digest: rejected.manifestDigest }],
+      "the earlier accepted v1.2 occurrence identifies the specific day before closure");
     const activeDays = async () => (await pool.query(`SELECT d.manifest_id
       FROM ${context.table("telemetry_v12_domain_heads")} h
       JOIN ${context.table("telemetry_v12_domain_days")} d ON d.generation_id=h.generation_id
@@ -2928,6 +2938,7 @@ scopedOwnerTest("history reconciliation pins accepted days across a v22 to v24 A
     const resolved = await stage(context, principal, DAY_ONE, "usage",
       [usageAt(DAY_ONE, 0, KNOWN), usageAt(DAY_ONE, 1, KNOWN)]);
     await context.domain.activate(principal, await prepared(context, principal, [resolved, repaired, third]));
+    assert.deepEqual(await syncHold(context, principal), [], "the verified repair clears its covered refusal");
     assert.equal((await recover(DAY_TWO, true)).examined, 0);
     assert.deepEqual(await activeDays(), [resolved.manifestId, repaired.manifestId, third.manifestId]);
     assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_THREE),
@@ -3101,7 +3112,12 @@ test("v1 quota's designed id change and a same-instant sibling kept under its ow
       [otherSlot, asV12(b), asV12(c)])]);
     const swappedProof = await proofParity(context, 12, principal, swapped.manifest, swapped.predecessor.token, ACCEPTED,
       "quota of another slot");
-    assert.deepEqual(swappedProof.live.exactness, [{ stream: 2, nestloop: swappedProof.live.nestloopBefore }]);
+    assert.deepEqual(swappedProof.live.exactness, [
+      { stream: 2, nestloop: swappedProof.live.nestloopBefore },
+      { stream: 2, nestloop: swappedProof.live.nestloopBefore },
+    ], "both v1.1 and accepted v1.2 quota details are checked");
+    assert.ok(swappedProof.live.statements.some(sql => /pair\.legacy_format=11/u.test(sql)));
+    assert.ok(swappedProof.live.statements.some(sql => /pair\.legacy_format=12/u.test(sql)));
     assert.deepEqual(historyProbes(swappedProof.live.statements), [], "another slot is no twin");
   });
 });
@@ -3956,14 +3972,16 @@ scopedOwnerTest("signed catalog activation admits scoped owner reconciliation an
       }
     } });
     // Re-pin before probing a changed ID so catalog rejection cannot mask
-    // a regression in the accepted-day closure.
+    // a regression in the same-device re-key guard. Owner maintenance
+    // must never manufacture an ordinary sync hold.
     assert.equal((await catalog.pin(5)).effectiveVersion, 5);
     await stage(context, principal, DAY_TWO, "usage", { ...corrected, eventId: rekeyedId("signed-in-range") });
     const accepted = await snapshot(context);
     const changedId = await recover(DAY_TWO);
     assert.deepEqual(changedId.refusals, { TELEMETRY_MANIFEST_CONFLICT: 1 });
     assert.equal(changedId.daysAdvanced, 0);
-    assert.equal(phases.at(-1), "closure");
+    assert.equal(phases.at(-1), "rekey");
+    assert.deepEqual(await syncHold(context, principal), []);
     const after = await snapshot(context);
     for (const key of SNAPSHOT_TABLES.filter(key => key !== "telemetry_v12_domain_predecessors")) {
       assert.deepEqual(after[key], accepted[key], key);
@@ -4003,7 +4021,11 @@ scopedOwnerTest("handoff: an accepted prefix cannot skip a pending interior date
     // an accepted reference there. It must pass the new scope's proof.
     const second = await stage(context, principal, DAY_TWO, "usage", usageAt(DAY_TWO, 0, KNOWN));
     await noBridge();
-    await refused(context, principal, await prepared(context, principal, [disputed, second, third]), "closure");
+    {
+      const proposal = await prepared(context, principal, [disputed, second, third]);
+      await refused(context, principal, proposal, "rekey");
+      assert.deepEqual(await syncHold(context, principal), [{ day: DAY_ONE, digest: proposal.manifestDigest }]);
+    }
     const original = await immutableOriginals(context, [old, disputed, second, third]);
     const baseline = await snapshot(context);
     const preview = await recover(DAY_TWO, true);
@@ -4026,7 +4048,11 @@ scopedOwnerTest("handoff: an accepted prefix cannot skip a pending interior date
     assert.equal(replay.unchanged, true);
     assert.equal(replay.requestedManifestDigest, exact.manifestDigest);
     assert.deepEqual(await snapshot(context), pinned);
-    await refused(context, principal, await prepared(context, principal, [disputed, second, third]), "closure");
+    {
+      const proposal = await prepared(context, principal, [disputed, second, third]);
+      await refused(context, principal, proposal, "rekey");
+      assert.deepEqual(await syncHold(context, principal), [{ day: DAY_ONE, digest: proposal.manifestDigest }]);
+    }
     assert.deepEqual(await immutableOriginals(context, [old, disputed, second, third]), original);
     assert.equal(await journalCount(context), start + 1);
     assert.deepEqual(await links(context), []);
@@ -4459,3 +4485,149 @@ scopedOwnerTest("device plan keeps an unproved earliest READY replacement pendin
     assert.deepEqual(await usageCounts(context, participant, prior, today), { [prior]: 1, [today]: 2 });
     assert.equal(await journalCount(context), before + 1);
   });
+
+// A v1.2-only device can have accepted evidence without a v1/v1.1
+// counterpart. Its own accepted history must participate in re-key detection.
+for (const stream of ["usage", "quota", "session"]) {
+  scopedOwnerTest(`device plan detects an accepted same-device v1.2 ${stream} re-key`,
+    async (context, participant, checkJournal) => {
+      const principal = await seedDevice(context, participant, "same-device-rekey");
+      const day = DAY_ONE, next = DAY_TWO;
+      const originalUsage = usageAt(day, 0, KNOWN);
+      const originalSession = { ...session("openai_codex"), firstEventTime: originalUsage.eventTime };
+      const originalQuota = asV12Quota(quotaV11(day, 0));
+      const newSessionId = "00000000-0000-4000-8000-000000000002";
+      const original = stream === "usage" ? [originalUsage]
+        : stream === "quota" ? [originalQuota] : [originalUsage, originalSession];
+      const replacement = stream === "usage" ? [{ ...originalUsage, eventId: rekeyedId("same-v12-usage") }]
+        : stream === "quota" ? [{ ...originalQuota, observationId: `quota-occurrence:v1:${sha256Hex("same-v12-quota")}` }]
+        : [{ ...originalUsage, sessionUuid: newSessionId }, { ...originalSession, sessionUuid: newSessionId }];
+      const stageMany = (date, records) => stageScaleV12Day(modules, pool, context.schema,
+        context.options, principal, date, records);
+      const accepted = await stageMany(day, original);
+      await context.domain.activate(principal, await prepared(context, principal, [accepted]));
+      const disputed = await stageMany(day, replacement);
+      const clean = await stageMany(next, [usageAt(next, 0, KNOWN)]);
+      const before = await journalCount(context);
+      const first = await syncProposal(context, principal, [disputed, clean]);
+      assert.equal(first.plan.state, "full");
+      await assert.rejects(context.domain.activate(principal, first.selected), error =>
+        error.status === 409 && error.code === CONFLICT.code
+          && error.responseHeaders["x-tibotattle-sync-hold"] === "rekey");
+      assert.deepEqual(await syncHold(context, principal), [{ day, digest: first.selected.manifestDigest }]);
+      const retry = await syncProposal(context, principal, [disputed, clean]);
+      assert.equal(retry.plan.state, "scoped");
+      assert.deepEqual(retry.selected.days, [
+        { day, manifestId: accepted.manifestId, manifestDigest: accepted.manifestDigest },
+        first.local.days[1],
+      ]);
+      const committed = await context.domain.activate(principal, retry.selected);
+      assert.equal(committed.replay, false);
+      assert.equal((await context.domain.activate(principal, retry.selected)).replay, true);
+      assert.equal(await journalCount(context), before + 1);
+      await checkJournal(context, participant);
+      assert.deepEqual(await usageCounts(context, participant, day, next),
+        { ...(stream === "quota" ? {} : { [day]: 1 }), [next]: 1 });
+      if (stream !== "usage") {
+        assert.deepEqual(await usageCounts(context, participant, day, day, stream), { [day]: 1 });
+      }
+    });
+}
+
+test("same-device v1.2 re-key proof excludes unaccepted READY and distinct quota details", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => withSchema(async context => {
+  const stageMany = (principal, date, records) => stageScaleV12Day(modules, pool, context.schema,
+    context.options, principal, date, records);
+
+  const firstOwner = await seedParticipant(context, "unaccepted-ready");
+  const first = await seedDevice(context, firstOwner, "unaccepted-ready");
+  const original = usageAt(DAY_ONE, 0, KNOWN);
+  await stageMany(first, DAY_ONE, [original]);
+  const unaccepted = await stageMany(first, DAY_ONE, [{ ...original, eventId: rekeyedId("unaccepted-ready") }]);
+  const proposal = await syncProposal(context, first, [unaccepted]);
+  await refused(context, first, proposal.selected, "closure");
+  assert.deepEqual(await syncHold(context, first), [], "an unaccepted READY copy cannot establish a hold");
+
+  const quotaOwner = await seedParticipant(context, "distinct-quota");
+  const quotaDevice = await seedDevice(context, quotaOwner, "distinct-quota");
+  const quota = asV12Quota(quotaV11(DAY_ONE, 0));
+  const accepted = await stageMany(quotaDevice, DAY_ONE, [quota]);
+  await context.domain.activate(quotaDevice, await prepared(context, quotaDevice, [accepted]));
+  const different = await stageMany(quotaDevice, DAY_ONE, [
+    asV12Quota(quotaV11(DAY_ONE, 1, { slot: "secondary" })),
+    asV12Quota(quotaV11(DAY_ONE, 2, { limitId: "codex_other" })),
+  ]);
+  await refused(context, quotaDevice, await prepared(context, quotaDevice, [different]), "closure");
+  assert.deepEqual(await syncHold(context, quotaDevice), [], "distinct limit or slot cannot establish a hold");
+
+  const siblingOwner = await seedParticipant(context, "same-instant-sibling");
+  const siblingDevice = await seedDevice(context, siblingOwner, "same-instant-sibling");
+  const siblingRecord = { ...original, tieOrder: null };
+  const siblingOriginal = await stageMany(siblingDevice, DAY_ONE, [siblingRecord]);
+  await context.domain.activate(siblingDevice, await prepared(context, siblingDevice, [siblingOriginal]));
+  const sibling = { ...structuredClone(siblingRecord), eventId: rekeyedId("same-instant-sibling") };
+  const withSibling = await stageMany(siblingDevice, DAY_ONE, [siblingRecord, sibling]);
+  const committed = await context.domain.activate(siblingDevice, await prepared(context, siblingDevice, [withSibling]));
+  assert.equal(committed.replay, false);
+  assert.deepEqual(await syncHold(context, siblingDevice), [], "a retained same-instant sibling is not a re-key");
+  assert.deepEqual(await usageCounts(context, siblingOwner, DAY_ONE, DAY_ONE), { [DAY_ONE]: 2 });
+}));
+
+test("device plans retain an intervening session link even after re-registering the first variant", {
+  skip: !PG_TEST_SOCKET, timeout: 120_000,
+}, async () => {
+  await withSchema(async context => {
+    const [old, recent] = scaleDays(2, new Date(Date.now() - DAY_MS).toISOString().slice(0, 10));
+    const participant = await seedParticipant(context, "middle-session");
+    const principal = await seedDevice(context, participant, "middle-session", { v12: false });
+    const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+    await initializeScaleV11(modules, pool, context.schema, options);
+    await grantScaleV11(modules, pool, participant, principal, options);
+    const domain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+    const standIn = sha256Hex("old-stand-in");
+    const prior = v11At(old, 0, { sessionUuid: standIn });
+    // The two retained records disagree on the first day of the session.
+    // Even here, the old usage occurrence proves the switch to the real ID.
+    const dimension = { ...session(), schemaVersion: "session-dimension-v1.1", sessionUuid: standIn,
+      firstEventTime: `${recent}T01:00:00.000Z` };
+    const days = [
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, old, [prior]),
+      await stageScaleV11Day(modules, pool, context.schema, options, principal, recent, [dimension]),
+    ];
+    await domain.activate(principal, scaleV11DomainManifest(await domain.createPredecessor(principal), days));
+    await enableV12(context, principal);
+    const disputed = asV12(prior, { eventId: rekeyedId("middle-usage") });
+    const a = await stage(context, principal, old, "usage", disputed);
+    const pending = await stage(context, principal, recent, "session",
+      { ...session(), firstEventTime: dimension.firstEventTime });
+    const first = await syncProposal(context, principal, [a, pending]);
+    assert.equal(first.plan.state, "full");
+    await refused(context, principal, first.selected, "rekey");
+    const initial = await syncProposal(context, principal, [a, pending]);
+    assert.equal(initial.plan.heldThroughDay, old);
+
+    // Only B connects the two sessions. Neither A nor C carries the retained
+    // usage ID. Re-registering A cannot hide B, even with C created last.
+    const b = await stage(context, principal, old, "usage", asV12(prior, { sessionUuid: SESSION_ID }));
+    const c = await stage(context, principal, old, "usage", disputed, { parserVersion: "synthetic-middle-c" });
+    const stored = await pool.query(`SELECT manifest_json FROM ${context.table("telemetry_v12_day_manifests")}
+      WHERE id=$1`, [a.manifestId]);
+    const registered = await modules.registerPostgresTypedV12DayManifest(pool, principal,
+      JSON.parse(stored.rows[0].manifest_json), Date.now(), context.options);
+    assert.equal(registered.manifestId, a.manifestId);
+    const before = await journalCount(context);
+    const originals = await immutableOriginals(context, [a, b, c, pending]);
+    await refused(context, principal, initial.selected, "state");
+    const retry = await syncProposal(context, principal, [a, pending]);
+    assert.equal(retry.plan.state, "scoped");
+    assert.deepEqual(retry.selected.days, first.local.days.slice(1));
+    assert.notEqual(retry.selected.manifestDigest, initial.selected.manifestDigest);
+    await refused(context, principal, retry.selected, "rekey");
+    assert.equal((await syncProposal(context, principal, [a, pending])).plan.state, "held");
+    assert.equal(await head(context, principal), undefined);
+    assert.equal(await journalCount(context), before);
+    assert.deepEqual(await immutableOriginals(context, [a, b, c, pending]), originals);
+    assert.deepEqual(await usageCounts(context, participant, old, recent, "session"), { [recent]: 1 });
+  });
+});

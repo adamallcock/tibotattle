@@ -2258,3 +2258,156 @@ test("an unrecognized owner-recovery ApiError fails the page closed instead of b
       "an unknown code cannot be reported as a manifest refusal or write an active head");
   });
 });
+
+async function negotiateVector(context, principal, days) {
+  const before = await context.domain.createPredecessor(principal);
+  const proposed = domainManifest(before, days);
+  const daysDigest = sha256Hex(canonicalTelemetryV12Json(proposed.days));
+  const plan = await context.domain.createSyncPlan(principal, {
+    schemaVersion: "telemetry-sync-plan-request-v1.2",
+    fromDay: proposed.fromDay, throughDay: proposed.throughDay, daysDigest,
+    legacyFingerprint: before.legacyFingerprint, previousGenerationId: before.previousGenerationId,
+  });
+  assert.equal(plan.state, "full");
+  assert.equal(plan.daysDigest, daysDigest);
+  return domainManifest(plan.predecessor, days);
+}
+
+for (const mode of ["only-ready", "accepted-empty", "accepted-append"]) {
+  test("v1.2 sync honors a re-registered day without dropping accepted observations: " + mode, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => {
+    await withSchema("v12reg", async (context) => {
+      const principal = await seedAccountlessDevice(context, "reregister");
+      const now = Date.now();
+      const a = await registerEmptyDay(context, principal, DAY_ONE, "first", now);
+      const initial = await clientPass(context, principal, [a]);
+      const b = mode === "accepted-empty"
+        ? await registerEmptyDay(context, principal, DAY_ONE, "another", now + 1)
+        : await admitQuotaDay(context, principal, DAY_ONE, { registrationEpoch: now + 1 });
+      assert.notEqual(a.manifestId, b.manifestId);
+      if (mode !== "only-ready") await clientPass(context, principal, [b]);
+      const unchanged = await pool.query(`SELECT id, created_at, ready_at FROM ${context.table("telemetry_v12_day_manifests")}
+        WHERE participant_id=$1 ORDER BY created_at,id`, [principal.participantId]);
+      const conflict = { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" };
+      await assert.rejects(negotiateVector(context, principal, [a]), conflict, "a stale local cursor cannot select A");
+      assert.deepEqual(await registerEmptyDay(context, principal, DAY_ONE, "first", now + 2), a);
+      assert.deepEqual((await pool.query(`SELECT id, created_at, ready_at FROM ${context.table("telemetry_v12_day_manifests")}
+        WHERE participant_id=$1 ORDER BY created_at,id`, [principal.participantId])).rows, unchanged.rows);
+      const before = await maxSequence(context);
+      const selected = await negotiateVector(context, principal, [a]);
+      assert.deepEqual(selected.days, [a]);
+      await assert.rejects(negotiateVector(context, principal, [b]), conflict, "the latest created B is no longer selected");
+      if (mode === "only-ready") {
+        const receipt = await context.domain.activate(principal, selected);
+        assert.equal(receipt.unchanged, true);
+        assert.equal(receipt.generationId, initial.result.generationId);
+        assert.equal(await maxSequence(context), before);
+      }
+      const later = await admitQuotaDay(context, principal, DAY_TWO);
+      const proposed = await negotiateVector(context, principal, [a, later]);
+      if (mode === "accepted-append") {
+        await assert.rejects(context.domain.activate(principal, proposed), conflict,
+          "re-registering A cannot remove the quota record already admitted with B");
+        assert.equal(await maxSequence(context), before);
+        return;
+      }
+      const receipt = await context.domain.activate(principal, proposed);
+      assert.equal(receipt.replay, false);
+      assert.equal(receipt.throughDay, DAY_TWO);
+      assert.equal((await context.domain.activate(principal, proposed)).replay, true);
+      assert.equal(await maxSequence(context), before + 1);
+    });
+  });
+}
+
+test("negotiated full activation rejects a substituted candidate and a later registration before commit", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => {
+  await withSchema("v12regfull", async context => {
+    const principal = await seedAccountlessDevice(context, "locked-plan");
+    const now = Date.now();
+    const a = await registerEmptyDay(context, principal, DAY_ONE, "first", now);
+    const selectedA = await negotiateVector(context, principal, [a]);
+    const b = await registerEmptyDay(context, principal, DAY_ONE, "second", now + 1);
+    const conflict = { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" };
+    const before = await maxSequence(context);
+    await assert.rejects(context.domain.activate(principal, selectedA), conflict, "A is no longer registered");
+    await assert.rejects(context.domain.activate(principal, domainManifest(selectedA.predecessor, [b])), conflict,
+      "the A token cannot be rewritten to name B");
+    const selectedB = await negotiateVector(context, principal, [b]);
+    assert.deepEqual(await registerEmptyDay(context, principal, DAY_ONE, "first", now + 2), a);
+    await assert.rejects(context.domain.activate(principal, selectedB), conflict, "re-registering A invalidated B");
+    assert.equal(await maxSequence(context), before);
+    assert.equal(await head(context, principal.participantId), null);
+    const current = await negotiateVector(context, principal, [a]);
+    const receipt = await context.domain.activate(principal, current);
+    assert.equal(receipt.replay, false);
+    assert.equal(receipt.manifestDigest, current.manifestDigest);
+    assert.deepEqual(await context.domain.activate(principal, current), { ...receipt, replay: true });
+    assert.equal(await maxSequence(context), before + 1);
+  });
+});
+
+// Advance only the database clock reads used by the activation. All other
+// statements, authority locks and rollback behavior run on the real PG17
+// connection. This exercises expiry during a long proof without sleeping.
+for (const mode of ["device-before-publish", "token-before-publish", "device-before-consume", "token-before-consume", "valid"]) {
+  test("v1.2 publication rechecks expiry after proof: " + mode, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => {
+    await withSchema("v12expire", async context => {
+      const participant = await seedParticipant(context, "expiry");
+      const principal = await seedDevice(context, participant, "expiry");
+      const day = await registerEmptyDay(context, principal, DAY_ONE);
+      const predecessor = await context.domain.createPredecessor(principal);
+      const manifest = domainManifest(predecessor, [day]);
+      const base = Date.now() + 10_000;
+      if (mode.startsWith("device-")) {
+        await pool.query(`UPDATE ${context.table("device_credentials")} SET expires_at=$1 WHERE id=$2`,
+          [new Date(base + HOUR_MS).toISOString(), principal.deviceId]);
+      } else if (mode.startsWith("token-")) {
+        await pool.query(`UPDATE ${context.table("telemetry_v12_domain_predecessors")} SET expires_at=$1 WHERE token_hash=$2`,
+          [new Date(base + HOUR_MS).toISOString(), sha256Hex(predecessor.token)]);
+      }
+      let reads = 0;
+      const clockPool = {
+        async connect() {
+          const client = await pool.connect();
+          return {
+            async query(text, ...args) {
+              const result = await client.query(text, ...args);
+              if (text === "SELECT clock_timestamp() AS now") {
+                reads += 1;
+                const expired = mode.endsWith("before-publish") ? reads >= 2
+                  : mode.endsWith("before-consume") ? reads >= 3 : false;
+                result.rows = [{ now: new Date(base + (expired ? 2 * HOUR_MS : reads * 1_000)) }];
+              }
+              return result;
+            },
+            release: (...args) => client.release(...args),
+          };
+        },
+      };
+      const domain = modules.createPostgresTypedV12Domain(clockPool, context.options);
+      const before = await snapshot(context);
+      const sequence = await maxSequence(context);
+      if (mode === "valid") {
+        const receipt = await domain.activate(principal, manifest);
+        assert.equal(receipt.replay, false);
+        assert.equal(reads, 3);
+        assert.equal(await maxSequence(context), sequence + 1);
+        const consumed = await predecessorRow(context, predecessor.token);
+        assert.equal(consumed.consumed_at.toISOString(), new Date(base + 3_000).toISOString());
+      } else {
+        const expected = mode.startsWith("device-")
+          ? { status: 401, code: "DEVICE_AUTH_INVALID" }
+          : { status: 409, code: "TELEMETRY_MANIFEST_CONFLICT" };
+        await assert.rejects(domain.activate(principal, manifest), expected);
+        assert.equal(reads, mode.endsWith("before-publish") ? 2 : 3);
+        assert.deepEqual(await snapshot(context), before, "no head, journal, links, or token consumption survives");
+        assert.equal((await predecessorRow(context, predecessor.token)).consumed_at, null);
+      }
+    });
+  });
+}

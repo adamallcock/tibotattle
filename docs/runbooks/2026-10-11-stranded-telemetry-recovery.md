@@ -9,7 +9,7 @@ The original v1.1 and v1.2 owner recovery lanes require an origin release. The
 v1.1 controls also require an admin asset release. The v1.2 owner API uses the
 existing authenticated admin route. Those owner operations can run without a
 desktop release or a new analytics kernel. The separate negotiated participant
-sync described below requires migration 0081, a compatible origin and edge,
+sync described below requires migrations 0081 and 0082, a compatible origin and edge,
 and a desktop release to use its new behavior.
 Source implementation and local qualification do not establish deployment or
 production recovery. The owner must separately authorize deployment, production
@@ -104,7 +104,9 @@ the desktop client's 30-second request deadline.
 ## Negotiated participant sync source candidate
 
 Ordinary v1.2 activation can refuse an entire staged vector when a newly
-introduced occurrence resembles a dropped accepted or earlier READY occurrence.
+introduced occurrence resembles a dropped accepted occurrence, including one
+previously accepted on the same v1.2 device. An unaccepted earliest READY
+version remains part of the closure check. It cannot establish a hold.
 The proof compares the relevant stream, day, instant and session, with additional
 quota and linked-session checks. Equal quantities cannot establish that two
 records describe the same occurrence. Distinct events can share an instant, and
@@ -123,10 +125,18 @@ The `x-tibotattle-sync-plan: v1` response header advertises negotiation. The
 client then submits a closed `telemetry-sync-plan-request-v1.2` request to
 that route, binding the complete staged vector by digest along with the
 predecessor, fingerprint and date range. The server checks the current authority
-and exact latest READY vector. Its `telemetry-sync-plan-v1.2` response has one
-of three states.
+and verifies that every day matches the registered READY vector. Registration
+of A, then B, then A again must select A even though B was created later.
+A stale digest, a missing day or a selected variant still awaiting chunks
+prevents negotiation. Previously accepted observations on B remain protected.
+The owner maintenance route still follows manifest creation order. The
+`telemetry-sync-plan-v1.2` response has one of three states.
 
-- `full` supplies a predecessor for the complete vector.
+- `full` supplies a predecessor for the complete vector. Its fingerprint is
+  the lowercase SHA-256 of the compact UTF-8 JSON array
+  `["v12-participant-full-1", discoveryFingerprint, daysDigest]`. The server
+  rechecks the current hold and registered vector at activation. A token
+  issued for A cannot activate B or commit A after a switch to B.
 - `held` reports that no safe contiguous range is available. This includes
   an unaccepted gap after a retained prefix and an unresolved conflict with
   another device's current head. The entire request remains pending. The
@@ -138,13 +148,22 @@ of three states.
   earliest READY evidence, deferred-session constraints and other retained
   devices under the participant lock.
 
+Every pending READY variant on deferred dates participates in negative session
+checks, even if a device selected an older version again. These variants cannot
+justify merging or accepting a new observation. The plan binds the ordered
+references and refuses more than two full domain vectors of deferred evidence
+without truncation. The service checks authority and expiry after the proof
+and again before consuming the token. A late refusal rolls back the entire write.
+
 A changed prefix or intervening device head requires a new full proof.
 Appending later days alone leaves the original hold in force. If a correction
 would drop the earliest READY occurrence, the service refuses that change.
 It can update the evidence fingerprint of an existing hold without extending
 the range. A new ordinary closure error cannot establish a re-key hold.
 Every activation also checks earlier accepted generations of the returning
-device, including appends missing from the earliest READY version.
+device, including appends missing from the earliest READY version. An older
+registration cannot suppress the newest created variant when checking
+deferred days for linked sessions.
 
 The activation receipt must match the committed candidate. A scoped result
 reports only the verified days and leaves the overall through-day unacknowledged
@@ -154,10 +173,18 @@ ordinary head and exact-vector checks. A retry never treats a staged chunk or a
 previous plan as an activation receipt. An unadvertised server retains the
 legacy complete-vector behavior.
 
-Transient responses and bounded `Retry-After` delays use the existing
-foreground retry schedule. A history hold uses a paced retry and remains visible
+On automatic desktop sync, ordinary requests have 15 seconds. The v1.2
+activation request may use up to 105 seconds within a 150-second sync pass
+and the enclosing five-minute scheduler deadline. A proof can outlive the
+request, so a timeout still needs readback. Throttling and transient grant
+failures preserve bounded `Retry-After` delays and stop the pass. Only an
+absent capability route or an explicitly unsupported lifecycle permits the
+older protocol. The foreground scheduler still controls all retries. A history hold uses a paced retry and remains visible
 in sharing status and sanitized diagnostics. Changing the local publication or
-head requires revalidation of saved references. Durable opt-outs and current
+head requires revalidation of saved references. Following a negotiated
+manifest conflict, one fresh authenticated discovery response can prove a
+changed head or revision. Only that proof preserves the staged cursor on a
+conflict. Unchanged or unverifiable state invalidates the cursor. Durable opt-outs and current
 device authorization continue to govern requests.
 
 ### Migration and rollout gates
@@ -168,9 +195,16 @@ to activate evidence. Rehearse both missing-migration refusal and the migrated
 path on a disposable PostgreSQL 17 database. The hold is restricted to the
 authenticated device and is cleared only by a covering successful activation.
 
+Migration `0082_telemetry_v12_day_registrations.sql` adds a pointer for each
+device day with variants. Its foreign key binds participant, device, UTC day
+and digest to the same immutable manifest with cascading deletion. It requires
+no backfill. Until a day has a new explicit registration, the server verifies
+the latest READY version by creation time against the submitted digest.
+
 For an owner-authorized rollout, qualify the exact serving lineage and migration
-prefix, then apply the additive migration through the reviewed migration
-procedure before rolling the origin. Verify the origin and edge forward the
+prefix, then apply both additive migrations in order through the reviewed
+procedure. Publish the compatible edge assets before enabling the new origin
+responses. Verify the origin and edge forward the
 two allowlisted negotiation and hold signals on the intended routes. Qualify
 the matching client separately. Staging writes, production migration, origin
 and edge deployment, and client publication each require their own authority.

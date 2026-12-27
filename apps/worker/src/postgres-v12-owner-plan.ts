@@ -154,25 +154,20 @@ export async function readV12OwnerPlan(client: PostgresClient, schema: string,
   }
 
   const acceptedDays = await currentDeviceDays(client, schema, principal, history.generationId, "scoped");
-  return scopedV12Plan(latest, earliestDays, acceptedDays, history);
+  return scopedV12Plan(client, schema, principal, latest, earliestDays, acceptedDays, history);
 }
 
 /** Called with the locked device's own accepted days. The caller determines
  * which boundary (privileged preview or recorded device refusal) is legal. */
-export function scopedV12Plan(latest: readonly Day[], earliestDays: readonly Day[], acceptedDays: readonly Day[],
-  history: HistorySelection): OwnerPlan {
+export async function scopedV12Plan(client: PostgresClient, schema: string, principal: PostgresTypedV12Principal,
+  latest: readonly Day[], earliestDays: readonly Day[], acceptedDays: readonly Day[],
+  history: HistorySelection): Promise<OwnerPlan> {
   const start = latest.findIndex(day => day.day === history.reconcileFromDay);
   if (start < 0) incomplete();
   const active = new Map(acceptedDays.map(day => [day.day, day]));
   const pending = (day: Day) => !sameDayReference(active.get(day.day), day);
   const deferredDays = latest.slice(0, start).filter(pending);
   if (!deferredDays.length) throw new ApiError(409, "TELEMETRY_MANIFEST_CONFLICT");
-  // An older READY version has no standing as an accepted correction.
-  // Retain both ends of each pending day for negative session checks only.
-  const held = new Set(deferredDays.map(day => day.day));
-  const deferredEvidence = [...new Map([
-    ...earliestDays.slice(0, start).filter(day => held.has(day.day) && pending(day)), ...deferredDays,
-  ].map(day => [day.manifestId, day])).values()];
   const retained = acceptedDays.filter(day => day.day < history.reconcileFromDay);
   const newer = latest.slice(start);
   const candidateDays = [...retained, ...newer];
@@ -181,6 +176,30 @@ export function scopedV12Plan(latest: readonly Day[], earliestDays: readonly Day
   validateVector(predecessorDays);
   const covered = new Set(candidateDays.map(day => day.day));
   if (acceptedDays.some(day => !covered.has(day.day))) incomplete();
+  // A READY variant between the earliest and latest may be the only
+  // evidence linking a later session to an older one. Read *all* pending
+  // variants on deferred days for negative checks only. Keep the original
+  // maximum footprint (two full vectors) and refuse rather than truncate.
+  // The accepted manifest is already part of the retained candidate.
+  const maxEvidence = 2 * MAX_TELEMETRY_V12_DOMAIN_DAYS;
+  const variants = await client.query<{ day: string; id: string; digest: string }>(
+    `SELECT to_char(m.chunk_day,'YYYY-MM-DD') AS day, m.id, m.manifest_digest AS digest
+       FROM ${table(schema, "telemetry_v12_day_manifests")} m
+      WHERE m.participant_id=$1 AND m.device_id=$2 AND m.state='ready'
+        AND m.chunk_day=ANY($3::date[]) AND NOT (m.id=ANY($4::text[]))
+      ORDER BY m.chunk_day, m.id COLLATE "C" LIMIT $5`,
+    [principal.participantId, principal.deviceId, deferredDays.map(day => day.day),
+      retained.map(day => day.manifestId), maxEvidence + 1],
+  );
+  if (variants.rows.length > maxEvidence) incomplete();
+  const required = new Map(deferredDays.map(day => [day.manifestId, day]));
+  const deferredEvidence = variants.rows.map(({ day, id, digest }) => {
+    if (!isReconciliationDay(day) || typeof id !== "string" || !/^[0-9a-f]{64}$/u.test(digest)) incomplete();
+    const reference = { day, manifestId: id, manifestDigest: digest };
+    if (sameDayReference(required.get(id), reference)) required.delete(id);
+    return reference;
+  });
+  if (required.size) incomplete();
   return { latestDays: latest, candidateDays, predecessorDays, acceptedDays, earliestDays, deferredDays, deferredEvidence,
     daysCovered: newer.length, changes: newer.filter(pending).length };
 }

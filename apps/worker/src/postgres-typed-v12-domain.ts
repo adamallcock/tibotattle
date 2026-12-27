@@ -125,9 +125,13 @@ function revision(value: string | number): number {
   return parsed;
 }
 
-// Public tokens keep the shipped fingerprint. A private recovery token is
-// usable only for the locked head, explicit UTC boundary and exact plan it
-// captured. A new READY version does not always change the input revision.
+// Discovery and old clients keep the shipped fingerprint. A new READY
+// version need not change the input revision, so negotiated tokens must
+// separately bind the exact proposal selected under the participant lock.
+function fullPlanFingerprint(base: string, daysDigest: string): Promise<string> {
+  return sha256Hex(JSON.stringify(["v12-participant-full-1", base, daysDigest]));
+}
+
 function predecessorFingerprint(principal: PostgresTypedV12Principal, state: StateRow,
   history?: HistorySelection, plan?: OwnerPlan, selection?: SyncSelection): Promise<string> {
   if (history && (!plan || history.generationId !== state.generation_id)) throw conflict("state");
@@ -142,6 +146,7 @@ function predecessorFingerprint(principal: PostgresTypedV12Principal, state: Sta
       deviceId: principal.deviceId,
       ...(selection ? { refused: selection.refusedManifestDigest, held: selection.heldThroughDay,
         accepted: plan.acceptedDays, latest: plan.latestDays } : {}),
+      deferredEvidence: plan.deferredEvidence,
       fromDay: history.reconcileFromDay, candidate: plan.candidateDays,
       earliest: plan.earliestDays, deferred: plan.deferredDays,
     } } : {}),
@@ -532,12 +537,12 @@ export function createPostgresTypedV12Domain(
             > MAX_TELEMETRY_V12_DOMAIN_DAYS) {
           throw new ApiError(400, "SYNC_RANGE_TOO_LARGE");
         }
-        // Public predecessors pin state only. The client re-reads the predecessor
-        // after staging its own days and stops on a changed fingerprint, so
-        // this run's newly ready manifests must not move it. days_json still
-        // records the ready days for activation's same-day closure proof.
-        // A scoped owner proposal also binds the exact selected evidence.
-        const legacyFingerprint = await predecessorFingerprint(principal, state, history, ownerPlan, selection);
+        // Discovery pins state only. Once uploads are complete, every plan
+        // also binds the proposed vector. Keep earliest READY references
+        // in days_json for the independent same-day closure proof.
+        const legacyFingerprint = request && !selection
+          ? await fullPlanFingerprint(request.legacyFingerprint, request.daysDigest)
+          : await predecessorFingerprint(principal, state, history, ownerPlan, selection);
         const token = crypto.randomUUID();
         const tokenHash = await sha256Hex(token);
         const daysJson = canonicalTelemetryV12Json(days.map((item) => ({
@@ -673,14 +678,30 @@ export function createPostgresTypedV12Domain(
         // The public activation body is still an exact v1.2 vector. Only
         // a server-issued, device-bound plan token can restrict its range.
         let selection: SyncSelection | undefined;
-        if (!ownerRecovery && predecessor.legacy_fingerprint !== await predecessorFingerprint(principal, state)) {
-          const proposal = await selectSyncPlan(client, schema, principal, state.generation_id);
-          if (!proposal || "state" in proposal) throw conflict("state");
-          selection = proposal;
-          history = proposal.history;
+        const base = await predecessorFingerprint(principal, state);
+        let expectedFingerprint = base;
+        if (!ownerRecovery && predecessor.legacy_fingerprint !== base) {
+          const daysDigest = await sha256Hex(daysJson);
+          const full = await fullPlanFingerprint(base, daysDigest);
+          if (predecessor.legacy_fingerprint === full) {
+            // A new registration or a newly recorded hold may have changed
+            // the decision without moving the input revision or head.
+            const proposal = await selectSyncPlan(client, schema, principal, state.generation_id, {
+              schemaVersion: "telemetry-sync-plan-request-v1.2", previousGenerationId: state.generation_id,
+              legacyFingerprint: base, fromDay: manifest.fromDay, throughDay: manifest.throughDay, daysDigest,
+            });
+            if (proposal) throw conflict("state");
+            expectedFingerprint = full;
+          } else {
+            const proposal = await selectSyncPlan(client, schema, principal, state.generation_id);
+            if (!proposal || "state" in proposal) throw conflict("state");
+            selection = proposal;
+            history = proposal.history;
+          }
         }
         const plan = selection?.plan ?? (history ? await readV12OwnerPlan(client, schema, principal, history) : undefined);
-        if (predecessor.legacy_fingerprint !== await predecessorFingerprint(principal, state, history, plan, selection)
+        if (history) expectedFingerprint = await predecessorFingerprint(principal, state, history, plan, selection);
+        if (predecessor.legacy_fingerprint !== expectedFingerprint
             || (plan && (daysJson !== canonicalTelemetryV12Json(plan.candidateDays)
               || predecessor.days_json !== canonicalTelemetryV12Json(plan.predecessorDays)))) {
           throw conflict("state");
@@ -804,7 +825,17 @@ export function createPostgresTypedV12Domain(
             (stage) => { classificationFailureStage = stage; });
         }
         transactionQueryStage = "activation_publish";
-        const committedAt = actualNow.toISOString();
+        // The proof can run past a credential or predecessor expiry. Row
+        // locks prevent revocation changes, but cannot stop the clock.
+        const publicationTime = async (): Promise<string> => {
+          const clock = await client.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+          const now = new Date(clock.rows[0]?.now ?? NaN);
+          if (!Number.isFinite(now.getTime())
+              || new Date(predecessor.expires_at).getTime() <= now.getTime()) throw conflict("state");
+          await assertPostgresTypedV12WriteAllowed(client, principal, now.getTime(), authorityOptions);
+          return now.toISOString();
+        };
+        const committedAt = await publicationTime();
         await client.query(
           `INSERT INTO ${table(schema, "telemetry_v12_domains")} (
             id, participant_id, device_id, predecessor_token_hash,
@@ -839,12 +870,15 @@ export function createPostgresTypedV12Domain(
           [principal.participantId, generationId, committedAt],
         );
         if (head.rows[0]?.generation_id !== generationId) throw conflict("state");
+        // Any wait during the writes above must also be covered. A refusal
+        // rolls the head and every proof write back in this transaction.
+        const consumedAt = await publicationTime();
         const consumed = await client.query(
           `UPDATE ${table(schema, "telemetry_v12_domain_predecessors")}
               SET consumed_at = $1
             WHERE token_hash = $2 AND participant_id = $3 AND device_id = $4
               AND consumed_at IS NULL AND expires_at > $1::timestamptz`,
-          [committedAt, tokenHash, principal.participantId, principal.deviceId],
+          [consumedAt, tokenHash, principal.participantId, principal.deviceId],
         );
         if (consumed.rowCount !== 1) throw conflict("state");
         if (!history) await clearCoveredRekey(client, schema, principal, manifest.fromDay, manifest.throughDay);

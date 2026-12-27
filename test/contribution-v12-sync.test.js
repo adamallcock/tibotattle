@@ -643,11 +643,15 @@ function planHarness({ state = "full", advertise = true, mutatePlan = (value) =>
   const fixture = server();
   const originalFetch = fixture.options.fetchImpl;
   const requests = [];
+  const registered = new Map();
   let head = initialHead;
+  let revision = 0;
+  let advances = 0;
   let mode = activationMode;
   let lastPredecessor;
   let committed;
-  const baseFingerprint = () => hash(JSON.stringify(["base", head]));
+  const baseFingerprint = () => hash(JSON.stringify(revision ? ["base", head, revision] : ["base", head]));
+  const advance = () => { head = uuid(700 + ++advances); };
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname;
     const body = options.body === undefined ? null : JSON.parse(options.body);
@@ -661,11 +665,20 @@ function planHarness({ state = "full", advertise = true, mutatePlan = (value) =>
       assert.equal(body.previousGenerationId, head);
       assert.equal(body.legacyFingerprint, baseFingerprint());
       assert.deepEqual([body.fromDay, body.throughDay], [planDays[0], day]);
-      const entries = [...fixture.manifests.values()].sort((a, b) => a.manifest.day.localeCompare(b.manifest.day))
-        .map((entry) => ({ day: entry.manifest.day, manifestId: entry.id, manifestDigest: entry.manifest.manifestDigest }));
+      const entries = [...registered.values()].sort((a, b) => a.day.localeCompare(b.day));
       assert.equal(body.daysDigest, hash(canonicalTelemetryV12Json(entries)));
+      if (mode === "advance_plan" || mode === "revise_plan" || mode === "incomplete_plan") {
+        if (mode === "revise_plan") revision++;
+        else advance();
+        return json({ error: { code: mode === "incomplete_plan" ? "TELEMETRY_MANIFEST_INCOMPLETE"
+          : "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      }
+      if (mode === "conflict_plan") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
       let plan = { schemaVersion: "telemetry-sync-plan-v1.2", state, daysDigest: body.daysDigest };
-      if (state === "full") plan.predecessor = lastPredecessor;
+      if (state === "full") plan.predecessor = {
+        ...lastPredecessor, fromDay: body.fromDay, throughDay: body.throughDay,
+        legacyFingerprint: hash(JSON.stringify(["v12-participant-full-1", baseFingerprint(), body.daysDigest])),
+      };
       if (state === "held") plan.heldThroughDay = day;
       if (state === "scoped") {
         plan.heldThroughDay = planDays[1];
@@ -682,6 +695,10 @@ function planHarness({ state = "full", advertise = true, mutatePlan = (value) =>
       assert.equal(body.manifestDigest, hash(telemetryV12DomainManifestDigestInput(body)));
       if (mode === "hold") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409,
         { "x-tibotattle-sync-hold": "rekey" });
+      if (mode === "advance_activation") {
+        advance();
+        return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      }
       if (mode === "conflict") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
       if (mode === "bad_receipt") return json({ schemaVersion: "telemetry-domain-activation-v1.2",
         generationId: uuid(800), manifestDigest: hash("wrong"), fromDay: body.fromDay, throughDay: body.throughDay, replay: false }, 201);
@@ -698,7 +715,12 @@ function planHarness({ state = "full", advertise = true, mutatePlan = (value) =>
       return json(replay ? { ...committed, replay: true, unchanged: true,
         requestedManifestDigest: body.manifestDigest } : committed, 201);
     }
-    return originalFetch(url, options);
+    const response = await originalFetch(url, options);
+    if (path.endsWith("/day-manifests") && response.ok) {
+      const candidate = await response.clone().json();
+      registered.set(candidate.day, { day: candidate.day, manifestId: candidate.manifestId, manifestDigest: candidate.manifestDigest });
+    }
+    return response;
   };
   return { fixture, requests, setMode: (value) => { mode = value; },
     options: { ...fixture.options, days: planDays, readDay: (selectedDay) => preparedDay(selectedDay), fetchImpl } };
@@ -713,6 +735,24 @@ test("negotiated full plan binds the staged vector and returns the complete rece
   assert.equal(result.acknowledgedThroughDay, day);
   assert.equal(harness.requests.filter(({ body }) => body?.schemaVersion === "telemetry-sync-plan-request-v1.2").length, 1);
   assert.equal(harness.requests.filter(({ path }) => path.endsWith("/domain-activate")).length, 1);
+});
+
+test("a full plan needs the exact negotiated fingerprint, generation and complete range", async () => {
+  for (const change of [
+    { legacyFingerprint: hash(JSON.stringify(["base", null])) },
+    { legacyFingerprint: hash(JSON.stringify(["v12-participant-full-1", hash(JSON.stringify(["base", null])), hash("other")])) },
+    { previousGenerationId: uuid(701) },
+    { fromDay: planDays[1] },
+    { throughDay: planDays[1] },
+  ]) {
+    const harness = planHarness({ mutatePlan: plan => ({
+      ...plan, predecessor: { ...plan.predecessor, ...change },
+    }) });
+    const result = await runTelemetryV12Sync(harness.options);
+    assert.equal(result.failure?.code, "response_invalid");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(harness.requests.some(({ path }) => path.endsWith("/domain-activate")), false);
+  }
 });
 
 test("held plans preserve the journal and never activate or acknowledge staged days", async () => {
@@ -840,4 +880,128 @@ test("a malformed scoped activation receipt cannot acknowledge any day", async (
   assert.equal(result.failure?.code, "response_invalid");
   assert.deepEqual([result.daysSynced, result.acknowledgedThroughDay, result.domainGenerationId], [0, null, null]);
   assert.equal(journal.current().days.length, 3);
+});
+
+test("successive head advances preserve staged days and revalidate them before a fresh plan", async () => {
+  const harness = planHarness({ activationMode: "advance_plan" });
+  const journal = journalOptions();
+  let reads = 0;
+  const options = { ...harness.options, ...journal.options, readDay: (selectedDay) => {
+    reads++;
+    return preparedDay(selectedDay);
+  } };
+  for (const mode of ["advance_plan", "advance_activation", "revise_plan"]) {
+    harness.setMode(mode);
+    const result = await runTelemetryV12Sync(options);
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(journal.current().days.length, 3);
+    assert.equal(result.chunksUploaded, mode === "advance_plan" ? 3 : 0);
+  }
+  harness.setMode("accept");
+  const result = await runTelemetryV12Sync(options);
+  assert.equal(result.status, "complete");
+  assert.equal(result.activationAccepted, true);
+  assert.equal(result.chunksUploaded, 0);
+  assert.equal(reads, 12);
+  assert.equal(journal.current(), null);
+  assert.equal(harness.requests.filter(({ path }) => path.endsWith("/day-manifests")).length, 3);
+});
+
+test("an unchanged head or a specific evidence refusal does not retain a conflicting cursor", async () => {
+  for (const mode of ["conflict_plan", "incomplete_plan"]) {
+    const harness = planHarness({ activationMode: mode });
+    const journal = journalOptions();
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(journal.current(), null);
+  }
+});
+
+test("a changed source is revalidated after a head advance before any activation", async () => {
+  const harness = planHarness({ activationMode: "advance_plan" });
+  const journal = journalOptions();
+  const first = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+  assert.equal(first.failure?.code, "revision_conflict");
+  assert.equal(journal.current().days.length, 3);
+  harness.setMode("accept");
+  const changed = await runTelemetryV12Sync({ ...harness.options, ...journal.options,
+    sourcePublication: { fingerprint: "changed-v12-publication", parserVersion: "synthetic-v12-sync" },
+    readDay: (selectedDay) => preparedDay(selectedDay, selectedDay === planDays[0] ? 0 : 1),
+  });
+  assert.equal(changed.status, "complete");
+  const sent = harness.requests.find(({ path }) => path.endsWith("/domain-activate")).body;
+  assert.equal(sent.days[0].manifestDigest, preparedDay(planDays[0], 0).manifest.manifestDigest);
+  assert.equal(sent.days[0].day, planDays[0]);
+});
+
+test("an unauthenticated or malformed predecessor cannot prove a changed head", async () => {
+  for (const recheck of ["no_advertisement", "malformed", "denied"]) {
+    const harness = planHarness({ activationMode: "advance_plan" });
+    const journal = journalOptions();
+    const fetchImpl = async (url, request) => {
+      const body = request.body === undefined ? null : JSON.parse(request.body);
+      if (body?.schemaVersion === "telemetry-sync-plan-request-v1.2") {
+        fetchImpl.recheck = true;
+        return harness.options.fetchImpl(url, request);
+      }
+      if (fetchImpl.recheck && new URL(url).pathname.endsWith("/domain-predecessor")) {
+        if (recheck === "denied") return json({ error: { code: "DEVICE_AUTH_INVALID" } }, 401);
+        const response = await harness.options.fetchImpl(url, request);
+        if (recheck === "malformed") return json({ ...await response.json(), token: null }, 201,
+          { "x-tibotattle-sync-plan": "v1" });
+        return json(await response.json(), 201);
+      }
+      return harness.options.fetchImpl(url, request);
+    };
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options, fetchImpl });
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(journal.current(), null);
+  }
+});
+
+test("a slow v1.2 proof has a separate deadline bounded by the pass and cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempt = async ({ elapsed, at = "domain-activate", pass = 150_000, cancel = false }) => {
+    const controller = new AbortController();
+    const fixture = server();
+    let aborted;
+    const result = await runTelemetryV12Sync({
+      ...fixture.options, requestTimeoutMs: 15_000, activationTimeoutMs: 105_000,
+      maxDurationMs: pass, signal: controller.signal,
+      fetchImpl: async (url, options) => {
+        if (new URL(url).pathname.endsWith("/" + at)) {
+          if (cancel) controller.abort();
+          t.mock.timers.tick(elapsed);
+          aborted = options.signal.aborted;
+          if (aborted) throw new Error("Synthetic deadline reached");
+        }
+        return fixture.options.fetchImpl(url, options);
+      },
+    });
+    return { aborted, result, active: fixture.active() };
+  };
+  const slow = await attempt({ elapsed: 69_000 });
+  assert.equal(slow.aborted, false);
+  assert.equal(slow.result.status, "complete");
+  assert.equal(slow.result.domainGenerationId, slow.active.generationId);
+  for (const item of [
+    { elapsed: 106_000 }, { elapsed: 60_000, pass: 40_000 },
+    { elapsed: 100, cancel: true }, { elapsed: 16_000, at: "domain-predecessor" },
+  ]) {
+    const { aborted, result, active } = await attempt(item);
+    assert.equal(aborted, true, JSON.stringify(item));
+    assert.equal(active, null);
+    assert.equal(result.domainGenerationId, null);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(result.daysSynced, 0);
+    assert.equal(result.daysPending, 1);
+    if (!item.pass) assert.equal(result.failure.retryable, true);
+  }
+  for (const activationTimeoutMs of [-1, 0, 1.5, 300_001, null]) {
+    await assert.rejects(runTelemetryV12Sync({ ...server().options, activationTimeoutMs }), TypeError);
+  }
 });
