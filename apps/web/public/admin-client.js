@@ -49,6 +49,11 @@ const ADMIN_ALLOWANCE_PREVIEW_PLANS = Object.freeze([
 ]);
 const ADMIN_ALLOWANCE_PREVIEW_MODELS = ADMIN_MODEL_CONFIG;
 const SEPTEMBER23_ADMIN_MODEL_CONFIG = Object.freeze(SEPTEMBER29_ADMIN_MODEL_CONFIG.slice(0, 42));
+const ADMIN_ALLOWANCE_PREVIEW_CATALOGS = Object.freeze([
+  [ADMIN_MODEL_HISTORY_CATALOG_VERSION, ADMIN_MODEL_CONFIG],
+  [SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, SEPTEMBER29_ADMIN_MODEL_CONFIG],
+  ["reviewed-model-catalog-2026-09-23.1", SEPTEMBER23_ADMIN_MODEL_CONFIG],
+]);
 const ADMIN_ALLOWANCE_MODELS_BASIS =
   "seven_day_codex_pro20x_equivalent_per_model_composition";
 const ADMIN_ALLOWANCE_PREVIEW_CONTRACTS = Object.freeze({
@@ -702,6 +707,7 @@ export function projectAdminReconstructionProgress(value) {
   const nullableEnum = (value, values) => value === null ? null : enumValue(value, new Set(values), code);
   const candidate = record(value, code);
   if (candidate.schemaVersion === 4) return projectFullRefreshProgress(candidate, code, closed, nullableTime);
+  if (candidate.schemaVersion === 5) return projectFreshFullRefreshProgress(candidate, code, closed, nullableTime);
   if (![1, 2, 3].includes(candidate.schemaVersion)) invalid(code);
   // v3 keeps every v2 key and adds `graph`; `preparation` becomes optional
   // there, so a v2 payload relabelled as v3 still fails the closed-key check.
@@ -785,6 +791,24 @@ export function projectAdminReconstructionProgress(value) {
 
 /** Full-refresh origin evidence. Unobserved execution and incremental counters
  * have closed unavailable states; missing cursors and bounded totals are null. */
+function projectFreshFullRefreshProgress(candidate, code, closed, nullableTime) {
+  const source = closed(candidate, ["schemaVersion", "generatedAt", "pipeline", "publication", "work", "history", "graph", "v12Freshness"]);
+  const { v12Freshness, ...base } = source;
+  const progress = projectFullRefreshProgress({ ...base, schemaVersion: 4 }, code, closed, nullableTime);
+  const freshness = closed(v12Freshness, ["state", "latestHeadUpdatedAt", "latestActivationRecordedAt", "latestActivatedThroughDay"]);
+  const state = enumValue(freshness.state, new Set(["available", "unavailable"]), code);
+  const latestHeadUpdatedAt = nullableTime(freshness.latestHeadUpdatedAt);
+  const latestActivationRecordedAt = nullableTime(freshness.latestActivationRecordedAt);
+  const latestActivatedThroughDay = freshness.latestActivatedThroughDay === null ? null : calendarDay(freshness.latestActivatedThroughDay, code);
+  if ((state === "unavailable") !== (progress.pipeline.ingestion.v12Heads === null)
+      || (state === "unavailable" && (latestHeadUpdatedAt !== null || latestActivationRecordedAt !== null || latestActivatedThroughDay !== null))
+      || (state === "available" && (progress.pipeline.ingestion.v12Heads === 0) !== (latestHeadUpdatedAt === null))
+      || (latestActivationRecordedAt === null) !== (latestActivatedThroughDay === null)
+      || (latestHeadUpdatedAt === null && latestActivationRecordedAt !== null)) invalid(code);
+  return Object.freeze({ ...progress, schemaVersion: 5,
+    v12Freshness: Object.freeze({ state, latestHeadUpdatedAt, latestActivationRecordedAt, latestActivatedThroughDay }) });
+}
+
 function projectFullRefreshProgress(candidate, code, closed, nullableTime) {
   const nullableCount = value => value === null ? null : count(value, code);
   const nullableDay = value => value === null ? null : calendarDay(value, code);
@@ -1112,58 +1136,138 @@ function projectAllowancePreviewSummary(value) {
   });
 }
 
-function projectAllowanceModels(value, latestAllowedDay, modelBasis) {
+// The authenticated origin supplies this binding after validating the stored
+// preview against its verified catalog snapshot. Retained rosters travel with
+// the binding because browser and origin releases can be independent.
+function projectAllowanceRoster(value, code) {
+  const models = boundedArray(value, 4096, code);
+  if (models.length === 0) invalid(code);
+  const ids = new Set();
+  return Object.freeze(models.map(entry => {
+    const model = record(entry, code);
+    if (Object.keys(model).sort().join("|") !== "allowanceTrack|label|modelId|pricingStatus"
+        || typeof model.modelId !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/u.test(model.modelId)
+        || ids.has(model.modelId) || typeof model.label !== "string"
+        || !/^[^\p{C}]{1,80}$/u.test(model.label)
+        || !["primary", "spark"].includes(model.allowanceTrack)
+        || !["published", "assumed_alias", "unpriced"].includes(model.pricingStatus)) invalid(code);
+    ids.add(model.modelId);
+    return Object.freeze({ modelId: model.modelId, label: model.label,
+      allowanceTrack: model.allowanceTrack, pricingStatus: model.pricingStatus });
+  }));
+}
+
+function projectAllowanceCatalogBinding(value, suppliedModels, code) {
+  const binding = record(value, code);
+  if (Object.keys(binding).sort().join("|") !== "catalogVersion|historicalCatalogs|models|schemaVersion"
+      || binding.schemaVersion !== "admin-allowance-catalog-binding-v0.1") invalid(code);
+  const versionOf = value => {
+    if (typeof value !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/u.test(value)) invalid(code);
+    return value;
+  };
+  const version = versionOf(binding.catalogVersion);
+  const models = projectAllowanceRoster(binding.models, code);
+  if (models.length !== suppliedModels.length || models.some((model, index) => {
+    const supplied = record(suppliedModels[index], code);
+    return Object.keys(supplied).sort().join("|") !== "allowanceTrack|label|modelId|pricingStatus"
+      || ["modelId", "label", "allowanceTrack", "pricingStatus"].some(key => supplied[key] !== model[key]);
+  })) invalid(code);
+  const catalogs = new Map([[version, { version, models }]]);
+  const currentById = new Map(models.map(model => [model.modelId, model]));
+  for (const entry of boundedArray(binding.historicalCatalogs, ADMIN_ALLOWANCE_PREVIEW_DAYS, code)) {
+    const history = record(entry, code);
+    if (Object.keys(history).sort().join("|") !== "catalogVersion|models") invalid(code);
+    const historicalVersion = versionOf(history.catalogVersion);
+    if (catalogs.has(historicalVersion)) invalid(code);
+    const historicalModels = projectAllowanceRoster(history.models, code);
+    if (historicalModels.some(model =>
+      currentById.get(model.modelId)?.allowanceTrack !== model.allowanceTrack)) invalid(code);
+    catalogs.set(historicalVersion, { version: historicalVersion, models: historicalModels });
+  }
+  for (const [catalogVersion, catalog] of catalogs) {
+    const known = ADMIN_ALLOWANCE_PREVIEW_CATALOGS.find(([id]) => id === catalogVersion);
+    if (known && (known[1].length !== catalog.models.length || known[1].some((model, index) =>
+      ["modelId", "allowanceTrack", "pricingStatus"].some(key => model[key] !== catalog.models[index][key])))) invalid(code);
+  }
+  return { version, models, catalogs };
+}
+
+function projectBoundAllowanceDay(day, catalog, code) {
+  // The shared reader checks the exact day envelope and counts. Validate the
+  // tuples against the origin's bound primary roster for this date.
+  const envelope = expandAdminModelHistoryDay({ ...day,
+    catalogVersion: ADMIN_MODEL_HISTORY_CATALOG_VERSION, values: [] });
+  const allowed = new Set(catalog.models.filter(model => model.allowanceTrack === "primary")
+    .map(model => model.modelId));
+  const values = boundedArray(day.values, allowed.size, code);
+  if (envelope === null) invalid(code);
+  const seen = new Set();
+  const projected = values.map(tuple => {
+    if (!Array.isArray(tuple) || tuple.length !== 3 || !allowed.has(tuple[0])
+        || seen.has(tuple[0]) || typeof tuple[1] !== "number" || !Number.isFinite(tuple[1])
+        || tuple[1] <= 0 || !Number.isSafeInteger(tuple[2]) || tuple[2] < 1
+        || tuple[2] > envelope.fittedParticipantCount) invalid(code);
+    seen.add(tuple[0]);
+    return Object.freeze([...tuple]);
+  }).sort((a, b) => a[0].localeCompare(b[0], "en"));
+  const identified = new Map(projected.map(([id, capacityUsd, participantCount]) =>
+    [id, Object.freeze({ capacityUsd, participantCount })]));
+  const byModel = Object.freeze(Object.fromEntries(catalog.models.map(({ modelId, allowanceTrack }) =>
+    [modelId, identified.get(modelId) ?? Object.freeze({ capacityUsd: null,
+      participantCount: allowanceTrack === "primary" ? 0 : null })])));
+  return Object.freeze({ ...envelope, catalogVersion: catalog.version,
+    values: Object.freeze(projected), byModel });
+}
+
+function projectAllowanceModels(value, latestAllowedDay, modelBasis, catalogBinding) {
   const code = "ADMIN_ALLOWANCE_PREVIEW_INVALID";
   const models = record(value, code);
-  if (models.basis !== modelBasis
-      || models.gate !== ADMIN_ALLOWANCE_MODELS_GATE) {
-    invalid(code);
-  }
+  if (models.basis !== modelBasis || models.gate !== ADMIN_ALLOWANCE_MODELS_GATE) invalid(code);
   const suppliedModels = array(models.modelConfig, code);
-  const expectedModels = suppliedModels.length === ADMIN_ALLOWANCE_PREVIEW_MODELS.length
-    ? ADMIN_ALLOWANCE_PREVIEW_MODELS : suppliedModels.length === SEPTEMBER29_ADMIN_MODEL_CONFIG.length
-      ? SEPTEMBER29_ADMIN_MODEL_CONFIG : suppliedModels.length === SEPTEMBER23_ADMIN_MODEL_CONFIG.length
-        ? SEPTEMBER23_ADMIN_MODEL_CONFIG : null;
-  if (expectedModels === null) invalid(code);
+  const binding = catalogBinding === undefined ? null
+    : projectAllowanceCatalogBinding(catalogBinding, suppliedModels, code);
+  const catalogIndex = binding === null ? ADMIN_ALLOWANCE_PREVIEW_CATALOGS.findIndex(([, roster]) =>
+    roster.length === suppliedModels.length && roster.every((model, index) =>
+      suppliedModels[index]?.modelId === model.modelId
+        && suppliedModels[index]?.allowanceTrack === model.allowanceTrack
+        && suppliedModels[index]?.pricingStatus === model.pricingStatus))
+    : ADMIN_ALLOWANCE_PREVIEW_CATALOGS.findIndex(([version]) => version === binding.version);
+  if (binding === null && catalogIndex < 0) invalid(code);
+  const expectedModels = binding?.models ?? ADMIN_ALLOWANCE_PREVIEW_CATALOGS[catalogIndex][1];
+  const newerCatalogVersions = new Set(catalogIndex < 0 ? [] :
+    ADMIN_ALLOWANCE_PREVIEW_CATALOGS.slice(0, catalogIndex).map(([version]) => version));
   const september23Catalog = expectedModels === SEPTEMBER23_ADMIN_MODEL_CONFIG;
-  const historicalCatalog = expectedModels !== ADMIN_ALLOWANCE_PREVIEW_MODELS;
   const modelConfig = suppliedModels.map((entry, index) => {
     const model = record(entry, code);
     const expected = expectedModels[index];
-    if (!expected
-        || model.modelId !== expected.modelId
+    if (!expected || model.modelId !== expected.modelId
         || typeof model.label !== "string" || model.label.length === 0 || model.label.length > 80
         || (september23Catalog && model.label !== expected.label)
-        || model.allowanceTrack !== expected.allowanceTrack
-        || model.pricingStatus !== expected.pricingStatus) {
-      invalid(code);
-    }
-    // Display copy is not an analytical version. Render the current reviewed
-    // catalog label without discarding otherwise compatible results.
+        || model.allowanceTrack !== expected.allowanceTrack || model.pricingStatus !== expected.pricingStatus) invalid(code);
     return expected;
   });
   if (modelConfig.length !== expectedModels.length) invalid(code);
   let previousDay = "";
+  const usedHistory = new Set();
   const days = boundedArray(models.days, ADMIN_ALLOWANCE_PREVIEW_DAYS, code).map((entry) => {
     const day = record(entry, code);
     const dayValue = calendarDay(day.day, code);
     if (dayValue <= previousDay || dayValue > latestAllowedDay) invalid(code);
     previousDay = dayValue;
-    if (day.catalogVersion === undefined
-        || (historicalCatalog && day.catalogVersion === ADMIN_MODEL_HISTORY_CATALOG_VERSION)
-        || (september23Catalog && day.catalogVersion === SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION)) invalid(code);
+    if (day.catalogVersion === undefined || newerCatalogVersions.has(day.catalogVersion)) invalid(code);
+    if (binding !== null) {
+      const catalog = binding.catalogs.get(day.catalogVersion);
+      if (!catalog) invalid(code);
+      if (day.catalogVersion !== binding.version) usedHistory.add(day.catalogVersion);
+      return projectBoundAllowanceDay(day, catalog, code);
+    }
     const projected = expandAdminModelHistoryDay(day);
-    if (projected === null
-        || projected.values.some(([modelId]) => !modelConfig.some(model => model.modelId === modelId))) invalid(code);
+    if (projected === null || projected.values.some(([id]) => !modelConfig.some(model => model.modelId === id))) invalid(code);
     return projected;
   });
-  if (days.length > ADMIN_ALLOWANCE_PREVIEW_DAYS) invalid(code);
-  return Object.freeze({
-    modelConfig: Object.freeze(modelConfig),
-    basis: modelBasis,
-    gate: ADMIN_ALLOWANCE_MODELS_GATE,
-    days: Object.freeze(days),
-  });
+  if (binding !== null && usedHistory.size !== binding.catalogs.size - 1) invalid(code);
+  return Object.freeze({ modelConfig: Object.freeze(modelConfig), basis: modelBasis,
+    gate: ADMIN_ALLOWANCE_MODELS_GATE, days: Object.freeze(days) });
 }
 
 /**
@@ -1183,6 +1287,7 @@ export function projectAdminAllowancePreview(value) {
       || preview.spanFloorPp !== 25) {
     invalid(code);
   }
+  if (preview.catalogBinding !== undefined && preview.schemaVersion !== "admin-community-allowance-preview-v0.5") invalid(code);
   const from = calendarDay(preview.from, code);
   const to = calendarDay(preview.to, code);
   const plans = array(preview.plans, code).map((value, index) => {
@@ -1240,7 +1345,7 @@ export function projectAdminAllowancePreview(value) {
     plans: Object.freeze(plans),
     days: Object.freeze(days),
     coverage: projectAllowancePreviewCoverage(preview.coverage),
-    models: projectAllowanceModels(preview.models, to, contract.modelBasis),
+    models: projectAllowanceModels(preview.models, to, contract.modelBasis, preview.catalogBinding),
   });
 }
 

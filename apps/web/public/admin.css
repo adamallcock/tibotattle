@@ -158,6 +158,7 @@
 .admin-reconstruction progress { display: block; width: 100%; height: 8px; margin-top: 8px; accent-color: var(--green); }
 .admin-reconstruction-stale { border-color: #ab803a; }
 .admin-reconstruction-stale .admin-reconstruction-freshness { color: #735413; font-weight: 700; }
+.admin-reconstruction .admin-reconstruction-warning { padding: 8px 10px; border-inline-start: 3px solid var(--amber); color: var(--ink); background: var(--surface); font-weight: 700; }
 .admin-reconstruction-graph .admin-graph-subtitle { margin: 8px 0 0; color: var(--ink); font-size: .76rem; font-weight: 700; }
 /* One cell per day, oldest first. The cells carry no content, so they grow
    with the panel and wrap at narrow widths instead of clipping or scrolling. */
