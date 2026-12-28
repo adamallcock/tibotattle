@@ -369,6 +369,148 @@ test("body IO interruptions retry while malformed successful receipts and redire
 });
 
 
+// Offline characterization of the 0.1.34 and c03b4dff4 reader. All endpoints
+// are in memory. A partial vector must never be represented as an unchanged one.
+function receiptHarness({ narrow = false, extra = null } = {}) {
+  const fixture = server({
+    destinationOrigin: "http://127.0.0.1:9876",
+    capabilitiesChange: { authorityKind: "accountless" },
+    predecessorChange: { ...(narrow ? { fromDay: day, throughDay: day } : {}),
+      ...(extra === "predecessor" ? { supportsScopedActivation: true } : {}) },
+  });
+  fixture.capability.successor.consentCurrent = false;
+  if (extra === "successor") fixture.capability.successor.supportsScopedActivation = true;
+  const { consent: unused, ...options } = fixture.options;
+  void unused;
+  const authority = {
+    schemaVersion: ACCOUNTLESS_V12_UPLOAD_SCHEMA_VERSION,
+    policyVersion: ACCOUNTLESS_V12_UPLOAD_POLICY_VERSION,
+    authorizationBasis: ACCOUNTLESS_V12_UPLOAD_AUTHORIZATION_BASIS,
+    telemetrySchemaVersion: "telemetry-contribution-v1.2",
+  };
+  const days = ["2026-08-26", "2026-08-27", day];
+  const journal = journalOptions();
+  const requests = [];
+  async function attempt(reply) {
+    const outcome = await runTelemetryV12Sync({
+      ...options, ...journal.options, laboratory: true, authorization: authority,
+      requestTimeoutMs: 15_000, maxDurationMs: 60_000, days,
+      readDay: (date) => createTelemetryV12Day({ day: date, parserVersion: "synthetic-v12-sync",
+        recordsByStream: { usage: [usage(days.indexOf(date) + 1, date)] } }),
+      fetchImpl: async (url, init) => {
+        if (!new URL(url).pathname.endsWith("/domain-activate")) return options.fetchImpl(url, init);
+        const body = JSON.parse(init.body);
+        parseTelemetryV12DomainManifest(body);
+        requests.push(body);
+        const commit = () => options.fetchImpl(url, init);
+        return reply ? reply(body, commit) : commit();
+      },
+    });
+    return { outcome, staged: journal.current()?.validatedDays ?? null };
+  }
+  return { requests, attempt, days, active: fixture.active, registrations: () =>
+    fixture.calls.filter(({ path }) => path.endsWith("/day-manifests")).length };
+}
+
+function normalReceipt(request) {
+  return { schemaVersion: "telemetry-domain-activation-v1.2", generationId: uuid(777),
+    manifestDigest: request.manifestDigest, fromDay: request.fromDay,
+    throughDay: request.throughDay, replay: false };
+}
+
+for (const [label, reply, status, retryable, saved] of [
+  ["unexpected pending body with 202", () => json({ status: "pending" }, 202), "response_invalid", false, 3],
+  ["unexpected result field in 201", (m) => json({ ...normalReceipt(m), deferredDays: 1 }, 201), "response_invalid", false, 3],
+  ["narrower 201 result", (m) => json({ ...normalReceipt(m), fromDay: day }, 201), "response_invalid", false, 3],
+  ["changed manifest digest", (m) => json({ ...normalReceipt(m), manifestDigest: hash("other") }, 201), "response_invalid", false, 3],
+  ["unrecognized 409", () => json({ error: { code: "NEW_DEFERRED_STATUS" } }, 409), "authorization_rejected", false, 3],
+  ["known conflict 409", () => json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409), "revision_conflict", true, null],
+  ["attempt limiter", () => json({ error: { code: "ATTEMPT_LIMIT_REACHED" } }, 429, { "Retry-After": "60" }), "service_unavailable", true, 3],
+  ["bounded service unavailable", () => json({ error: { code: "BACKEND_STORAGE_UNAVAILABLE" } }, 503, { "Retry-After": "60" }), "service_unavailable", true, 3],
+]) {
+  test("v1.2 release response behavior for " + label, async () => {
+    const h = receiptHarness();
+    const { outcome, staged } = await h.attempt(reply);
+    assert.deepEqual(h.requests[0].days.map((x) => x.day), h.days);
+    assert.deepEqual([outcome.status, outcome.failure?.code, outcome.failure?.retryable,
+      outcome.daysSynced, outcome.acknowledgedThroughDay, staged],
+    ["failed", status, retryable, 0, null, saved]);
+    if (status === "service_unavailable") assert.equal(outcome.failure.retryAfterMilliseconds, 60_000);
+  });
+}
+
+test("v1.2 narrowed predecessor still sends all local days and retries without another chunk", async () => {
+  const h = receiptHarness({ narrow: true });
+  const first = await h.attempt(() => json({}, 503, { "Retry-After": "60" }));
+  const second = await h.attempt();
+  assert.deepEqual(h.requests.map((r) => r.days.map((d) => d.day)), [h.days, h.days]);
+  assert.notEqual(h.requests[0].predecessor.token, h.requests[1].predecessor.token);
+  assert.equal(h.requests[0].manifestDigest, h.requests[1].manifestDigest);
+  assert.equal(h.registrations(), 3);
+  assert.equal(first.outcome.chunksUploaded, 3);
+  assert.equal(second.outcome.chunksUploaded, 0);
+  assert.equal(second.outcome.status, "complete");
+  assert.equal(second.outcome.daysSynced, 3);
+  assert.equal(second.staged, null);
+});
+
+test("a legacy unchanged receipt represents the whole vector to the reader", async () => {
+  const h = receiptHarness();
+  const { outcome, staged } = await h.attempt((m) => json({
+    ...normalReceipt(m), requestedManifestDigest: m.manifestDigest,
+    unchanged: true, replay: true, manifestDigest: hash("previous-activation"),
+  }, 201));
+  assert.deepEqual([outcome.status, outcome.daysSynced, outcome.daysPending, outcome.acknowledgedThroughDay, staged],
+    ["complete", 3, 0, day, null]);
+});
+
+test("a v1.2 generation cannot omit a middle UTC day", async () => {
+  const h = receiptHarness();
+  await h.attempt();
+  const [m] = h.requests;
+  assert.throws(() => parseTelemetryV12DomainManifest({ ...m, days: [m.days[0], m.days[2]] }));
+  const shorter = { ...m, days: m.days.slice(1), fromDay: m.days[1].day };
+  assert.notEqual(hash(telemetryV12DomainManifestDigestInput(shorter)), m.manifestDigest);
+});
+
+for (const extra of ["successor", "predecessor"]) {
+  test("an extra scoped capability in the closed v1.2 " + extra + " fails before upload", async () => {
+    const h = receiptHarness({ extra });
+    const { outcome, staged } = await h.attempt();
+    assert.deepEqual([outcome.status, outcome.failure?.code, outcome.failure?.retryable,
+      outcome.acknowledgedThroughDay, staged, h.registrations(), h.requests.length],
+    ["failed", "response_invalid", false, null, null, 0, 0]);
+  });
+}
+
+test("losing the activation response changes the next digest and revalidates every day", async () => {
+  const h = receiptHarness();
+  const first = await h.attempt(async (_request, commit) => {
+    // Commit the exact domain using the in-memory server, then lose the body.
+    const receipt = await commit();
+    return new Response(new ReadableStream({
+      start(controller) { controller.error(new Error("synthetic-reset")); },
+    }), { status: receipt.status, headers: receipt.headers });
+  });
+  const active = h.active();
+  assert.equal(active.manifestDigest, h.requests[0].manifestDigest);
+  assert.deepEqual([first.outcome.failure.code, first.outcome.failure.retryable, first.staged,
+    first.outcome.acknowledgedThroughDay, first.outcome.chunksUploaded, h.registrations()],
+  ["service_unavailable", true, 3, null, 3, 3]);
+  const second = await h.attempt((retry) => {
+    // Echo the existing, unchanged generation only for the identical day vector.
+    assert.equal(retry.predecessor.previousGenerationId, active.generationId);
+    assert.deepEqual(retry.days, h.requests[0].days);
+    assert.notEqual(retry.manifestDigest, active.manifestDigest);
+    return json({ ...active, unchanged: true, replay: true,
+      requestedManifestDigest: retry.manifestDigest }, 201);
+  });
+  assert.equal(h.active(), active);
+  assert.deepEqual([second.outcome.status, second.outcome.daysSynced, second.outcome.daysPending,
+    second.outcome.acknowledgedThroughDay, second.outcome.chunksUploaded, h.registrations(), second.staged],
+  ["complete", 3, 0, day, 0, 6, null]);
+});
+
 test("an interrupted upload acknowledgement retries through server replay without double contribution", async () => {
   const fixture = server();
   let lostReceipt = false;
@@ -391,4 +533,475 @@ test("an interrupted upload acknowledgement retries through server replay withou
   assert.equal(second.acknowledgedThroughDay, day);
   assert.ok(second.chunksSkipped >= 1);
   assert.equal(fixture.calls.filter((call) => call.path === "/api/v1/contributions").length, 1);
+});
+
+// Offline diagnostic. Real 15-second deadlines, synthetic evidence and a stub
+// response at activation. PostgreSQL decides whether there is a conflict in
+// production. This test isolates what the accountless client does afterwards.
+test("accountless v1.2 retries a whole staged history after an activation timeout", {
+  timeout: 60_000,
+}, async () => {
+  const fixture = server({
+    destinationOrigin: "http://127.0.0.1:9876",
+    capabilitiesChange: { authorityKind: "accountless" },
+  });
+  fixture.capability.successor.consentCurrent = false;
+  const { consent: unused, ...options } = fixture.options;
+  void unused;
+  const authority = {
+    schemaVersion: ACCOUNTLESS_V12_UPLOAD_SCHEMA_VERSION,
+    policyVersion: ACCOUNTLESS_V12_UPLOAD_POLICY_VERSION,
+    authorizationBasis: ACCOUNTLESS_V12_UPLOAD_AUTHORIZATION_BASIS,
+    telemetrySchemaVersion: "telemetry-contribution-v1.2",
+  };
+  const journal = journalOptions();
+  const dates = Array.from({ length: 198 }, (_, i) =>
+    new Date(now + (i - 197) * 86_400_000).toISOString().slice(0, 10));
+  let previousDays = [];
+  async function attempt(response) {
+    const start = fixture.calls.length;
+    const submittedDays = [];
+    let reads = 0;
+    let aborted = false;
+    const result = await runTelemetryV12Sync({
+      ...options, ...journal.options, laboratory: true, authorization: authority,
+      requestTimeoutMs: 15_000, maxDurationMs: 60_000, days: dates,
+      sourcePublication: {
+        ...journal.options.sourcePublication,
+        fingerprint: "synthetic-publication-" + dates.length,
+      },
+      readDay: (date) => {
+        reads += 1;
+        return preparedDay(date, 1);
+      },
+      fetchImpl: async (url, request) => {
+        if (!new URL(url).pathname.endsWith("/domain-activate")) {
+          return options.fetchImpl(url, request);
+        }
+        const domain = JSON.parse(request.body);
+        parseTelemetryV12DomainManifest(domain);
+        assert.equal(domain.manifestDigest, hash(telemetryV12DomainManifestDigestInput(domain)));
+        submittedDays.push(domain.days);
+        if (response === "timeout") {
+          return new Promise((_, reject) => request.signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("Synthetic client cancellation"));
+          }, { once: true }));
+        }
+        if (response === "refused") {
+          return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+        }
+        return options.fetchImpl(url, request);
+      },
+    });
+    assert.equal(aborted, response === "timeout");
+    assert.equal(submittedDays.length, 1);
+    assert.deepEqual(submittedDays[0].slice(0, previousDays.length), previousDays);
+    previousDays = submittedDays[0];
+    const calls = fixture.calls.slice(start);
+    return {
+      reads,
+      registrations: calls.filter(({ path }) => path.endsWith("/day-manifests")).length,
+      chunks: calls.filter(({ path }) => path.endsWith("/contributions")).length,
+      submitted: previousDays.length,
+      outcome: result.failure?.code ?? result.status,
+      staged: journal.current()?.validatedDays ?? null,
+      acknowledged: result.acknowledgedThroughDay,
+    };
+  }
+
+  const first = await attempt("timeout");
+  assert.deepEqual(first, {
+    reads: 198, registrations: 198, chunks: 198, submitted: 198,
+    outcome: "service_unavailable", staged: 198, acknowledged: null,
+  });
+  assert.deepEqual(await attempt("timeout"), {
+    ...first, reads: 0, registrations: 0, chunks: 0,
+  });
+  dates.push("2026-08-29");
+  const changed = await attempt("refused");
+  assert.deepEqual(changed, {
+    reads: 199, registrations: 1, chunks: 1, submitted: 199,
+    outcome: "revision_conflict", staged: null, acknowledged: null,
+  });
+  assert.deepEqual(await attempt("refused"), {
+    ...changed, registrations: 199, chunks: 0,
+  });
+  assert.equal(fixture.active(), null);
+  assert.deepEqual(await attempt("accepted"), {
+    ...changed, registrations: 199, chunks: 0, outcome: "complete", acknowledged: dates.at(-1),
+  });
+  assert.equal(fixture.active().throughDay, dates.at(-1));
+});
+
+const planDays = ["2026-08-26", "2026-08-27", day];
+
+// The authenticated in-memory server advertises the new protocol only on the
+// initial predecessor. Its plan and activation are independently observable.
+function planHarness({ state = "full", advertise = true, mutatePlan = (value) => value,
+  activationMode = "accept", initialHead = null } = {}) {
+  const fixture = server();
+  const originalFetch = fixture.options.fetchImpl;
+  const requests = [];
+  const registered = new Map();
+  let head = initialHead;
+  let revision = 0;
+  let advances = 0;
+  let mode = activationMode;
+  let lastPredecessor;
+  let committed;
+  const baseFingerprint = () => hash(JSON.stringify(revision ? ["base", head, revision] : ["base", head]));
+  const advance = () => { head = uuid(700 + ++advances); };
+  const fetchImpl = async (url, options) => {
+    const path = new URL(url).pathname;
+    const body = options.body === undefined ? null : JSON.parse(options.body);
+    requests.push({ path, body });
+    if (path.endsWith("/domain-predecessor") && Object.keys(body).length === 0) {
+      const response = await originalFetch(url, options);
+      lastPredecessor = { ...await response.json(), previousGenerationId: head, legacyFingerprint: baseFingerprint() };
+      return json(lastPredecessor, 201, advertise ? { "x-tibotattle-sync-plan": "v1" } : {});
+    }
+    if (path.endsWith("/domain-predecessor") && body.schemaVersion === "telemetry-sync-plan-request-v1.2") {
+      assert.equal(body.previousGenerationId, head);
+      assert.equal(body.legacyFingerprint, baseFingerprint());
+      assert.deepEqual([body.fromDay, body.throughDay], [planDays[0], day]);
+      const entries = [...registered.values()].sort((a, b) => a.day.localeCompare(b.day));
+      assert.equal(body.daysDigest, hash(canonicalTelemetryV12Json(entries)));
+      if (mode === "advance_plan" || mode === "revise_plan" || mode === "incomplete_plan") {
+        if (mode === "revise_plan") revision++;
+        else advance();
+        return json({ error: { code: mode === "incomplete_plan" ? "TELEMETRY_MANIFEST_INCOMPLETE"
+          : "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      }
+      if (mode === "conflict_plan") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      let plan = { schemaVersion: "telemetry-sync-plan-v1.2", state, daysDigest: body.daysDigest };
+      if (state === "full") plan.predecessor = {
+        ...lastPredecessor, fromDay: body.fromDay, throughDay: body.throughDay,
+        legacyFingerprint: hash(JSON.stringify(["v12-participant-full-1", baseFingerprint(), body.daysDigest])),
+      };
+      if (state === "held") plan.heldThroughDay = day;
+      if (state === "scoped") {
+        plan.heldThroughDay = planDays[1];
+        plan.retainedDays = initialHead === null ? [] : planDays.slice(0, 2).map((entry, i) => ({
+          day: entry, manifestId: uuid(900 + i), manifestDigest: hash("retained-" + i),
+        }));
+        plan.predecessor = { ...lastPredecessor, legacyFingerprint: hash(JSON.stringify(["scoped", head])),
+          fromDay: plan.retainedDays[0]?.day ?? day, throughDay: day };
+      }
+      return json(mutatePlan(plan, entries), 201);
+    }
+    if (path.endsWith("/domain-activate")) {
+      parseTelemetryV12DomainManifest(body);
+      assert.equal(body.manifestDigest, hash(telemetryV12DomainManifestDigestInput(body)));
+      if (mode === "hold") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409,
+        { "x-tibotattle-sync-hold": "rekey" });
+      if (mode === "advance_activation") {
+        advance();
+        return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      }
+      if (mode === "conflict") return json({ error: { code: "TELEMETRY_MANIFEST_CONFLICT" } }, 409);
+      if (mode === "bad_receipt") return json({ schemaVersion: "telemetry-domain-activation-v1.2",
+        generationId: uuid(800), manifestDigest: hash("wrong"), fromDay: body.fromDay, throughDay: body.throughDay, replay: false }, 201);
+      const replay = committed !== undefined;
+      if (!replay) {
+        head = uuid(800);
+        committed = { schemaVersion: "telemetry-domain-activation-v1.2", generationId: head,
+          manifestDigest: body.manifestDigest, fromDay: body.fromDay, throughDay: body.throughDay, replay: false };
+      }
+      if (mode === "lost") { mode = "accept"; throw new Error("Synthetic lost response"); }
+      if (replay && mode === "replay_direct") return json({
+        ...committed, manifestDigest: body.manifestDigest, fromDay: body.fromDay, throughDay: body.throughDay, replay: true,
+      }, 201);
+      return json(replay ? { ...committed, replay: true, unchanged: true,
+        requestedManifestDigest: body.manifestDigest } : committed, 201);
+    }
+    const response = await originalFetch(url, options);
+    if (path.endsWith("/day-manifests") && response.ok) {
+      const candidate = await response.clone().json();
+      registered.set(candidate.day, { day: candidate.day, manifestId: candidate.manifestId, manifestDigest: candidate.manifestDigest });
+    }
+    return response;
+  };
+  return { fixture, requests, setMode: (value) => { mode = value; },
+    options: { ...fixture.options, days: planDays, readDay: (selectedDay) => preparedDay(selectedDay), fetchImpl } };
+}
+
+test("negotiated full plan binds the staged vector and returns the complete receipt", async () => {
+  const harness = planHarness();
+  const result = await runTelemetryV12Sync(harness.options);
+  assert.equal(result.status, "complete");
+  assert.equal(result.activationAccepted, true);
+  assert.equal(result.daysSynced, 3);
+  assert.equal(result.acknowledgedThroughDay, day);
+  assert.equal(harness.requests.filter(({ body }) => body?.schemaVersion === "telemetry-sync-plan-request-v1.2").length, 1);
+  assert.equal(harness.requests.filter(({ path }) => path.endsWith("/domain-activate")).length, 1);
+});
+
+test("a full plan needs the exact negotiated fingerprint, generation and complete range", async () => {
+  for (const change of [
+    { legacyFingerprint: hash(JSON.stringify(["base", null])) },
+    { legacyFingerprint: hash(JSON.stringify(["v12-participant-full-1", hash(JSON.stringify(["base", null])), hash("other")])) },
+    { previousGenerationId: uuid(701) },
+    { fromDay: planDays[1] },
+    { throughDay: planDays[1] },
+  ]) {
+    const harness = planHarness({ mutatePlan: plan => ({
+      ...plan, predecessor: { ...plan.predecessor, ...change },
+    }) });
+    const result = await runTelemetryV12Sync(harness.options);
+    assert.equal(result.failure?.code, "response_invalid");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(harness.requests.some(({ path }) => path.endsWith("/domain-activate")), false);
+  }
+});
+
+test("held plans preserve the journal and never activate or acknowledge staged days", async () => {
+  const harness = planHarness({ state: "held" });
+  const journal = journalOptions();
+  const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+  assert.equal(result.status, "partial");
+  assert.deepEqual([result.daysSynced, result.daysPending, result.acknowledgedThroughDay, result.domainGenerationId], [0, 3, null, null]);
+  assert.equal(result.activationAccepted, false);
+  assert.deepEqual(result.failure, { code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null });
+  assert.equal(journal.current().days.length, 3);
+  assert.equal(harness.requests.some(({ path }) => path.endsWith("/domain-activate")), false);
+});
+
+for (const initialHead of [null, uuid(700)]) {
+  test(`scoped plans preserve ${initialHead === null ? "no previous" : "previously accepted"} prefix and acknowledge only the suffix`, async () => {
+    const harness = planHarness({ state: "scoped", initialHead });
+    const journal = journalOptions();
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(result.status, "partial");
+    assert.deepEqual([result.daysSynced, result.daysPending, result.acknowledgedThroughDay, result.domainGenerationId], [1, 2, null, uuid(800)]);
+    assert.equal(result.failure.code, "history_conflict");
+    assert.equal(result.activationAccepted, true);
+    const activation = harness.requests.find(({ path }) => path.endsWith("/domain-activate")).body;
+    assert.equal(activation.fromDay, initialHead === null ? day : planDays[0]);
+    assert.equal(activation.days.at(-1).day, day);
+    if (initialHead !== null) assert.equal(activation.days[0].manifestId, uuid(900));
+    assert.equal(journal.current().days.length, 3);
+    const replay = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(replay.status, "partial");
+    assert.equal(replay.daysSynced, 1);
+    assert.equal(replay.chunksUploaded, 0);
+    assert.equal(replay.domainGenerationId, uuid(800));
+    assert.equal(replay.activationAccepted, false);
+  });
+}
+
+test("invalid scoped plans never activate or discard the staged journal", async () => {
+  const mutations = [
+    (p) => ({ ...p, daysDigest: hash("other") }),
+    (p) => ({ ...p, extra: true }),
+    (p) => ({ ...p, heldThroughDay: "2026-08-25" }),
+    (p) => ({ ...p, heldThroughDay: day }),
+    (p) => ({ ...p, predecessor: { ...p.predecessor, previousGenerationId: uuid(999) } }),
+    (p) => ({ ...p, predecessor: { ...p.predecessor, legacyFingerprint: hash(JSON.stringify(["base", uuid(700)])) } }),
+    (p) => ({ ...p, predecessor: { ...p.predecessor, fromDay: day } }),
+    (p) => ({ ...p, predecessor: { ...p.predecessor, expiresAt: "2026-08-27T13:00:00.000Z" } }),
+    (p) => ({ ...p, retainedDays: [...p.retainedDays].reverse() }),
+    (p) => ({ ...p, retainedDays: [{ ...p.retainedDays[0], extra: true }, p.retainedDays[1]] }),
+    (p) => ({ ...p, retainedDays: [p.retainedDays[0], { ...p.retainedDays[1], manifestId: p.retainedDays[0].manifestId }] }),
+    (p) => ({ ...p, retainedDays: [{ ...p.retainedDays[0], manifestDigest: "bad" }, p.retainedDays[1]] }),
+    (p, local) => ({ ...p, retainedDays: [{ ...p.retainedDays[0], manifestId: local[1].manifestId }, p.retainedDays[1]] }),
+    (p, local) => ({ ...p, retainedDays: [{ ...p.retainedDays[0], manifestId: local[2].manifestId }, p.retainedDays[1]] }),
+    (p, local) => ({ ...p, retainedDays: [{ ...p.retainedDays[0], manifestId: local[0].manifestId }, p.retainedDays[1]] }),
+  ];
+  for (const mutatePlan of mutations) {
+    const harness = planHarness({ state: "scoped", initialHead: uuid(700), mutatePlan });
+    const journal = journalOptions();
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(result.failure?.code, "response_invalid");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(journal.current().days.length, 3);
+    assert.equal(harness.requests.some(({ path }) => path.endsWith("/domain-activate")), false);
+  }
+});
+
+test("retained references may match the same local immutable manifest", async () => {
+  const harness = planHarness({ state: "scoped", initialHead: uuid(700),
+    mutatePlan: (p, local) => ({ ...p, retainedDays: [local[0], p.retainedDays[1]] }) });
+  const result = await runTelemetryV12Sync(harness.options);
+  assert.equal(result.status, "partial");
+  assert.equal(result.activationAccepted, true);
+});
+
+test("a plain replay never reports a newly accepted activation", async () => {
+  const harness = planHarness();
+  const first = await runTelemetryV12Sync(harness.options);
+  assert.equal(first.activationAccepted, true);
+  harness.setMode("replay_direct");
+  const replay = await runTelemetryV12Sync(harness.options);
+  assert.equal(replay.status, "complete");
+  assert.equal(replay.activationAccepted, false);
+});
+
+test("only negotiated re-key refusals retain the journal as a history hold", async () => {
+  for (const [advertise, mode, expected, retained] of [
+    [true, "hold", "history_conflict", true],
+    [true, "conflict", "revision_conflict", false],
+    [false, "hold", "revision_conflict", false],
+  ]) {
+    const harness = planHarness({ advertise, activationMode: mode });
+    const journal = journalOptions();
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(result.failure?.code, expected);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(journal.current() !== null, retained);
+    assert.equal(harness.requests.some(({ body }) => body?.schemaVersion === "telemetry-sync-plan-request-v1.2"), advertise);
+  }
+});
+
+test("a lost scoped receipt revalidates the local journal against the advanced head", async () => {
+  const harness = planHarness({ state: "scoped", initialHead: uuid(700), activationMode: "lost" });
+  const journal = journalOptions();
+  const options = { ...harness.options, ...journal.options };
+  const first = await runTelemetryV12Sync(options);
+  assert.equal(first.failure?.code, "service_unavailable");
+  assert.equal(first.domainGenerationId, null);
+  assert.equal(journal.current().days.length, 3);
+  let reads = 0;
+  const replay = await runTelemetryV12Sync({ ...options, readDay: (selectedDay) => {
+    reads += 1;
+    return preparedDay(selectedDay);
+  } });
+  assert.equal(replay.status, "partial");
+  assert.equal(replay.domainGenerationId, uuid(800));
+  assert.equal(replay.chunksUploaded, 0);
+  assert.equal(reads, 3);
+});
+
+test("a malformed scoped activation receipt cannot acknowledge any day", async () => {
+  const harness = planHarness({ state: "scoped", initialHead: uuid(700), activationMode: "bad_receipt" });
+  const journal = journalOptions();
+  const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+  assert.equal(result.failure?.code, "response_invalid");
+  assert.deepEqual([result.daysSynced, result.acknowledgedThroughDay, result.domainGenerationId], [0, null, null]);
+  assert.equal(journal.current().days.length, 3);
+});
+
+test("successive head advances preserve staged days and revalidate them before a fresh plan", async () => {
+  const harness = planHarness({ activationMode: "advance_plan" });
+  const journal = journalOptions();
+  let reads = 0;
+  const options = { ...harness.options, ...journal.options, readDay: (selectedDay) => {
+    reads++;
+    return preparedDay(selectedDay);
+  } };
+  for (const mode of ["advance_plan", "advance_activation", "revise_plan"]) {
+    harness.setMode(mode);
+    const result = await runTelemetryV12Sync(options);
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(journal.current().days.length, 3);
+    assert.equal(result.chunksUploaded, mode === "advance_plan" ? 3 : 0);
+  }
+  harness.setMode("accept");
+  const result = await runTelemetryV12Sync(options);
+  assert.equal(result.status, "complete");
+  assert.equal(result.activationAccepted, true);
+  assert.equal(result.chunksUploaded, 0);
+  assert.equal(reads, 12);
+  assert.equal(journal.current(), null);
+  assert.equal(harness.requests.filter(({ path }) => path.endsWith("/day-manifests")).length, 3);
+});
+
+test("an unchanged head or a specific evidence refusal does not retain a conflicting cursor", async () => {
+  for (const mode of ["conflict_plan", "incomplete_plan"]) {
+    const harness = planHarness({ activationMode: mode });
+    const journal = journalOptions();
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(journal.current(), null);
+  }
+});
+
+test("a changed source is revalidated after a head advance before any activation", async () => {
+  const harness = planHarness({ activationMode: "advance_plan" });
+  const journal = journalOptions();
+  const first = await runTelemetryV12Sync({ ...harness.options, ...journal.options });
+  assert.equal(first.failure?.code, "revision_conflict");
+  assert.equal(journal.current().days.length, 3);
+  harness.setMode("accept");
+  const changed = await runTelemetryV12Sync({ ...harness.options, ...journal.options,
+    sourcePublication: { fingerprint: "changed-v12-publication", parserVersion: "synthetic-v12-sync" },
+    readDay: (selectedDay) => preparedDay(selectedDay, selectedDay === planDays[0] ? 0 : 1),
+  });
+  assert.equal(changed.status, "complete");
+  const sent = harness.requests.find(({ path }) => path.endsWith("/domain-activate")).body;
+  assert.equal(sent.days[0].manifestDigest, preparedDay(planDays[0], 0).manifest.manifestDigest);
+  assert.equal(sent.days[0].day, planDays[0]);
+});
+
+test("an unauthenticated or malformed predecessor cannot prove a changed head", async () => {
+  for (const recheck of ["no_advertisement", "malformed", "denied"]) {
+    const harness = planHarness({ activationMode: "advance_plan" });
+    const journal = journalOptions();
+    const fetchImpl = async (url, request) => {
+      const body = request.body === undefined ? null : JSON.parse(request.body);
+      if (body?.schemaVersion === "telemetry-sync-plan-request-v1.2") {
+        fetchImpl.recheck = true;
+        return harness.options.fetchImpl(url, request);
+      }
+      if (fetchImpl.recheck && new URL(url).pathname.endsWith("/domain-predecessor")) {
+        if (recheck === "denied") return json({ error: { code: "DEVICE_AUTH_INVALID" } }, 401);
+        const response = await harness.options.fetchImpl(url, request);
+        if (recheck === "malformed") return json({ ...await response.json(), token: null }, 201,
+          { "x-tibotattle-sync-plan": "v1" });
+        return json(await response.json(), 201);
+      }
+      return harness.options.fetchImpl(url, request);
+    };
+    const result = await runTelemetryV12Sync({ ...harness.options, ...journal.options, fetchImpl });
+    assert.equal(result.failure?.code, "revision_conflict");
+    assert.equal(result.activationAccepted, false);
+    assert.equal(journal.current(), null);
+  }
+});
+
+test("a slow v1.2 proof has a separate deadline bounded by the pass and cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempt = async ({ elapsed, at = "domain-activate", pass = 150_000, cancel = false }) => {
+    const controller = new AbortController();
+    const fixture = server();
+    let aborted;
+    const result = await runTelemetryV12Sync({
+      ...fixture.options, requestTimeoutMs: 15_000, activationTimeoutMs: 105_000,
+      maxDurationMs: pass, signal: controller.signal,
+      fetchImpl: async (url, options) => {
+        if (new URL(url).pathname.endsWith("/" + at)) {
+          if (cancel) controller.abort();
+          t.mock.timers.tick(elapsed);
+          aborted = options.signal.aborted;
+          if (aborted) throw new Error("Synthetic deadline reached");
+        }
+        return fixture.options.fetchImpl(url, options);
+      },
+    });
+    return { aborted, result, active: fixture.active() };
+  };
+  const slow = await attempt({ elapsed: 69_000 });
+  assert.equal(slow.aborted, false);
+  assert.equal(slow.result.status, "complete");
+  assert.equal(slow.result.domainGenerationId, slow.active.generationId);
+  for (const item of [
+    { elapsed: 106_000 }, { elapsed: 60_000, pass: 40_000 },
+    { elapsed: 100, cancel: true }, { elapsed: 16_000, at: "domain-predecessor" },
+  ]) {
+    const { aborted, result, active } = await attempt(item);
+    assert.equal(aborted, true, JSON.stringify(item));
+    assert.equal(active, null);
+    assert.equal(result.domainGenerationId, null);
+    assert.equal(result.acknowledgedThroughDay, null);
+    assert.equal(result.daysSynced, 0);
+    assert.equal(result.daysPending, 1);
+    if (!item.pass) assert.equal(result.failure.retryable, true);
+  }
+  for (const activationTimeoutMs of [-1, 0, 1.5, 300_001, null]) {
+    await assert.rejects(runTelemetryV12Sync({ ...server().options, activationTimeoutMs }), TypeError);
+  }
 });

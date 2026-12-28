@@ -5,10 +5,12 @@ type: runbook
 status: source-candidate
 ---
 
-Both recovery lanes require an origin release. The v1.1 controls also require
-an admin asset release; the v1.2 owner API uses the existing authenticated admin
-route and requires no asset release. Neither lane requires a desktop release,
-a new analytics kernel, or a database migration.
+The original v1.1 and v1.2 owner recovery lanes require an origin release. The
+v1.1 controls also require an admin asset release. The v1.2 owner API uses the
+existing authenticated admin route. Those owner operations can run without a
+desktop release or a new analytics kernel. The separate negotiated participant
+sync described below requires migrations 0081 and 0082, a compatible origin and edge,
+and a desktop release to use its new behavior.
 Source implementation and local qualification do not establish deployment or
 production recovery. The owner must separately authorize deployment, production
 reads, and repair writes. Do not run this procedure under diagnostic-only approval.
@@ -99,15 +101,144 @@ at most 25 devices and stop starting further proofs after a 15-second budget;
 one proof can exceed that budget. A server statement timeout is not proof of
 the desktop client's 30-second request deadline.
 
+## Negotiated participant sync source candidate
+
+Ordinary v1.2 activation can refuse an entire staged vector when a newly
+introduced occurrence resembles a dropped accepted occurrence, including one
+previously accepted on the same v1.2 device. An unaccepted earliest READY
+version remains part of the closure check. It cannot establish a hold.
+The proof compares the relevant stream, day, instant and session, with additional
+quota and linked-session checks. Equal quantities cannot establish that two
+records describe the same occurrence. Distinct events can share an instant, and
+counting both versions of a moved occurrence can overcount. Preserve disputed
+history and the duplicate proof.
+
+After rolling back the failed proof, the participant protocol saves the
+last conflicting day, the refused manifest digest and a fingerprint of the
+refused prefix and any intervening device head in a device-scoped hold. A recognized 409 carries `x-tibotattle-sync-hold: rekey`. A client
+may have timed out before receiving it, so the next authenticated plan request
+also checks the saved hold. The hold cannot authorize a write or select a
+different READY variant.
+
+A v1.2 client first asks the existing predecessor route with an empty request.
+The `x-tibotattle-sync-plan: v1` response header advertises negotiation. The
+client then submits a closed `telemetry-sync-plan-request-v1.2` request to
+that route, binding the complete staged vector by digest along with the
+predecessor, fingerprint and date range. The server checks the current authority
+and verifies that every day matches the registered READY vector. Registration
+of A, then B, then A again must select A even though B was created later.
+A stale digest, a missing day or a selected variant still awaiting chunks
+prevents negotiation. Previously accepted observations on B remain protected.
+The owner maintenance route still follows manifest creation order. The
+`telemetry-sync-plan-v1.2` response has one of three states.
+
+- `full` supplies a predecessor for the complete vector. Its fingerprint is
+  the lowercase SHA-256 of the compact UTF-8 JSON array
+  `["v12-participant-full-1", discoveryFingerprint, daysDigest]`. The server
+  rechecks the current hold and registered vector at activation. A token
+  issued for A cannot activate B or commit A after a switch to B.
+- `held` reports that no safe contiguous range is available. This includes
+  an unaccepted gap after a retained prefix and an unresolved conflict with
+  another device's current head. The entire request remains pending. The
+  server supplies no predecessor and the client acknowledges no days.
+- `scoped` supplies a predecessor and the exact retained earlier accepted
+  references. The client validates the response and builds the candidate from
+  those references and the later staged days. Earlier pending days remain
+  deferred. Activation proves the selected vector against the current head,
+  earliest READY evidence, deferred-session constraints and other retained
+  devices under the participant lock.
+
+Every pending READY variant on deferred dates participates in negative session
+checks, even if a device selected an older version again. These variants cannot
+justify merging or accepting a new observation. The plan binds the ordered
+references and refuses more than two full domain vectors of deferred evidence
+without truncation. A participant lock can outlast an otherwise valid grant.
+The API checks grant expiry against the database clock before acknowledging
+day registration, chunk storage, plan issuance, a hold or a replay. For an
+accountless device the credential, ledger, owner and authorization must agree
+on the expiry instant. It checks authority and the predecessor after the
+proof and again before consuming the token. A late refusal rolls back the
+entire write.
+
+A changed prefix or intervening device head requires a new full proof.
+Appending later days alone leaves the original hold in force. If a correction
+would drop the earliest READY occurrence, the service refuses that change.
+It can update the evidence fingerprint of an existing hold without extending
+the range. A new ordinary closure error cannot establish a re-key hold.
+Every activation also checks earlier accepted generations of the returning
+device, including appends missing from the earliest READY version. An older
+registration cannot suppress the newest created variant when checking
+deferred days for linked sessions.
+
+The activation receipt must match the committed candidate. A scoped result
+reports only the verified days and leaves the overall through-day unacknowledged
+while history remains held. It retains retry progress. A later complete
+activation clears a covered hold. Lost responses are reconciled through the
+ordinary head and exact-vector checks. A retry never treats a staged chunk or a
+previous plan as an activation receipt. An unadvertised server retains the
+legacy complete-vector behavior.
+
+On automatic desktop sync, ordinary requests have 15 seconds. The v1.2
+activation request may use up to 105 seconds within a 150-second sync pass
+and the enclosing five-minute scheduler deadline. The edge normally waits
+100 seconds for origin headers, leaving time to deliver a timeout to the
+client. A proof can outlive either connection. On a lost response retain
+the staged journal, negotiate again and verify the committed day references
+under current authority. A refusal can leave a hold. A successful write
+can leave a head that the next pass acknowledges once. Only a confirmed
+receipt advances the client. Throttling and transient grant
+failures preserve bounded `Retry-After` delays and stop the pass. Only an
+absent capability route or an explicitly unsupported lifecycle permits the
+older protocol. The foreground scheduler controls retries. A history hold
+uses a paced retry and remains visible
+in sharing status and sanitized diagnostics. Changing the local publication or
+head requires revalidation of saved references. Following a negotiated
+manifest conflict, one fresh authenticated discovery response can prove a
+changed head or revision. Only that proof preserves the staged cursor on a
+conflict. Unchanged or unverifiable state invalidates the cursor. Durable opt-outs and current
+device authorization continue to govern requests.
+
+### Migration and rollout gates
+
+Migration `0081_telemetry_v12_activation_holds.sql` adds a participant/device
+hold table with cascading erasure. It is forward-only and carries no authority
+to activate evidence. Rehearse both missing-migration refusal and the migrated
+path on a disposable PostgreSQL 17 database. The hold is restricted to the
+authenticated device and is cleared only by a covering successful activation.
+
+Migration `0082_telemetry_v12_day_registrations.sql` adds a pointer for each
+device day with variants. Its foreign key binds participant, device, UTC day
+and digest to the same immutable manifest with cascading deletion. It requires
+no backfill. Until a day has a new explicit registration, the server verifies
+the latest READY version by creation time against the submitted digest.
+
+For an owner-authorized rollout, qualify the exact serving lineage and migration
+prefix, then apply both additive migrations in order through the reviewed
+procedure. Publish the compatible edge assets before enabling the new origin
+responses. Verify the origin and edge forward the
+two allowlisted negotiation and hold signals on the intended routes. Qualify
+the matching client separately. Staging writes, production migration, origin
+and edge deployment, and client publication each require their own authority.
+Verify activation, journal advancement and public daily publication separately.
+A completed refresh alone establishes none of the earlier steps.
+
+Use synthetic PostgreSQL and edge-to-origin HTTP tests for both sharing modes,
+changed quantities, genuine same-instant siblings, cross-device duplicates,
+stale READY variants, deferred-session vetoes, revoked authority, concurrent
+activation, a lost response and repeated activation. Run the owning client and
+Worker checks, including `postgres-test/edge-origin-e2e.spec.mjs` against the
+disposable local stack. Keep raw payloads, credentials and identifying
+information out of reports.
+
 ## v1.2 owner recovery source candidate
 
 `createPostgresV12OwnerRecovery` is injected into the same Access-owner,
-CSRF-protected action as `v12DomainRecovery`. It considers participants with
+CSRF-protected action as `v12DomainRecovery`. By default it considers participants with
 READY v1.2 uploads and no accepted v1.2 head, under current participant, device,
 sharing and protocol authority. Accountless and social authority are checked
 through the ordinary v1.2 authorization path. Enabled processing is locked and
-rechecked during predecessor issuance and activation. Existing heads are left
-to the normal client protocol. For each participant, selection uses the eligible
+rechecked during predecessor issuance and activation. The default action leaves
+existing heads to the normal client protocol. For each participant, selection uses the eligible
 device with the most recent READY upload at the page-sequence cutoff, with a
 deterministic device tie-break. It makes no automatic attempt on another device
 after a refusal. The result does not claim that other devices were examined or
@@ -119,7 +250,7 @@ a fresh preview. The cutoff also does not freeze the proof vector. Preview reads
 current structure, and apply captures and proves current evidence again. Newer
 uploads can therefore change a later outcome.
 
-The domain captures the ordinary earliest READY baseline and a deterministic
+The default action captures the ordinary earliest READY baseline and a deterministic
 latest READY candidate in one database statement after acquiring the participant
 state lock. Predecessor evidence remains the ordinary baseline; the private
 candidate is the manifest submitted to the ordinary activation proof. Both
@@ -144,7 +275,7 @@ current attempt, while `currentAttemptMayHaveCommitted` marks an uncertain
 predecessor or activation write separately. That current attempt is excluded
 from confirmed counts. Failure to write the best-effort terminal audit can leave
 only the durable intent, which is not proof that no activation committed.
-Results contain only the closed task/method, mode, examined count,
+Default results contain only the closed task/method, mode, examined count,
 outcome and refusal counts, structurally covered-day count, and an encrypted
 pagination cursor. The day count describes the preflight vector until issuance captures a current
 candidate, then that captured vector. It can include a candidate that later
@@ -179,6 +310,66 @@ or a model estimate. After approved execution, verify accepted activation and
 journal outcomes, run the existing analytics refresh, and inspect the published
 model cards. Keep unavailable estimates explicit when the unchanged confidence
 rules still do not identify them.
+
+### Reconcile newer v1.2 days while a previous upload remains disputed
+
+Use this separate owner operation when a known older conflict blocks later
+complete days. Choose the first UTC day to review from the available evidence.
+The date applies to the entire page sequence. It sets the scope before the
+duplicate check runs. Start with one candidate and preview first.
+
+```json
+{"action":"run_maintenance","v12DomainRecovery":{"dryRun":true,"maxDevices":1,"reconcileFromDay":"2026-10-01"}}
+```
+
+Use the same Access-owner route and CSRF header as above. The example date is
+illustrative. Omitting `reconcileFromDay` selects the original whole-domain
+action. The server never chooses a boundary after a failed proof. A cursor
+cannot cross dates, methods, owners, schemas, or preview and apply modes.
+
+The candidate must have an earlier pending READY version and at least one
+READY day on or after the boundary. Only the current head's device can advance
+an existing head. A participant without a head uses the usual device ranking.
+Processing, device authority and sharing must still be current. The requested
+day must exist and every day through the latest READY day must be present.
+
+* Keep every previously accepted v1.2 day before the boundary exactly as it
+  was accepted. An earlier pending day with no accepted v1.2 copy stays out
+  of the new generation. Retain the original uploads and all accepted legacy
+  evidence. Never fill a gap between the retained head and the new range.
+* Prove each selected latest READY version against the earliest READY version
+  **and** any previously accepted head version. A later append cannot vanish
+  just because the first copy lacked it. The ordinary duplicate check still
+  sees the participant's accepted history. Deferred usage can expose a session
+  ID change or stop a session provider correction. It cannot authorize a link.
+* Recheck the evidence, head, input revision, controls and authority at
+  activation. A changed proposal, missing day, changed ID or unproved
+  correction can refuse the whole selected range. No alternative version is
+  tried. A failed proof leaves the head, correction links and journal intact.
+  The separately issued predecessor may remain unused.
+
+Expect method `v12-owner-history-reconciliation-1`. The counts are per device
+and UTC day. They do not measure corrected labels or publication.
+
+| Field | Interpretation |
+|---|---|
+| `daysDeferred` | Earlier days whose latest READY version differs from the accepted head or has no accepted copy. This includes clean days before the chosen boundary. |
+| `daysCovered` | Complete days considered from the boundary forward, including unchanged days and proposals subsequently refused. |
+| `daysAdvanced` | New or changed manifest references in confirmed activations. Zero for preview, refusal or unchanged replay. |
+
+After separate repair approval, start a fresh sequence with `dryRun` set to
+`false` and the same date. Check for refused and unavailable candidates even
+on a successful HTTP response. A lost acknowledgement requires a fresh
+preview and audit review. Repeating an unchanged proposal produces
+`already_active` without another generation or journal entry. Run the
+operation again for later READY versions while the older conflict persists.
+If a corrected complete upload can pass ordinary activation, the client can
+resume the whole range without changing this configuration.
+
+The boundary is per request. It does not change client sync, schedule retries,
+or acknowledge any partial client upload. A dispute within the selected range
+still requires better evidence or a separately reviewed later boundary. Confirm
+the analytics refresh and public dates independently after approved recovery.
 
 ## Shared release gates and retained v1.1 qualification
 

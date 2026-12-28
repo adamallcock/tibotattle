@@ -448,7 +448,7 @@ test("contract classification finds drops, renames, tightenings and dynamic SQL,
   ]) assert.deepEqual(kinds(sql), [], sql);
 });
 
-test("the promoted primary tail 0001-0080 is classified once and pinned in CONTRACT_MIGRATIONS", () => {
+test("the promoted primary tail 0001-0082 is classified once and pinned in CONTRACT_MIGRATIONS", () => {
   const classified = Object.fromEntries(primary.map((migration) => [migration.name, classifyContractOperations(migration.sql)])
     .filter(([, operations]) => operations.length > 0));
   assert.deepEqual(Object.keys(CONTRACT_MIGRATIONS).sort(), Object.keys(classified).sort());
@@ -494,6 +494,8 @@ test("the promoted primary tail 0001-0080 is classified once and pinned in CONTR
     "0078_classification_link_lookup_indexes.sql",
     "0079_performance_telemetry.sql",
     CURRENT_CORRECTION,
+    "0081_telemetry_v12_activation_holds.sql",
+    "0082_telemetry_v12_day_registrations.sql",
   ]);
   for (const migration of primary.filter(({ version, name }) => version > residue.version && name !== RUN_STAMPS && name !== DISTRIBUTION_VISIBILITY && name !== CURRENT_CORRECTION)) {
     assert.deepEqual([...classifyContractOperations(migration.sql)], [], migration.name);
@@ -575,7 +577,7 @@ test("history versus manifest: behind and current proceed; ahead and non-prefix 
   assert.deepEqual({ ...compareHistoryToManifest(rows(primary.slice(0, 40)), primary) },
     { applied: 40, pending: primary.length - 40 });
   assert.deepEqual({ ...compareHistoryToManifest(rows(primary), primary) }, { applied: primary.length, pending: 0 });
-  assert.equal(primary.length, 80);
+  assert.equal(primary.length, 82);
   const newer = rows(withExtraMigration(primary, "w2_opsdb_newer.sql", "SELECT 1;"));
   assert.throws(() => compareHistoryToManifest(newer, primary), isCode("MIGRATION_STATE_NEWER_THAN_IMAGE"));
   const diverged = [
@@ -641,7 +643,7 @@ test("a fresh scratch target: read-only history first, then schema, forward runn
   assert.equal(verifyProductionMigrationReceipt(receipt).digest, receipt.digest);
   assert.equal(receipt.schema, PRODUCTION_MIGRATION_RECEIPT_SCHEMA);
   assert.equal(receipt.target.kind, "scratch");
-  assert.equal(receipt.migrations.count, 80);
+  assert.equal(receipt.migrations.count, 82);
   assert.equal(receipt.migrations.manifestSha256, primaryManifestSha256(primary));
   assert.equal(receipt.migrations.contractReviewed, 28);
   assert.equal(receipt.migrations.simpResidue, REAL_RESIDUE);
@@ -680,7 +682,7 @@ test("a non-scratch target needs the SIMP residue in the image manifest; refused
   const receipt = await runProductionMigrations({ env, dependencies: accepted.dependencies });
   assert.equal(receipt.target.kind, "environment");
   assert.equal(receipt.migrations.simpResidue, REAL_RESIDUE);
-  assert.equal(verifyProductionMigrationReceipt(receipt).migrations.count, 80);
+  assert.equal(verifyProductionMigrationReceipt(receipt).migrations.count, 82);
   // A synthetic residue named from the manifest length also satisfies the guard.
   const synthetic = withExtraMigration(residueFree, "simp_append_only_residue.sql", "SELECT 1;\n");
   const syntheticRun = harness({ migrations: synthetic, contractMigrations: residueFreeContracts });

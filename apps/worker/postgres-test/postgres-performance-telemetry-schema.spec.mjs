@@ -2,7 +2,7 @@
 // accountless performance intake schema and the community publication heads.
 //
 // Every schema is built through the production runner on the promoted
-// primary chain (applyPostgresMigrations), which ends at 0080; the
+// primary chain (applyPostgresMigrations), which ends at 0082; the
 // pre-migration case uses promoted-migration-prefix.mjs. Fixtures come from
 // postgres-test/fixtures/performance-telemetry.mjs and are synthetic and
 // content-free. Each test drops only the schemas it created (prefix g1_perf_).
@@ -111,13 +111,15 @@ async function newSchemaName(label) {
   return schema;
 }
 
-/** A schema on the full promoted chain; asserts it ends at 0080. */
+/** A schema on the full promoted chain; asserts it ends at 0082. */
 async function promotedSchema(label) {
   const schema = await newSchemaName(label);
   const applied = await applyPostgresMigrations({ role: "primary", schema, pool });
   await applyPostgresMigrations({ role: "primary", series: "catalog", schema, pool });
-  assert.equal(applied.migrations.at(-2)?.name, PERFORMANCE_MIGRATION_NAME);
-  assert.equal(applied.migrations.at(-1)?.name, "0080_analytics_v2_current_correction.sql");
+  assert.equal(applied.migrations.at(-4)?.name, PERFORMANCE_MIGRATION_NAME);
+  assert.equal(applied.migrations.at(-2)?.name, "0081_telemetry_v12_activation_holds.sql");
+  assert.equal(applied.migrations.at(-1)?.name, "0082_telemetry_v12_day_registrations.sql");
+  assert.equal(applied.migrations.at(-3)?.name, "0080_analytics_v2_current_correction.sql");
   return schema;
 }
 
@@ -232,9 +234,11 @@ test("0079 stays in the promoted prefix: a pre-0079 schema lacks it and is not c
   const primaryOnly = await newSchemaName("primary");
   await applyPostgresMigrations({ role: "primary", schema: primaryOnly, pool });
   const expected = modules.runtime.POSTGRES_RUNTIME_MIGRATIONS.primary;
-  assert.equal(expected.length, 80);
-  assert.equal(expected.at(-2).name, PERFORMANCE_MIGRATION_NAME);
-  assert.equal(expected.at(-1).name, "0080_analytics_v2_current_correction.sql");
+  assert.equal(expected.length, 82);
+  assert.equal(expected.at(-4).name, PERFORMANCE_MIGRATION_NAME);
+  assert.equal(expected.at(-2).name, "0081_telemetry_v12_activation_holds.sql");
+  assert.equal(expected.at(-1)?.name, "0082_telemetry_v12_day_registrations.sql");
+  assert.equal(expected.at(-3).name, "0080_analytics_v2_current_correction.sql");
   for (const table of NEW_TABLES) {
     const absent = await pool.query("SELECT to_regclass($1)::text AS name", [performanceTable(before, table)]);
     assert.equal(absent.rows[0].name, null, `${table} is absent before 0079`);
@@ -250,7 +254,8 @@ test("0079 stays in the promoted prefix: a pre-0079 schema lacks it and is not c
   const tables = async (schema) => new Set((await pool.query(`SELECT table_name FROM information_schema.tables
       WHERE table_schema = $1 AND table_type = 'BASE TABLE'`, [schema])).rows.map((row) => row.table_name));
   const [beforeTables, fullTables] = [await tables(before), await tables(primaryOnly)];
-  assert.deepEqual([...fullTables].filter((name) => !beforeTables.has(name)).sort(), [...NEW_TABLES]);
+  assert.deepEqual([...fullTables].filter((name) => !beforeTables.has(name)).sort(),
+    [...NEW_TABLES, "telemetry_v12_activation_holds", "telemetry_v12_day_registrations"]);
   assert.equal([...fullTables].some((name) => name.startsWith("community_model_performance")), false);
   // No new analytics_v2_% table holds an owner digest (out of the offline-purge inventory).
   const newAnalytics = [...fullTables].filter((name) => name.startsWith("analytics_v2_") && !beforeTables.has(name));

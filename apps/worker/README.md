@@ -555,13 +555,40 @@ origin role needs PostgreSQL’s `TEMPORARY` privilege. The transaction uses
 afterwards. The v1.1 closure checks still use set joins and decide acceptance
 once per manifest and device.
 
-Large v1.2 histories can exceed the 60-second statement limit while copying
-records for the candidate or retained history. For each set, the proof
-selects the eligible typed chunks once. It copies at most 512 chunks per
-statement, up to 102,400 records even if all the records are from one day.
-The original chunk and usage indexes keep each pass local to that batch.
-The total must match the selected chunks’ declared record counts before
-comparison. Legacy-only storage contributes no typed rows.
+Large v1.1 and v1.2 histories can exceed the 60-second statement limit while
+copying records for the candidate or retained history. For each set, the
+proof selects the eligible typed chunks once. For v1.1, a candidate uses
+the submitting device’s READY days. Historical checks include every
+receipt-backed generation on all of the participant’s devices. A manifest
+shared between generations on the same device is counted once.
+
+For v1.2, the latest generation belongs to one device. The analytics
+reader can still count earlier generations from other devices. Activation
+checks usage and session evidence across all those retained generations,
+including a revoked device when its contribution remains readable. An
+intervening publication cannot hide an earlier occurrence. Quota matches
+remain device-specific. A merely READY day on another device cannot
+supply accepted history.
+
+Each copy statement reads at most 512 chunks, up to 102,400 records even
+for a single day. Indexed lookups keep each pass local to that batch. The
+proof refuses a partial typed mapping or a mismatch with the selected
+chunks’ declared record counts before comparing records. Once typed v1.1
+admission is qualified, every selected v1.1 chunk needs both its manifest
+membership and its allocation. Losing both cannot turn a typed chunk into
+a legacy-only one. A cancelled copy rolls back the activation.
+
+A legacy v1.2 READY day can have its complete records in the original
+JSON storage. The retention rules still protect that evidence. A new
+typed activation that needs those chunks for the proposal or a historical
+comparison refuses until the typed evidence is complete. This refusal
+does not establish a duplicate or create a history hold. Retrying cannot
+supply missing records. READY retention prevents in-place updates, so
+any affected legacy source requires a separately verified transfer.
+Empty days have no chunks and remain eligible.
+
+The statement limit applies separately to each query. The complete proof
+can outlast the HTTP response window.
 
 On the next append, a v1.2 correction can still need proof against the
 earliest READY original. Each page checks up to 200 pairs. Independent
@@ -586,14 +613,16 @@ event at the same instant under a new id. The effective readers union a
 participant's accepted v1 and v1.1 candidates with every accepted v1.2
 generation of its retained devices per observed day by occurrence id, and the
 proof's other checks compare only same-id records or same-format baselines.
-Before any pair work, the proof therefore refuses an activation that would
-introduce a re-keyed twin of the participant's accepted history: v1 for a v1.1
-activation; v1, v1.1 and other devices' v1.2 for a v1.2 activation. A twin is
-a candidate record that shares stream, observed day and instant with a legacy
-record whose stream and occurrence id the candidate lacks on that day and is
-the same event; matches no legacy record by stream and occurrence id; and is
-not already in accepted history of the activating format that the readers
-read. For a v1.2 activation that history is every accepted v1.2 generation of
+Before comparing classifications, the proof checks a v1.1 activation
+against v1 and a v1.2 activation against v1, v1.1 and accepted v1.2
+history. A candidate can be a re-keyed twin when a prior occurrence is
+absent on that day and a different ID appears for the same stream,
+observed day and instant. The stream-specific tests below determine
+whether those observations can describe the same event. A twin already
+present under its own ID in the history read by analytics introduces
+no new occurrence.
+
+For a v1.2 activation that history is every accepted v1.2 generation of
 the activating device and of the participant's other devices in the occurrence
 reader's retained authorization scope (`v12RetainedAuthorizationScopeSql` with
 the `reader` variant, from `src/analytics-v2/owners.ts`, evaluated at the
@@ -630,22 +659,20 @@ occurrence kept under its own id that names the dropped session in legacy and
 the twin in the candidate. Sessions that only share a first-event instant are
 distinct.
 
-Usage and session legacy covers every device of the participant. A machine
-re-paired under a new device id keeps its device salt, so its event and session
-ids persist. Event ids are salted and a session id is the machine's own (a
-random Codex session id or a salted stand-in), so a twin across device ids is
-the same machine's. For a v1.2 activation that legacy also holds the usage and
-session records of the participant's current v1.2 head generation (the head is
-per participant) when that generation belongs to another device in the reader's
-retained scope. A re-paired machine therefore cannot re-key its old device's
-v1.2 history while that history is the head. Those records are the proof's
-existing `source_12` working set, so this reads no further history. Older
-generations are not legacy; the exemption reads them, so taking the head alone
-only loses recall and never refuses what the readers would not double count.
-Quota legacy stays the activating device's v1.1 history. A quota record names
-no session, and two machines on one account observe the same snapshot, so
-another device's observation at the same instant, limit and slot is no evidence
-of the same observation.
+A re-paired machine keeps its device salt. Its event and session IDs
+remain comparable across changes of credential. Usage and session checks
+therefore include every retained v1.2 generation, including those published
+before another device took over the participant head. The activating
+device's accepted manifests and the participant head still participate
+in the proof. Other READY variants cannot establish a duplicate or
+exempt a previously unseen ID. If another device owns the head when a
+re-key is refused, the submitted vector remains held. A scoped retry
+cannot take ownership of that device's manifests.
+
+For v1.2, compare quota only to the submitting device's accepted v1.1
+and v1.2 observations. A quota record names no session. Two machines on
+one account can observe the same snapshot with the same instant, limit
+and slot, so that combination cannot identify a cross-device duplicate.
 
 These pass: a legacy record absent with no same-instant candidate record (the
 union keeps its legacy copy); a same-instant sibling kept under its own id (as
@@ -667,12 +694,10 @@ apart let the Gate 0 re-parses double count.
 
 These re-keys pass undetected. A rollout rewrite in the same upload as the
 identity switch also renames the re-keyed events' session, so neither the usage
-nor the session rule links it. A re-paired machine's quota re-key passes,
-because quota legacy is device-scoped. A re-paired machine's re-key of its old
-device's v1.2 history passes once that history is no longer the head, for
-example after the new device's first activation. A v1.1 activation reads only
-v1 legacy, so a v1.1 re-key across device ids passes. v1 quota is excluded: the
-clients' v1.1 and v1.2 records keep the v1 usage `eventId` and session
+nor the session rule links it. Quota history is device-specific, so the guard
+can miss a quota re-key after re-pairing. A v1.1 activation reads only v1
+legacy, so a v1.1 re-key across device IDs passes. The guard excludes v1 quota.
+The clients' v1.1 and v1.2 records keep the v1 usage `eventId` and session
 `sessionUuid` but replace the v1 quota id `q:<ms>:<limit>:<slot>` with a
 `quota-occurrence:v1:` id by design, which admission maps only through
 `typed_v11_record_admissions.legacy_occurrence_id`. The analytics-v2 candidate
@@ -686,6 +711,17 @@ not, so they are no accepted baseline: a refused re-key stays pinned, and
 because the same-day closure keeps its occurrences in every successor, that day
 stays refused. Twins are exact so that this permanence applies only to real
 double counts, except for the accepted tie-group false positive above.
+
+To advance later complete days independently, an authenticated owner can
+request [scoped v1.2 history reconciliation](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#reconcile-newer-v12-days-while-a-previous-upload-remains-disputed).
+The default owner action still requires complete receipts. Compatible clients can
+use the separately negotiated [participant sync plan](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#negotiated-participant-sync-source-candidate).
+The scoped action pins earlier accepted head days, holds back earlier pending
+versions and checks the latest in-range versions against both the earliest
+READY and accepted head records. It retains the session checks across the
+boundary. Deferred records can veto a repair but cannot supply a correction.
+The operation is explicit on each pass and never retries a refused upload
+with a different manifest.
 
 The working sets have no indexes, so the statements over them run with
 `enable_nestloop` off transaction-locally and restored before returning, as
@@ -777,6 +813,28 @@ correction step and then appends another event. Only explicit `--explain`
 steps retain SQL and bind values for plan reconstruction. Timings depend on
 the machine. Migration, image rollout and installed-client acceptance remain
 separate operational gates.
+
+## GCP primary migrations 0081 and 0082 and negotiated v1.2 sync
+
+`0081_telemetry_v12_activation_holds.sql` adds a device-scoped advisory hold
+for the last conflicting day and refused manifest digest. Proof writes roll
+back before the hold is recorded. The row follows participant and device
+erasure and cannot authorize activation.
+
+`0082_telemetry_v12_day_registrations.sql` remembers the last explicitly
+registered manifest when a device has variants for one day. Re-registering a
+previous version reuses its immutable row. The reference follows that row on
+deletion and carries no permission to remove accepted observations.
+
+The authenticated predecessor route advertises plan support with
+`x-tibotattle-sync-plan: v1`. The closed plan request binds the complete
+staged vector and current predecessor. A plan may return `full`, `held`, or
+`scoped`. The scoped receipt carries exact previously accepted references and
+allows a later candidate only after all ordinary proofs and authority checks.
+A recognized re-key refusal carries `x-tibotattle-sync-hold: rekey`. The edge
+forwards these signals only on their allowed routes and statuses. See the
+[recovery runbook](../../docs/runbooks/2026-10-11-stranded-telemetry-recovery.md#negotiated-participant-sync-source-candidate)
+for retry behavior, privacy and separate rollout gates.
 
 ## GCP primary migrations 0077 to 0080
 

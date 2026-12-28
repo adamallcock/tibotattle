@@ -1667,7 +1667,7 @@ test("private health dispatch validates the current primary PostgreSQL 17 receip
         },
       },
     });
-    assert.equal(POSTGRES_RUNTIME_MIGRATIONS.primary.length, 80);
+    assert.equal(POSTGRES_RUNTIME_MIGRATIONS.primary.length, 82);
     assert.equal(JSON.stringify(health).includes(primarySchema), false);
     assert.equal(Object.hasOwn(health.checks, "database"), false);
     assert.ok(connections >= 1);
@@ -4206,7 +4206,9 @@ test("loopback device sync dispatch uses real PostgreSQL authority and never rea
         sourcePublication: { fingerprint: `host-v12-client-${label}`, parserVersion: clientParser },
         fetchImpl: async (url, init) => {
           const response = await dispatch(new Request(url, init));
-          exchanges.push({ path: new URL(url).pathname, status: response.status,
+          const path = new URL(url).pathname;
+          exchanges.push({ path, status: response.status,
+            activation: path === "/api/v1/me/telemetry-v12/domain-activate" ? JSON.parse(init.body) : null,
             body: await response.clone().json() });
           return response;
         },
@@ -4226,7 +4228,26 @@ test("loopback device sync dispatch uses real PostgreSQL authority and never rea
       .map((exchange) => exchange.body);
     assert.equal(firstClientPins.length, 2);
     assert.deepEqual([firstClientPins[0].fromDay, firstClientPins[0].throughDay], [clientDay(0), clientDay(0)]);
-    assert.equal(firstClientPins[1].legacyFingerprint, firstClientPins[0].legacyFingerprint);
+    // A negotiated full plan binds the discovery fingerprint to every staged
+    // reference, including the empty day. Legacy renewal is checked above.
+    const [discovery, plan] = firstClientPins;
+    assert.equal(plan.schemaVersion, "telemetry-sync-plan-v1.2");
+    assert.equal(plan.state, "full");
+    const activations = firstClientRun.exchanges.filter((exchange) => exchange.activation);
+    assert.equal(activations.length, 1);
+    const firstClientManifest = activations[0].activation;
+    assert.equal(firstClientManifest.days.length, 3);
+    const daysDigest = createHash("sha256").update(canonicalTelemetryV12Json(firstClientManifest.days)).digest("hex");
+    assert.equal(plan.daysDigest, daysDigest);
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      "v12-participant-full-1", discovery.legacyFingerprint, daysDigest,
+    ])).digest("hex");
+    assert.equal(plan.predecessor.legacyFingerprint, fingerprint);
+    assert.equal(plan.predecessor.previousGenerationId, discovery.previousGenerationId);
+    assert.deepEqual([plan.predecessor.fromDay, plan.predecessor.throughDay], [clientDay(-2), clientDay(0)]);
+    assert.deepEqual(firstClientManifest.predecessor, {
+      token: plan.predecessor.token, previousGenerationId: discovery.previousGenerationId, legacyFingerprint: fingerprint,
+    });
     const clientDomain = await primaryPool.query(
       `SELECT head.revision::integer AS revision, domain.device_id,
               to_char(domain.from_day, 'YYYY-MM-DD') AS from_day,

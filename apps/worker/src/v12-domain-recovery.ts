@@ -2,6 +2,7 @@ import { MAX_TELEMETRY_V12_DOMAIN_DAYS } from "@app-usagemonitor/telemetry-contr
 import { ApiError } from "./errors";
 
 export const V12_DOMAIN_RECOVERY_METHOD = "v12-owner-domain-recovery-1";
+export const V12_HISTORY_RECONCILIATION_METHOD = "v12-owner-history-reconciliation-1";
 export const V12_DOMAIN_RECOVERY_MAX_DEVICES = 25;
 export const V12_DOMAIN_RECOVERY_MAX_DAYS_PER_DEVICE = MAX_TELEMETRY_V12_DOMAIN_DAYS;
 
@@ -18,13 +19,14 @@ export type V12DomainRecoveryOutcome = typeof V12_DOMAIN_RECOVERY_OUTCOMES[numbe
 export interface V12DomainRecoveryRequest {
   readonly dryRun: boolean;
   readonly maxDevices: number;
+  /** Explicit opt-in. Earlier pending days stay pending, accepted days stay pinned. */
+  readonly reconcileFromDay?: string;
   /** Opaque, authenticated page cursor. It is never a participant identifier. */
   readonly afterParticipantId: string | null;
 }
 
-export interface V12DomainRecoveryResult {
+interface RecoveryPage {
   readonly task: "v12_domain_recovery";
-  readonly method: typeof V12_DOMAIN_RECOVERY_METHOD;
   readonly dryRun: boolean;
   readonly examined: number;
   readonly outcomes: Readonly<Record<V12DomainRecoveryOutcome, number>>;
@@ -32,6 +34,12 @@ export interface V12DomainRecoveryResult {
   readonly daysCovered: number;
   readonly nextAfterParticipantId: string | null;
 }
+
+export type V12DomainRecoveryResult = RecoveryPage & (
+  | { readonly method: typeof V12_DOMAIN_RECOVERY_METHOD }
+  | { readonly method: typeof V12_HISTORY_RECONCILIATION_METHOD;
+      readonly daysDeferred: number; readonly daysAdvanced: number }
+);
 
 /** Only per-device, content-free activation refusal codes may be counted. */
 export const V12_DOMAIN_RECOVERY_REFUSAL_CODES = Object.freeze([
@@ -71,6 +79,7 @@ const RESULT_KEYS = [
   "refusals",
   "task",
 ].join("\0");
+const HISTORY_RESULT_KEYS = ["daysAdvanced", "daysDeferred", ...RESULT_KEYS.split("\0")].sort().join("\0");
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -99,6 +108,12 @@ function invalidRequest(): never {
   throw new ApiError(400, "BODY_INVALID");
 }
 
+export function isReconciliationDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^(?!0000)\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const epoch = Date.parse(value + "T00:00:00.000Z");
+  return Number.isFinite(epoch) && new Date(epoch).toISOString().slice(0, 10) === value;
+}
+
 /** Parse the one supported owner action body. Unknown fields fail closed. */
 export function parseV12DomainRecoveryRequest(value: unknown): V12DomainRecoveryRequest {
   if (!isRecord(value) || !hasExactKeys(value, REQUEST_KEYS)
@@ -107,9 +122,12 @@ export function parseV12DomainRecoveryRequest(value: unknown): V12DomainRecovery
   }
   const target: unknown = Reflect.get(value, "v12DomainRecovery");
   if (!isRecord(target)
-      || Object.keys(target).some((key) => !["dryRun", "maxDevices", "afterParticipantId"].includes(key))) {
+      || Object.keys(target).some((key) => !["dryRun", "maxDevices", "afterParticipantId", "reconcileFromDay"].includes(key))) {
     return invalidRequest();
   }
+  const hasBoundary = Object.hasOwn(target, "reconcileFromDay");
+  const fromDay = hasBoundary ? target.reconcileFromDay : undefined;
+  if (hasBoundary && !isReconciliationDay(fromDay)) return invalidRequest();
   const dryRun = Reflect.get(target, "dryRun");
   const suppliedMaxDevices = Reflect.get(target, "maxDevices");
   const maxDevices = suppliedMaxDevices === undefined ? 10 : suppliedMaxDevices;
@@ -124,6 +142,7 @@ export function parseV12DomainRecoveryRequest(value: unknown): V12DomainRecovery
   return Object.freeze({
     dryRun,
     maxDevices: maxDevices as number,
+    ...(typeof fromDay === "string" ? { reconcileFromDay: fromDay } : {}),
     afterParticipantId: after as string | null,
   });
 }
@@ -135,11 +154,13 @@ export function parseV12DomainRecoveryRequest(value: unknown): V12DomainRecovery
  */
 export function parseV12DomainRecoveryResult(
   value: unknown,
-  request?: Pick<V12DomainRecoveryRequest, "dryRun" | "maxDevices">,
+  request?: Pick<V12DomainRecoveryRequest, "dryRun" | "maxDevices" | "reconcileFromDay">,
 ): V12DomainRecoveryResult {
-  if (!isRecord(value) || !hasExactKeys(value, RESULT_KEYS)
+  const history = isRecord(value) && value.method === V12_HISTORY_RECONCILIATION_METHOD;
+  if (!isRecord(value) || !hasExactKeys(value, history ? HISTORY_RESULT_KEYS : RESULT_KEYS)
       || value.task !== "v12_domain_recovery"
-      || value.method !== V12_DOMAIN_RECOVERY_METHOD
+      || (!history && value.method !== V12_DOMAIN_RECOVERY_METHOD)
+      || (request !== undefined && history !== (request.reconcileFromDay !== undefined))
       || typeof value.dryRun !== "boolean"
       || !safeCount(value.examined)
       || value.examined > (request?.maxDevices ?? V12_DOMAIN_RECOVERY_MAX_DEVICES)
@@ -180,14 +201,26 @@ export function parseV12DomainRecoveryResult(
     throw new TypeError("invalid v12 domain recovery result");
   }
 
-  return Object.freeze({
+  const page = {
     task: "v12_domain_recovery",
-    method: V12_DOMAIN_RECOVERY_METHOD,
     dryRun: value.dryRun,
     examined: value.examined,
     outcomes: Object.freeze(outcomes),
     refusals: Object.freeze({ ...value.refusals }) as Readonly<Partial<Record<V12DomainRecoveryRefusalCode, number>>>,
     daysCovered: value.daysCovered,
     nextAfterParticipantId: value.nextAfterParticipantId,
+  } as const;
+  if (!history) return Object.freeze({ ...page, method: V12_DOMAIN_RECOVERY_METHOD });
+  const planned = outcomes.activated + outcomes.eligible + outcomes.already_active;
+  if (!safeCount(value.daysDeferred) || !safeCount(value.daysAdvanced)
+      || value.daysDeferred < planned || value.daysCovered < planned
+      || value.daysDeferred + value.daysCovered > value.examined * V12_DOMAIN_RECOVERY_MAX_DAYS_PER_DEVICE
+      || value.daysAdvanced > value.daysCovered || value.daysAdvanced < outcomes.activated
+      || (outcomes.activated === 0 && value.daysAdvanced !== 0)) {
+    throw new TypeError("invalid v12 domain recovery result");
+  }
+  return Object.freeze({
+    ...page, method: V12_HISTORY_RECONCILIATION_METHOD,
+    daysDeferred: value.daysDeferred, daysAdvanced: value.daysAdvanced,
   });
 }

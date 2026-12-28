@@ -378,16 +378,33 @@ test("v1.2 failure stages follow the terminal transaction lifecycle and replay r
 
   async function runScenario(scenario) {
     let connections = 0;
+    const replayClockReads = [];
     const makeClient = (main) => ({
-      async query(sql) {
+      async query(sql, values) {
         if (main && scenario === "begin" && sql === "BEGIN") throw trigger;
         if (main && (scenario === "rollback" || scenario === "release")
             && sql.includes("SELECT typed.schema_version")) throw trigger;
         if (main && (scenario === "commit" || scenario === "commit_replay") && sql === "COMMIT") throw trigger;
+        if (sql === "SELECT clock_timestamp() AS now") {
+          replayClockReads.push(main ? "original" : "readback");
+          return { rows: [{ now: new Date(now + replayClockReads.length) }], rowCount: 1 };
+        }
         if (sql.startsWith("SELECT typed.schema_version")) return { rows: [versions], rowCount: 1 };
+        if (sql.startsWith("SELECT v.revision AS input_revision")) {
+          assert.match(sql, /FOR UPDATE OF v/u);
+          return { rows: [{ input_revision: "7" }], rowCount: 1 };
+        }
+        if (sql.startsWith("SELECT h.generation_id, d.manifest_digest")) {
+          const visible = scenario === "commit_replay" || (main && scenario === "commit");
+          return { rows: [{ generation_id: visible ? activeRow.id : null,
+            manifest_digest: visible ? activeRow.manifest_digest : null }], rowCount: 1 };
+        }
         if (sql.includes("FROM \"synthetic_schema\".\"participants\"")) return { rows: [authority], rowCount: 1 };
         if (sql.includes("telemetry_v12_device_capabilities")) return { rows: [capability], rowCount: 1 };
         if (sql.startsWith("SELECT d.id, d.manifest_digest")) {
+          assert.deepEqual(values, ["synthetic-participant", "synthetic-device", manifest.manifestDigest,
+            activeRow.id, 7, day, day, contract.canonicalTelemetryV12Json(manifest.days)]);
+          assert.match(sql, /FOR SHARE OF h, d/u);
           if (main && (scenario === "commit" || scenario === "commit_replay")) {
             return { rows: [activeRow], rowCount: 1 };
           }
@@ -416,6 +433,9 @@ test("v1.2 failure stages follow the terminal transaction lifecycle and replay r
     if (scenario === "commit_replay") {
       const result = await observe("v1.2", activate);
       assert.equal(result.replay, true);
+      assert.equal(connections, 2, "a failed commit requires fresh authorized readback");
+      assert.deepEqual(replayClockReads, ["original", "readback"],
+        "each replay must recheck current database time under its own lock");
       assert.equal(events.length, 1);
       assert.equal(events[0].outcome, "replayed");
       assert.equal(events[0].failureStage, null, "a recovered commit error is a successful replay, not a failure stage");
@@ -479,6 +499,13 @@ test("a v1.2 predecessor-state refusal reaches the aggregate observer with its r
   const client = {
     async query(sql) {
       if (sql.startsWith("SELECT typed.schema_version")) return { rows: [versions], rowCount: 1 };
+      if (sql.startsWith("SELECT v.revision AS input_revision")) {
+        assert.match(sql, /FOR UPDATE OF v/u);
+        return { rows: [{ input_revision: "7" }], rowCount: 1 };
+      }
+      if (sql.startsWith("SELECT h.generation_id, d.manifest_digest")) {
+        return { rows: [{ generation_id: null, manifest_digest: null }], rowCount: 1 };
+      }
       if (sql.includes("FROM \"synthetic_schema\".\"participants\"")) return { rows: [{
         owner_kind: "social", participant_consent_version: constants.TELEMETRY_CONSENT_VERSION,
         participant_state: "active", authority_kind: "social", device_state: "active",
@@ -1007,6 +1034,10 @@ test("owner recovery preview receives the origin-only cursor secret through the 
             v12DomainRecovery: { dryRun: true, maxDevices: 1 },
           }),
         });
+        const reconciliation = new Request(v12Request.clone(), {
+          body: JSON.stringify({ action: "run_maintenance",
+            v12DomainRecovery: { dryRun: true, maxDevices: 1, reconcileFromDay: "2026-10-01" } }),
+        });
         const v12Response = await runtime.productionDispatch(v12Request);
         const v12Body = await v12Response.json();
         assert.equal(v12Response.status, 200,
@@ -1016,6 +1047,11 @@ test("owner recovery preview receives the origin-only cursor secret through the 
         assert.equal(v12Body.result.dryRun, true);
         assert.equal(v12Body.result.examined, 0);
         assert.equal(v12Body.result.nextAfterParticipantId, null);
+        const scopedResponse = await runtime.productionDispatch(reconciliation);
+        const scoped = await scopedResponse.json();
+        assert.equal(scopedResponse.status, 200);
+        assert.deepEqual(scoped.result, { ...v12Body.result, method: "v12-owner-history-reconciliation-1",
+          daysDeferred: 0, daysAdvanced: 0 });
         assert.ok(statements.some(sql => sql.startsWith("BEGIN") && sql.includes("READ ONLY")));
         assert.ok(statements.every(sql => !/^(?:INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b/u.test(sql)));
         assert.equal(JSON.stringify([body, v12Body]).includes(SECRETS.POSTGRES_RATE_LIMIT_SECRET), false);

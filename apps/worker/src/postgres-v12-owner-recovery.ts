@@ -1,9 +1,10 @@
-/** Owner-only recovery for complete, unheaded v1.2 domains.
+/** Owner-only recovery for complete v1.2 domains and explicitly scoped
+ * reconciliation of newer days with earlier pending history.
  *
- * Preview reports only structural eligibility. Execution issues the normal
- * v1.2 predecessor and submits the exact latest READY vector captured with
- * that predecessor through the ordinary activation proof. No refusal is
- * bypassed and an uncertain activation ends the page for a fresh review.
+ * Preview reports only structural eligibility. Execution submits the exact
+ * vector captured at issuance through the ordinary activation proof. Only
+ * explicit reconciliation can retain an accepted prefix or defer earlier
+ * READY days. An uncertain activation ends the page for a fresh review.
  */
 import {
   MAX_TELEMETRY_V12_DOMAIN_DAYS,
@@ -35,12 +36,14 @@ import {
   parseV12DomainRecoveryRequest,
   parseV12DomainRecoveryResult,
   V12_DOMAIN_RECOVERY_METHOD,
+  V12_HISTORY_RECONCILIATION_METHOD,
   V12_DOMAIN_RECOVERY_REFUSAL_CODES,
   type V12DomainRecoveryOutcome,
   type V12DomainRecoveryRefusalCode,
   type V12DomainRecoveryResult,
 } from "./v12-domain-recovery";
 import type { PostgresTypedV12Principal } from "./postgres-typed-v12-admission";
+import { readV12OwnerPlan, type HistorySelection } from "./postgres-v12-owner-plan";
 
 const CURSOR_TTL_MS = 30 * 60_000;
 const PAGE_BUDGET_MS = 15_000;
@@ -85,7 +88,9 @@ interface Cursor {
 interface PlanResult {
   readonly outcome: V12DomainRecoveryOutcome;
   readonly code?: V12DomainRecoveryRefusalCode;
-  readonly days?: readonly TelemetryV12DomainDayReference[];
+  readonly daysCovered?: number;
+  readonly daysDeferred?: number;
+  readonly history?: HistorySelection;
 }
 
 type FailureStage = "selection" | "preflight" | "predecessor" | "activation" | "terminal_audit";
@@ -170,7 +175,8 @@ function decodeBase64Url(value: string): Uint8Array {
   return bytes;
 }
 
-async function cursorCodec(secret: string, identityKey: string, schema: string, dryRun: boolean) {
+async function cursorCodec(secret: string, identityKey: string, schema: string, dryRun: boolean,
+  reconcileFromDay?: string) {
   if (typeof secret !== "string" || secret.length < 32
       || typeof identityKey !== "string" || identityKey.length < 1 || identityKey.length > 512) {
     throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
@@ -178,7 +184,9 @@ async function cursorCodec(secret: string, identityKey: string, schema: string, 
   const rawKey = await sha256(`app-usagemonitor/v12-owner-domain-recovery/cursor-key/v1\0${secret}`);
   const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
   const actorDigest = await sha256Hex(`app-usagemonitor/v12-owner-domain-recovery/actor/v1\0${identityKey}`);
-  const additionalData = encoder.encode(JSON.stringify([CURSOR_PREFIX, schema, dryRun, actorDigest]));
+  const scope = [CURSOR_PREFIX, schema, dryRun, actorDigest];
+  if (reconcileFromDay) scope.push(V12_HISTORY_RECONCILIATION_METHOD, reconcileFromDay);
+  const additionalData = encoder.encode(JSON.stringify(scope));
   return {
     orderSecret: await sha256Hex(`app-usagemonitor/v12-owner-domain-recovery/order/v1\0${secret}`),
     async encode(value: Cursor): Promise<string> {
@@ -243,7 +251,8 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
     preserveSafeError,
   });
 
-  async function planDevice(principal: PostgresTypedV12Principal, nowEpoch: number): Promise<PlanResult> {
+  async function planDevice(principal: PostgresTypedV12Principal, nowEpoch: number,
+    reconcileFromDay?: string): Promise<PlanResult> {
     return read(async (client) => {
       await assertPostgresCollectionControl(client, schema.primarySchema, "processing");
       const authority = await client.query<AuthorityRow>(
@@ -260,7 +269,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
         [principal.participantId, principal.deviceId],
       );
       const row = authority.rows[0];
-      if (row?.generation_id !== null && row?.generation_id !== undefined) {
+      if (!reconcileFromDay && row?.generation_id !== null && row?.generation_id !== undefined) {
         return { outcome: "already_active" };
       }
       const ownerConsent = row?.owner_kind === "social"
@@ -270,6 +279,17 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
           || row.owner_kind !== row.authority_kind || !ownerConsent
           || new Date(row.device_expires_at).getTime() <= nowEpoch || !row.active_authorization) {
         return { outcome: "authority_unavailable" };
+      }
+      if (reconcileFromDay) {
+        const history = { reconcileFromDay, generationId: row.generation_id };
+        try {
+          const plan = await readV12OwnerPlan(client, quotedSchema, principal, history);
+          return { outcome: plan.changes === 0 ? "already_active" : "eligible",
+            daysCovered: plan.daysCovered, daysDeferred: plan.deferredDays.length, history };
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.status >= 500) throw error;
+          return refuse(mappedRefusalCode(error));
+        }
       }
       const latest = await client.query<ReadyDayRow>(
         `SELECT DISTINCT ON (chunk_day)
@@ -283,7 +303,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
       );
       const vector = asDayVector(latest.rows);
       if ("refusal" in vector) return refuse(vector.refusal);
-      return { outcome: "eligible", days: vector.days };
+      return { outcome: "eligible", daysCovered: vector.days.length };
     });
   }
 
@@ -293,13 +313,15 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
     if (!Number.isSafeInteger(startedAt) || startedAt < 0) {
       throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
     }
-    const codec = await cursorCodec(deps.cursorSecret, identityKey, schema.primarySchema, request.dryRun);
+    const { reconcileFromDay } = request;
+    const codec = await cursorCodec(deps.cursorSecret, identityKey, schema.primarySchema, request.dryRun, reconcileFromDay);
     const cursor: Cursor = request.afterParticipantId === null
       ? { after: "0".repeat(64), cutoff: new Date(startedAt).toISOString(), expires: startedAt + CURSOR_TTL_MS }
       : await codec.decode(request.afterParticipantId, startedAt);
     const details = {
       task: "v12_domain_recovery",
-      method: V12_DOMAIN_RECOVERY_METHOD,
+      method: reconcileFromDay ? V12_HISTORY_RECONCILIATION_METHOD : V12_DOMAIN_RECOVERY_METHOD,
+      ...(reconcileFromDay ? { reconcileFromDay } : {}),
       dryRun: request.dryRun,
       maxDevices: request.maxDevices,
     };
@@ -310,6 +332,8 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
     const completedRefusals: Partial<Record<V12DomainRecoveryRefusalCode, number>> = {};
     let completedExamined = 0;
     let completedDaysCovered = 0;
+    let daysDeferred = 0, daysAdvanced = 0;
+    const historyCounts = () => reconcileFromDay ? { daysDeferred, daysAdvanced } : {};
     let failureStage: FailureStage = "selection";
     let currentAttemptMayHaveCommitted = false;
     let predecessorIssued = false;
@@ -353,7 +377,28 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
                 AND EXISTS (SELECT 1 FROM ${table("telemetry_v12_typed_active_authorizations")} active_auth
                   WHERE active_auth.participant_id = p.id AND active_auth.device_id = d.id)
                 AND NOT EXISTS (SELECT 1 FROM ${table("telemetry_v12_domain_heads")} h
-                  WHERE h.participant_id = p.id)
+                  LEFT JOIN ${table("telemetry_v12_domains")} g ON g.id=h.generation_id
+                  WHERE h.participant_id=p.id AND ($6::date IS NULL OR g.device_id IS DISTINCT FROM d.id))
+                AND ($6::date IS NULL OR (
+                  EXISTS (SELECT 1 FROM ${table("telemetry_v12_day_manifests")} newer
+                    WHERE newer.participant_id=p.id AND newer.device_id=d.id AND newer.state='ready'
+                      AND newer.ready_at <= $2::timestamptz AND newer.created_at <= $2::timestamptz
+                      AND newer.chunk_day >= $6::date)
+                  AND EXISTS (
+                    SELECT 1 FROM (
+                      SELECT DISTINCT ON (older.chunk_day) older.id, older.chunk_day
+                        FROM ${table("telemetry_v12_day_manifests")} older
+                       WHERE older.participant_id=p.id AND older.device_id=d.id AND older.state='ready'
+                         AND older.ready_at <= $2::timestamptz AND older.created_at <= $2::timestamptz
+                         AND older.chunk_day < $6::date
+                       ORDER BY older.chunk_day, older.created_at DESC, older.id COLLATE "C" DESC
+                    ) latest_old WHERE NOT EXISTS (
+                      SELECT 1 FROM ${table("telemetry_v12_domain_heads")} h
+                      JOIN ${table("telemetry_v12_domain_days")} active ON active.generation_id=h.generation_id
+                       WHERE h.participant_id=p.id AND active.manifest_id=latest_old.id
+                    )
+                  )
+                ))
            ), candidates AS (
              SELECT participant_id, device_id,
                     encode(sha256(convert_to(jsonb_build_array($1::text, participant_id)::text, 'UTF8')), 'hex') AS order_key
@@ -364,7 +409,8 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
             WHERE order_key > $3
             ORDER BY order_key
             LIMIT $4`,
-          [codec.orderSecret, cursor.cutoff, cursor.after, request.maxDevices + 1, TELEMETRY_CONSENT_VERSION],
+          [codec.orderSecret, cursor.cutoff, cursor.after, request.maxDevices + 1, TELEMETRY_CONSENT_VERSION,
+            reconcileFromDay ?? null],
         )).rows;
       });
       const selected = page.slice(0, request.maxDevices);
@@ -376,17 +422,21 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
         predecessorIssued = false;
         currentAttemptMayHaveCommitted = false;
         failureStage = "preflight";
-        let result = await planDevice(principal, clock());
-        let candidateDaysCovered = result.days?.length ?? 0;
+        let result = await planDevice(principal, clock(), reconcileFromDay);
+        const history = result.history;
+        let candidateDaysCovered = result.daysCovered ?? 0;
+        let candidateDeferred = result.daysDeferred ?? 0;
+        let candidateAdvanced = 0;
         if (result.outcome === "eligible" && !request.dryRun) {
           let candidateWriteStage: "predecessor" | "activation" = "predecessor";
           try {
             failureStage = "predecessor";
             currentAttemptMayHaveCommitted = true;
-            const captured = await domain.createOwnerRecoveryPredecessor(principal, clock());
+            const captured = await domain.createOwnerRecoveryPredecessor(principal, clock(), history);
             currentAttemptMayHaveCommitted = false;
             predecessorIssued = true;
-            candidateDaysCovered = captured.candidateDays.length;
+            candidateDaysCovered = captured.daysCovered;
+            candidateDeferred = captured.daysDeferred;
             candidateWriteStage = "activation";
             failureStage = "activation";
             const manifest = {
@@ -404,26 +454,32 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
               manifestDigest: "0".repeat(64),
             };
             manifest.manifestDigest = await sha256Hex(telemetryV12DomainManifestDigestInput(manifest));
-            const invoke = () => {
+            let replay: boolean | undefined;
+            const invoke = async () => {
+              if (currentAttemptMayHaveCommitted) throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
               currentAttemptMayHaveCommitted = true;
-              return domain.activateOwnerRecovery(principal, manifest, clock());
+              const receipt = await domain.activateOwnerRecovery(principal, manifest, clock(), history);
+              replay = receipt.replay;
+              return receipt;
             };
-            const activation = deps.observeActivation
-              ? await deps.observeActivation(invoke)
-              : await invoke();
+            if (deps.observeActivation) await deps.observeActivation(invoke);
+            else await invoke();
+            // Only a completed domain call can report progress. An observer
+            // result alone is not an activation receipt.
+            if (replay === undefined) throw new ApiError(503, "BACKEND_STORAGE_UNAVAILABLE");
             currentAttemptMayHaveCommitted = false;
-            if (activation !== null && typeof activation === "object"
-                && Reflect.get(activation, "replay") === true) {
+            if (replay) {
               result = { outcome: "already_active" };
             } else {
               result = { outcome: "activated" };
+              candidateAdvanced = captured.changes;
             }
           } catch (error) {
             const failure = safeError(error);
             if (failure.status >= 500) throw failure;
             currentAttemptMayHaveCommitted = false;
             failureStage = candidateWriteStage;
-            if (failure.status === 409 && failure.code === "TELEMETRY_MANIFEST_CONFLICT") {
+            if (!history && failure.status === 409 && failure.code === "TELEMETRY_MANIFEST_CONFLICT") {
               const nowActive = await read(async (client) => {
                 const head = await client.query<{ active: boolean }>(
                   `SELECT EXISTS (SELECT 1 FROM ${table("telemetry_v12_domain_heads")}
@@ -444,15 +500,18 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
           completedRefusals[result.code] = (completedRefusals[result.code] ?? 0) + 1;
         }
         completedDaysCovered += candidateDaysCovered;
+        daysDeferred += candidateDeferred;
+        daysAdvanced += candidateAdvanced;
         completedExamined += 1;
         processed.push(candidate);
         predecessorIssued = false;
         currentAttemptMayHaveCommitted = false;
       }
       failureStage = "terminal_audit";
-      const result: V12DomainRecoveryResult = {
+      const result = {
         task: "v12_domain_recovery",
-        method: V12_DOMAIN_RECOVERY_METHOD,
+        method: details.method,
+        ...historyCounts(),
         dryRun: request.dryRun,
         examined: completedExamined,
         outcomes: completedOutcomes,
@@ -462,7 +521,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
           ? await codec.encode({ ...cursor, after: processed.at(-1)!.order_key })
           : null,
       };
-      const validated = parseV12DomainRecoveryResult(result);
+      const validated = parseV12DomainRecoveryResult(result, request);
       if (operationId) {
         await finishPostgresAdminOperation(pool, schema.primarySchema, {
           operationId,
@@ -473,6 +532,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
             outcomes: completedOutcomes,
             refusals: completedRefusals,
             daysCovered: completedDaysCovered,
+            ...historyCounts(),
           },
         });
       }
@@ -493,6 +553,7 @@ export function createPostgresV12OwnerRecovery(deps: PostgresV12OwnerRecoveryOpt
               outcomes: completedOutcomes,
               refusals: completedRefusals,
               daysCovered: completedDaysCovered,
+              ...historyCounts(),
             },
           },
         });

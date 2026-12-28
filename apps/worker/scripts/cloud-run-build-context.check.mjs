@@ -19,7 +19,7 @@ test("generated context carries profiler and reprice runtime closure, excludes f
     assert.equal(generated.status, 0, generated.stderr);
     const receipt = JSON.parse(generated.stdout);
     assert.equal(receipt.mode, "create");
-    assert.equal(receipt.primaryMigrations, 80);
+    assert.equal(receipt.primaryMigrations, 82);
     assert.deepEqual(await readFile(join(output, "apps/worker/catalog/manifest-0001.json")),
       await readFile(join(WORKER, "catalog/manifest-0001.json")));
     await assert.rejects(access(join(output, "apps/worker/catalog/manifest-0002.json")), { code: "ENOENT" });
@@ -111,8 +111,8 @@ syncBuiltinESMExports();
     assert.deepEqual(Object.keys(sourceCheck).sort(), ["schemaVersion", "status", "migrationCount", "migrationTail", "migrationDigest"].sort());
     assert.equal(sourceCheck.schemaVersion, "postgres-community-graph-cloud-run-benchmark-build-check-v1");
     assert.equal(sourceCheck.status, "ok");
-    assert.equal(sourceCheck.migrationCount, 80);
-    assert.equal(sourceCheck.migrationTail, "0080_analytics_v2_current_correction.sql");
+    assert.equal(sourceCheck.migrationCount, 82);
+    assert.equal(sourceCheck.migrationTail, "0082_telemetry_v12_day_registrations.sql");
     assert.match(sourceCheck.migrationDigest, /^[0-9a-f]{64}$/u);
     const dockerfile = await readFile(join(cloud, "Dockerfile"), "utf8");
     for (const name of entries) assert.ok(dockerfile.includes(`test -s dist/${name}.mjs`), `${name} is required by Docker RUN`);
@@ -121,10 +121,12 @@ syncBuiltinESMExports();
     const migrations = await benchmark.readPostgresCommunityGraphBenchmarkMigrations({
       readMigrations: ({ role }) => readPostgresMigrations({ role, rootDirectory: join(output, "apps/worker/postgres/migrations") }),
     });
-    assert.equal(migrations.length, 80);
-    assert.equal(migrations.at(-3).name, "0078_classification_link_lookup_indexes.sql");
-    assert.equal(migrations.at(-2).name, "0079_performance_telemetry.sql");
-    assert.equal(migrations.at(-1).name, "0080_analytics_v2_current_correction.sql");
+    assert.equal(migrations.length, 82);
+    assert.equal(migrations.at(-5).name, "0078_classification_link_lookup_indexes.sql");
+    assert.equal(migrations.at(-4).name, "0079_performance_telemetry.sql");
+    assert.equal(migrations.at(-3).name, "0080_analytics_v2_current_correction.sql");
+    assert.equal(migrations.at(-2).name, "0081_telemetry_v12_activation_holds.sql");
+    assert.equal(migrations.at(-1).name, "0082_telemetry_v12_day_registrations.sql");
     const catalogMigrations = await readPostgresMigrations({
       role: "primary", series: "catalog", rootDirectory: join(output, "apps/worker/postgres/migrations"),
     });

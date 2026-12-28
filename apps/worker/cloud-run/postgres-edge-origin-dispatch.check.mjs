@@ -556,6 +556,24 @@ test("the body streams to inner unbuffered and the signal follows the raw reques
   assert.equal(aborted, true);
 });
 
+test("the authenticated origin preserves v1.2 negotiation and retry response headers", async () => {
+  for (const [path, status, name, value] of [
+    ["/api/v1/me/telemetry-v12/domain-predecessor", 201, "x-tibotattle-sync-plan", "v1"],
+    ["/api/v1/me/telemetry-v12/domain-activate", 409, "x-tibotattle-sync-hold", "rekey"],
+    ["/api/v1/device/telemetry/v1.2/day-manifests", 429, "retry-after", "60"],
+    ["/api/v1/device/telemetry/v1.2/day-manifests", 503, "retry-after", "60"],
+  ]) {
+    const response = await createDispatch({
+      inner: async () => new Response("{}", {
+        status, headers: { "content-type": "application/json", [name]: value },
+      }),
+    })(rawRequest({ path }));
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get(name), value);
+    assertMarked(response);
+  }
+});
+
 test("every inner response carries the marker and separate Set-Cookie headers", async () => {
   const dispatch = createDispatch({
     inner: async () => {

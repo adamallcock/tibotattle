@@ -501,6 +501,35 @@ test("an injected task receives the raw body and the owner identity, in the Work
   assert.deepEqual(calls, []);
 });
 
+test("owner history reconciliation checks the date, CSRF and matching receipt before reporting any progress", async () => {
+  let count = 0;
+  const body = { action: "run_maintenance", v12DomainRecovery: {
+    dryRun: false, maxDevices: 1, reconcileFromDay: "2026-09-28",
+  } };
+  const receipt = {
+    task: "v12_domain_recovery", method: "v12-owner-history-reconciliation-1", dryRun: false,
+    examined: 1, outcomes: { activated: 1, eligible: 0, already_active: 0, authority_unavailable: 0, refused: 0 },
+    refusals: {}, daysCovered: 9, daysDeferred: 2, daysAdvanced: 1, nextAfterParticipantId: null,
+  };
+  const { admin } = adapters({ maintenance: { v12DomainRecovery: async input => {
+    assert.deepEqual(input, { body, identityKey: OWNER });
+    ++count;
+    return count === 1 ? receipt : { ...receipt, daysAdvanced: 10 };
+  } } });
+  const { map, store } = handlers(admin);
+  const post = request => call(map, store, "admin_action", request);
+  await expectError(await post(actionRequest(body, { "x-usage-monitor-admin": undefined })), 403, "CSRF_INVALID");
+  await expectError(await post(actionRequest({ ...body, v12DomainRecovery: {
+    ...body.v12DomainRecovery, reconcileFromDay: "2026-09-31",
+  } })), 400, "BODY_INVALID");
+  assert.equal(count, 0);
+  await expectOk(await post(actionRequest(body)), {
+    schemaVersion: "admin-action-v0.1", action: "run_maintenance", result: receipt,
+  });
+  assert.equal((await post(actionRequest(body))).status, 500);
+  assert.equal(count, 2);
+});
+
 test("v12 domain recovery cannot return identifiers, tokens, or undeclared result fields", async () => {
   const { admin, calls } = adapters({ maintenance: {
     v12DomainRecovery: async () => ({
