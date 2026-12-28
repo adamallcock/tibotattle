@@ -562,6 +562,14 @@ the submitting device’s READY days. Historical checks include every
 receipt-backed generation on all of the participant’s devices. A manifest
 shared between generations on the same device is counted once.
 
+For v1.2, the latest generation belongs to one device. The analytics
+reader can still count earlier generations from other devices. Activation
+checks usage and session evidence across all those retained generations,
+including a revoked device when its contribution remains readable. An
+intervening publication cannot hide an earlier occurrence. Quota matches
+remain device-specific. A merely READY day on another device cannot
+supply accepted history.
+
 Each copy statement reads at most 512 chunks, up to 102,400 records even
 for a single day. Indexed lookups keep each pass local to that batch. The
 proof refuses a partial typed mapping or a mismatch with the selected
@@ -574,8 +582,11 @@ A legacy v1.2 READY day can have its complete records in the original
 JSON storage. The retention rules still protect that evidence. A new
 typed activation that needs those chunks for the proposal or a historical
 comparison refuses until the typed evidence is complete. This refusal
-does not establish a duplicate or create a history hold. Empty days
-have no chunks and remain eligible.
+does not establish a duplicate or create a history hold. Retrying cannot
+supply missing records. READY retention prevents in-place updates, so
+any affected legacy source requires a separately verified transfer.
+Empty days have no chunks and remain eligible.
+
 The statement limit applies separately to each query. The complete proof
 can outlast the HTTP response window.
 
@@ -602,14 +613,16 @@ event at the same instant under a new id. The effective readers union a
 participant's accepted v1 and v1.1 candidates with every accepted v1.2
 generation of its retained devices per observed day by occurrence id, and the
 proof's other checks compare only same-id records or same-format baselines.
-Before any pair work, the proof therefore refuses an activation that would
-introduce a re-keyed twin of the participant's accepted history: v1 for a v1.1
-activation; v1, v1.1 and other devices' v1.2 for a v1.2 activation. A twin is
-a candidate record that shares stream, observed day and instant with a legacy
-record whose stream and occurrence id the candidate lacks on that day and is
-the same event; matches no legacy record by stream and occurrence id; and is
-not already in accepted history of the activating format that the readers
-read. For a v1.2 activation that history is every accepted v1.2 generation of
+Before comparing classifications, the proof checks a v1.1 activation
+against v1 and a v1.2 activation against v1, v1.1 and accepted v1.2
+history. A candidate can be a re-keyed twin when a prior occurrence is
+absent on that day and a different ID appears for the same stream,
+observed day and instant. The stream-specific tests below determine
+whether those observations can describe the same event. A twin already
+present under its own ID in the history read by analytics introduces
+no new occurrence.
+
+For a v1.2 activation that history is every accepted v1.2 generation of
 the activating device and of the participant's other devices in the occurrence
 reader's retained authorization scope (`v12RetainedAuthorizationScopeSql` with
 the `reader` variant, from `src/analytics-v2/owners.ts`, evaluated at the
@@ -646,22 +659,20 @@ occurrence kept under its own id that names the dropped session in legacy and
 the twin in the candidate. Sessions that only share a first-event instant are
 distinct.
 
-Usage and session legacy covers every device of the participant. A machine
-re-paired under a new device id keeps its device salt, so its event and session
-ids persist. Event ids are salted and a session id is the machine's own (a
-random Codex session id or a salted stand-in), so a twin across device ids is
-the same machine's. For a v1.2 activation that legacy also holds the usage and
-session records of the participant's current v1.2 head generation (the head is
-per participant) when that generation belongs to another device in the reader's
-retained scope. A re-paired machine therefore cannot re-key its old device's
-v1.2 history while that history is the head. Those records are the proof's
-existing `source_12` working set, so this reads no further history. Older
-generations are not legacy; the exemption reads them, so taking the head alone
-only loses recall and never refuses what the readers would not double count.
-Quota legacy stays the activating device's v1.1 history. A quota record names
-no session, and two machines on one account observe the same snapshot, so
-another device's observation at the same instant, limit and slot is no evidence
-of the same observation.
+A re-paired machine keeps its device salt. Its event and session IDs
+remain comparable across changes of credential. Usage and session checks
+therefore include every retained v1.2 generation, including those published
+before another device took over the participant head. The activating
+device's accepted manifests and the participant head still participate
+in the proof. Other READY variants cannot establish a duplicate or
+exempt a previously unseen ID. If another device owns the head when a
+re-key is refused, the submitted vector remains held. A scoped retry
+cannot take ownership of that device's manifests.
+
+For v1.2, compare quota only to the submitting device's accepted v1.1
+and v1.2 observations. A quota record names no session. Two machines on
+one account can observe the same snapshot with the same instant, limit
+and slot, so that combination cannot identify a cross-device duplicate.
 
 These pass: a legacy record absent with no same-instant candidate record (the
 union keeps its legacy copy); a same-instant sibling kept under its own id (as
@@ -683,12 +694,10 @@ apart let the Gate 0 re-parses double count.
 
 These re-keys pass undetected. A rollout rewrite in the same upload as the
 identity switch also renames the re-keyed events' session, so neither the usage
-nor the session rule links it. A re-paired machine's quota re-key passes,
-because quota legacy is device-scoped. A re-paired machine's re-key of its old
-device's v1.2 history passes once that history is no longer the head, for
-example after the new device's first activation. A v1.1 activation reads only
-v1 legacy, so a v1.1 re-key across device ids passes. v1 quota is excluded: the
-clients' v1.1 and v1.2 records keep the v1 usage `eventId` and session
+nor the session rule links it. Quota history is device-specific, so the guard
+can miss a quota re-key after re-pairing. A v1.1 activation reads only v1
+legacy, so a v1.1 re-key across device IDs passes. The guard excludes v1 quota.
+The clients' v1.1 and v1.2 records keep the v1 usage `eventId` and session
 `sessionUuid` but replace the v1 quota id `q:<ms>:<limit>:<slot>` with a
 `quota-occurrence:v1:` id by design, which admission maps only through
 `typed_v11_record_admissions.legacy_occurrence_id`. The analytics-v2 candidate

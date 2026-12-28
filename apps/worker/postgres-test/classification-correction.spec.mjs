@@ -4117,6 +4117,8 @@ scopedOwnerTest("handoff: one equal-quantity twin does not authorize a replaceme
 
 // Client and storage both bind the *entire* staged vector before a scoped
 // predecessor can be issued. A server refusal is the only boundary source.
+const dayRef = ({ day, manifestId, manifestDigest }) => ({ day, manifestId, manifestDigest });
+
 async function syncProposal(context, principal, days) {
   const before = await context.domain.createPredecessor(principal);
   const local = domainManifest(before, days);
@@ -4260,7 +4262,6 @@ scopedOwnerTest("device plan retains the exact accepted prefix and invalidates s
     const full = await syncProposal(context, principal, [disputed, upcoming]);
     await refused(context, principal, full.selected, "rekey");
     const pending = await syncProposal(context, principal, [disputed, upcoming]);
-    const dayRef = ({ day, manifestId, manifestDigest }) => ({ day, manifestId, manifestDigest });
     assert.deepEqual(pending.plan.retainedDays, [dayRef(accepted)]);
     assert.deepEqual(pending.selected.days, [dayRef(accepted), dayRef(upcoming)]);
     assert.equal(pending.plan.predecessor.previousGenerationId, base.generationId);
@@ -4848,7 +4849,7 @@ test("a v1.2 day without chunks remains eligible for typed activation", {
 
 // Reproduce a retained head containing a legacy day. Normal head triggers
 // still perform the bridge and journal writes for this synthetic generation.
-async function publishLegacyRawHead(context, principal, days) {
+async function publishLegacyHead(context, principal, days) {
   const manifest = await prepared(context, principal, days);
   const tokenHash = sha256Hex(manifest.predecessor.token);
   const generation = randomUUID();
@@ -4872,7 +4873,9 @@ async function publishLegacyRawHead(context, principal, days) {
       [generation, day.day, day.manifestId, day.manifestDigest]);
     }
     await client.query(`INSERT INTO ${context.table("telemetry_v12_domain_heads")}
-      (participant_id,generation_id,revision,updated_at) VALUES ($1,$2,1,$3)`,
+      (participant_id,generation_id,revision,updated_at) VALUES ($1,$2,1,$3)
+      ON CONFLICT(participant_id) DO UPDATE SET generation_id=EXCLUDED.generation_id,
+        revision=${context.table("telemetry_v12_domain_heads")}.revision+1,updated_at=EXCLUDED.updated_at`,
     [principal.participantId, generation, now]);
     const consumed = await client.query(`UPDATE ${context.table("telemetry_v12_domain_predecessors")}
       SET consumed_at=$1 WHERE token_hash=$2 AND consumed_at IS NULL`, [now, tokenHash]);
@@ -4898,7 +4901,7 @@ test("retained raw-only v1.2 on another device blocks a new typed proof", {
   const raw = await stageRawReadyDay(context, old, first);
   const typed = await stageScaleV12Day(modules, pool, context.schema, context.options, old, second,
     [usageAt(second, 0, KNOWN)]);
-  const generation = await publishLegacyRawHead(context, old, [raw, typed]);
+  const generation = await publishLegacyHead(context, old, [raw, typed]);
   assert.deepEqual(await head(context, old), { generation_id: generation, revision: 1 });
   const before = await usageCounts(context, participant, second, second);
   assert.deepEqual(before, { [second]: 1 });
@@ -4907,4 +4910,160 @@ test("retained raw-only v1.2 on another device blocks a new typed proof", {
   await assertRawProofRefused(context, next, await prepared(context, next, [candidate]));
   assert.deepEqual(await head(context, old), { generation_id: generation, revision: 1 });
   assert.deepEqual(await usageCounts(context, participant, second, second), before);
+}));
+
+// A retained device need not own the current participant head. Its accepted
+// occurrences still participate in the analytics reader and the re-key proof.
+for (const mode of ["rekeyed", "rekeyed-revoked", "same-id", "different-model", "other-session"]) {
+  test(`v1.2 checks a retained non-head device after an intervening device (${mode})`, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => withSchema(async context => {
+    const [dayA, dayB] = [1, 0].map(back => new Date(Date.now() - back * DAY_MS).toISOString().slice(0, 10));
+    const participant = await seedParticipant(context, "retained-abc");
+    const a = await seedDevice(context, participant, "retained-a");
+    const b = await seedDevice(context, participant, "retained-b");
+    const c = await seedDevice(context, participant, "retained-c");
+    const original = usageAt(dayA, 0, KNOWN);
+    const unrelated = usageAt(dayB, 0, KNOWN);
+    const aDay = await stage(context, a, dayA, "usage", original);
+    const aResult = await context.domain.activate(a, await prepared(context, a, [aDay]));
+    assert.equal(aResult.replay, false);
+    if (mode === "rekeyed-revoked") await revokeDevice(context, a);
+    const bDay = await stage(context, b, dayB, "usage", unrelated);
+    const bResult = await context.domain.activate(b, await prepared(context, b, [bDay]));
+    assert.equal(bResult.replay, false);
+    assert.notEqual(aResult.generationId, bResult.generationId);
+    assert.deepEqual(await head(context, b), { generation_id: bResult.generationId, revision: 2 });
+    const counts = () => usageCounts(context, participant, dayA, dayB);
+    assert.deepEqual(await counts(), { [dayA]: 1, [dayB]: 1 }, "A remains visible after B becomes head");
+
+    const incoming = {
+      ...original,
+      ...(mode === "same-id" || mode === "different-model" ? {} : { eventId: rekeyedId(`retained-abc-${mode}`) }),
+      ...(mode === "different-model" ? { modelId: "gpt-6.3-astra" } : {}),
+      ...(mode === "other-session" ? { sessionUuid: OTHER_SESSION } : {}),
+    };
+    const cDay = await stage(context, c, dayA, "usage", incoming);
+    if (mode.startsWith("rekeyed")) {
+      const clean = await stage(context, c, dayB, "usage", usageAt(dayB, 2, KNOWN));
+      const vector = [cDay, clean];
+      const initial = await syncProposal(context, c, vector);
+      assert.equal(initial.plan.state, "full");
+      await refused(context, c, initial.selected, "rekey");
+      assert.deepEqual(await syncHold(context, c), [{ day: dayA, digest: initial.selected.manifestDigest }]);
+      const pending = await syncProposal(context, c, vector);
+      assert.equal(pending.plan.state, "held", "C cannot apply a scoped suffix over B's head");
+      assert.equal(pending.selected, null);
+      assert.deepEqual(await head(context, c), { generation_id: bResult.generationId, revision: 2 });
+      assert.deepEqual(await counts(), { [dayA]: 1, [dayB]: 1 });
+    } else if (mode === "different-model") {
+      await refused(context, c, await prepared(context, c, [cDay]), "classification");
+      assert.deepEqual(await syncHold(context, c), []);
+      assert.deepEqual(await counts(), { [dayA]: 1, [dayB]: 1 });
+    } else {
+      const manifest = await prepared(context, c, [cDay]);
+      const result = await context.domain.activate(c, manifest);
+      assert.equal(result.replay, false, "an unchanged id or another session is not a re-key");
+      const expected = { [dayA]: mode === "same-id" ? 1 : 2, [dayB]: 1 };
+      assert.deepEqual(await counts(), expected);
+      const committed = await snapshot(context);
+      assert.deepEqual(await context.domain.activate(c, manifest), { ...result, replay: true });
+      assert.deepEqual(await snapshot(context), committed);
+    }
+  }));
+}
+
+test("a raw-only retained non-head v1.2 device blocks a new typed proof", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => withSchema(async context => {
+  const [dayA, dayB] = [1, 0].map(back => new Date(Date.now() - back * DAY_MS).toISOString().slice(0, 10));
+  const participant = await seedParticipant(context, "raw-retained-abc");
+  const a = await seedDevice(context, participant, "raw-abc-a");
+  const b = await seedDevice(context, participant, "raw-abc-b");
+  const c = await seedDevice(context, participant, "raw-abc-c");
+  const raw = await stageRawReadyDay(context, a, dayA);
+  await publishLegacyHead(context, a, [raw]);
+  const bDay = await stage(context, b, dayB, "usage", usageAt(dayB, 0, KNOWN));
+  const generation = await publishLegacyHead(context, b, [bDay]);
+  assert.deepEqual(await head(context, b), { generation_id: generation, revision: 2 });
+  assert.deepEqual(await usageCounts(context, participant, dayB, dayB), { [dayB]: 1 });
+  const cDay = await stage(context, c, dayA, "usage", {
+    ...usageAt(dayA, 0, KNOWN), eventId: rekeyedId("raw-retained-abc"),
+  });
+  await assertRawProofRefused(context, c, await prepared(context, c, [cDay]));
+  assert.deepEqual(await head(context, c), { generation_id: generation, revision: 2 });
+  assert.deepEqual(await usageCounts(context, participant, dayB, dayB), { [dayB]: 1 });
+}));
+
+// When B already owns the head, a disputed replacement of A cannot
+// displace B's accepted day or block an independently verified append.
+for (const stream of ["usage", "session"]) {
+  scopedOwnerTest(`device plan checks retained non-head ${stream} and admits only the later day`,
+    async (context, participant, checkJournal) => {
+      const a = await seedDevice(context, participant, "prior");
+      const b = await seedDevice(context, participant, "current");
+      const original = usageAt(DAY_ONE, 0, KNOWN);
+      const priorSession = { ...session("openai_codex"), firstEventTime: original.eventTime };
+      const kept = usageAt(DAY_ONE, 1, KNOWN);
+      const replacement = stream === "usage"
+        ? [{ ...original, eventId: rekeyedId("prior-device") }, kept]
+        : [{ ...original, sessionUuid: OTHER_SESSION }, kept, { ...priorSession, sessionUuid: OTHER_SESSION }];
+      const first = await stageScaleV12Day(modules, pool, context.schema, context.options, a, DAY_ONE,
+        stream === "usage" ? [original] : [original, priorSession]);
+      await context.domain.activate(a, await prepared(context, a, [first]));
+      await revokeDevice(context, a);
+      const accepted = await stage(context, b, DAY_ONE, "usage", kept);
+      await context.domain.activate(b, await prepared(context, b, [accepted]));
+      await checkJournal(context, participant);
+      const disputed = await stageScaleV12Day(modules, pool, context.schema, context.options, b, DAY_ONE, replacement);
+      const clean = await stage(context, b, DAY_TWO, "usage", usageAt(DAY_TWO, 2, KNOWN));
+      const before = await journalCount(context);
+      const firstPlan = await syncProposal(context, b, [disputed, clean]);
+      assert.equal(firstPlan.plan.state, "full");
+      await refused(context, b, firstPlan.selected, "rekey");
+      assert.deepEqual(await syncHold(context, b), [{ day: DAY_ONE, digest: firstPlan.selected.manifestDigest }]);
+      assert.equal(await journalCount(context), before);
+      const retry = await syncProposal(context, b, [disputed, clean]);
+      assert.equal(retry.plan.state, "scoped");
+      assert.deepEqual(retry.plan.retainedDays, [dayRef(accepted)]);
+      assert.deepEqual(retry.selected.days, [dayRef(accepted), firstPlan.local.days[1]]);
+      const applied = await context.domain.activate(b, retry.selected);
+      assert.equal(applied.replay, false);
+      assert.deepEqual(await context.domain.activate(b, retry.selected), { ...applied, replay: true });
+      assert.equal(await journalCount(context), before + 1);
+      await checkJournal(context, participant);
+      assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_TWO), { [DAY_ONE]: 2, [DAY_TWO]: 1 });
+      if (stream === "session") {
+        assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_TWO, stream), { [DAY_ONE]: 1 });
+      }
+    });
+}
+
+test("retained non-head checks exclude other devices' READY variants and same-time quota", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => withSchema(async context => {
+  const participant = await seedParticipant(context, "retained-only");
+  const a = await seedDevice(context, participant, "prior");
+  const b = await seedDevice(context, participant, "intervening");
+  const c = await seedDevice(context, participant, "current");
+  const register = (device, records) => stageScaleV12Day(modules, pool, context.schema, context.options,
+    device, DAY_ONE, records);
+  const original = usageAt(DAY_ONE, 0, KNOWN);
+  const pending = usageAt(DAY_ONE, 1, KNOWN);
+  const quota = asV12Quota(quotaV11(DAY_ONE, 0));
+  const accepted = await register(a, [original, quota]);
+  await context.domain.activate(a, await prepared(context, a, [accepted]));
+  await register(a, [original, pending, quota]);
+  const second = await stage(context, b, DAY_TWO, "usage", usageAt(DAY_TWO, 0, KNOWN));
+  await context.domain.activate(b, await prepared(context, b, [second]));
+  const latest = await register(c, [{ ...pending, eventId: rekeyedId("pending-only") }, asV12Quota(quotaV11(DAY_ONE, 1))]);
+  const manifest = await prepared(context, c, [latest]);
+  const before = await journalCount(context);
+  const result = await context.domain.activate(c, manifest);
+  assert.equal(result.replay, false);
+  assert.deepEqual(await context.domain.activate(c, manifest), { ...result, replay: true });
+  assert.equal(await journalCount(context), before + 1);
+  assert.deepEqual(await syncHold(context, c), []);
+  assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_TWO), { [DAY_ONE]: 2, [DAY_TWO]: 1 });
+  assert.deepEqual(await usageCounts(context, participant, DAY_ONE, DAY_ONE, "quota"), { [DAY_ONE]: 2 });
 }));

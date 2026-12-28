@@ -231,10 +231,16 @@ function v11BatchSql(s: string): string {
     WHERE chunk.batch=$1::bigint AND chunk.device_id IS NOT NULL`;
 }
 
-/** Resolve the two v1.2 scopes once, before paging. Each typed record is
- * admitted against a chunk with the same manifest. An intervening device
- * can move the participant head. The reader still uses every previously
- * admitted manifest of the returning device. Deduplicate before paging. */
+function v12HeadManifests(s: string, participant: "$2" | "$3"): string {
+  return `SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domain_heads")} head
+    JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id
+    WHERE head.participant_id=${participant}`;
+}
+
+/** There is one head per participant. The reader also sees older accepted
+ * generations on retained devices, even after a different device publishes.
+ * Include those, the submitting device's history and pinned predecessor.
+ * Select each chunk once even when multiple generations reference it. */
 function v12ChunkScope(s: string, candidate: boolean): string {
   if (candidate) return `SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
     FROM ${t(s,"telemetry_v12_chunks")} chunk
@@ -242,18 +248,17 @@ function v12ChunkScope(s: string, candidate: boolean): string {
     JOIN ${t(s,"telemetry_v12_day_manifests")} manifest ON manifest.id=chunk.manifest_id
     WHERE chunk.participant_id=$2 AND chunk.device_id=$3
       AND manifest.state='ready' AND manifest.chunk_day=day.day`;
-  return `WITH retained_heads AS MATERIALIZED (
-      SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domain_heads")} head
-        JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=head.generation_id WHERE head.participant_id=$2
+  return `WITH retained_manifests AS MATERIALIZED (
+      ${v12HeadManifests(s,"$2")}
       UNION
       SELECT day.manifest_id FROM ${t(s,"telemetry_v12_domains")} prior
         JOIN ${t(s,"telemetry_v12_domain_days")} day ON day.generation_id=prior.id
-       WHERE prior.participant_id=$2 AND prior.device_id=$3)
+       WHERE prior.participant_id=$2 AND (prior.device_id=$3 OR prior.device_id=ANY($4::text[])))
     SELECT chunk.id,chunk.device_id,chunk.manifest_id,chunk.record_count
     FROM ${t(s,"telemetry_v12_chunks")} chunk
     JOIN ${t(s,"telemetry_v12_day_manifests")} retained_manifest ON retained_manifest.id=chunk.manifest_id
     WHERE chunk.participant_id=$2 AND (
-      chunk.manifest_id IN (SELECT manifest_id FROM retained_heads)
+      chunk.manifest_id IN (SELECT manifest_id FROM retained_manifests)
       OR (chunk.device_id=$3 AND retained_manifest.participant_id=$2 AND retained_manifest.device_id=$3 AND retained_manifest.state='ready'
         AND (retained_manifest.id,retained_manifest.manifest_digest,retained_manifest.chunk_day)
           IN (SELECT manifest_id,manifest_digest,day FROM predecessor_days)))`;
@@ -323,8 +328,9 @@ const WORK_SETS: readonly WorkSet[] = ["candidate", "deferred", "rekey_twins", "
 // design with a 'quota-occurrence:v1:' id that admission maps only through
 // typed_v11_record_admissions.legacy_occurrence_id (assertTypedV1Transition).
 const V1_STABLE_STREAMS = "1,3";
-// Every set statement binds the same three values; the unused scope CTE only
-// types them, so v1SourceSql may leave $3 unreferenced.
+// All set statements bind the same first three values. The unused scope CTE
+// types them so v1SourceSql may leave $3 unreferenced. Only source_12 also
+// binds the retained other devices in $4.
 function workPrelude(): string {
   return `WITH candidate_days AS MATERIALIZED (SELECT day::date,manifest_id
     FROM jsonb_to_recordset($1::jsonb->'candidate') AS input(day text,manifest_id text)),${predecessorCte()},
@@ -334,8 +340,17 @@ function workPrelude(): string {
 class ClassificationWork {
   private readonly built = new Set<WorkSet>();
   private sessionIndexed = false;
+  private retainedOthers?: readonly string[];
   constructor(private readonly client: PostgresClient, private readonly s: string,
     private readonly input: PostgresClassificationActivation, private readonly stages: FailureStageContext) {}
+  // Resolve the reader's authority once for both chunk selection and the
+  // re-key proof under the existing participant lock.
+  private async otherDevices(): Promise<readonly string[]> {
+    return this.retainedOthers ??= (await this.stages.run("rekey_scope", () => this.client.query<{device_id:string}>(`SELECT DISTINCT retained.device_id
+        FROM (${v12RetainedAuthorizationScopeSql(this.s, "now()", "reader")}) retained
+       WHERE retained.participant_id=$1 AND retained.device_id<>$2 ORDER BY retained.device_id`,
+      [this.input.participantId, this.input.deviceId]))).rows.map(row => String(row.device_id));
+  }
   private v12Selection(name: RecordSet): string {
     // A legacy READY manifest can contain raw records only. Its chunks
     // still count toward the expected total. Never treat a missing typed
@@ -382,7 +397,8 @@ class ClassificationWork {
       : operation === "source_10" ? "source_10_analyze"
         : operation === "source_11" ? "source_11_analyze" : "source_12_analyze";
     const scope = operation === "deferred" ? { ...this.input, days: this.input.deferredDays ?? [] } : this.input;
-    const values = [vector(scope), this.input.participantId, this.input.deviceId];
+    const values: unknown[] = [vector(scope), this.input.participantId, this.input.deviceId];
+    if (operation === "source_12") values.push(await this.otherDevices());
     const count = await this.stages.run(ctasStage, async () => {
       if (operation !== "source_10") return this.chunkRecords(operation, values);
       const sql = v1SourceSql(this.s);
@@ -410,8 +426,8 @@ class ClassificationWork {
     return value;
   }
   /** Whether activating would introduce a re-keyed twin of the participant's
-   * accepted history: v1 for v1.1; v1, v1.1 and the other devices' v1.2 for
-   * v1.2. The effective readers union legacy and v1.2 candidates per observed
+   * accepted history. Compare v1.1 against v1 and v1.2 against v1, v1.1
+   * and retained v1.2. The readers union candidates per observed
    * day by occurrence id, so an event re-emitted under a new id counts twice.
    * Client ids are positional, so a rewritten rollout re-emits an event at the
    * same instant under a new id but keeps what the event is. A twin is a
@@ -446,11 +462,11 @@ class ClassificationWork {
    * re-paired under a new device id keeps its device salt, so its event and
    * session ids persist. Event ids are salted and a session id is the
    * machine's own (a random Codex session id or a salted stand-in), so a twin
-   * across device ids is the same machine's. For v1.2 it also holds the usage
-   * and session records of the participant's current head generation
-   * (source_12) from other retained devices' heads and this device's
-   * accepted generations. An unaccepted READY version of this device is
-   * never a source of re-key evidence. Quota legacy is limited to this
+   * across device ids is the same machine's. For v1.2 include the usage and
+   * session records of every accepted generation on the submitting device
+   * and every other device in the reader's retained authorization scope.
+   * An unaccepted READY version never supplies re-key evidence.
+   * Quota legacy is limited to this
    * device's v1.1 and accepted v1.2: another device's observation at the
    * same instant, limit and slot is no evidence of the same one. v1 quota
    * is excluded (V1_STABLE_STREAMS): its id change is designed.
@@ -470,12 +486,8 @@ class ClassificationWork {
     // (source_12 is the v1.2 pair work's history).
     const v1 = await this.source(10), v11 = await this.source(11);
     const v12 = this.input.format === 12, columns = "id,stream,occurrence_id,observed_at_ms,observed_day,session_id";
-    // The participant's other devices whose v1.2 generations the reader reads.
-    const others = v12 ? (await this.stages.run("rekey_scope", () => this.client.query<{device_id:string}>(`SELECT DISTINCT retained.device_id
-        FROM (${v12RetainedAuthorizationScopeSql(this.s, "now()", "reader")}) retained
-       WHERE retained.participant_id=$1 AND retained.device_id<>$2 ORDER BY retained.device_id`,
-      [this.input.participantId, this.input.deviceId]))).rows.map(row => String(row.device_id)) : [];
-    const legacy = [`SELECT ${columns},10 AS source_format,false AS own_v12 FROM ${v1} WHERE stream IN (${V1_STABLE_STREAMS})`];
+    const others = v12 ? await this.otherDevices() : [];
+    const legacy = [`SELECT ${columns},10 AS source_format,false AS probe_history FROM ${v1} WHERE stream IN (${V1_STABLE_STREAMS})`];
     // source_12 also contains the earliest READY predecessor used by the
     // closure proof. Only manifests from accepted generations can establish
     // a same-device re-key hold.
@@ -490,8 +502,10 @@ class ClassificationWork {
        WHERE generation.participant_id=${participant} AND generation.device_id=${device}`;
     if (v12) {
       const v12Source = await this.source(12);
-      legacy.push(`SELECT ${columns},11 AS source_format,false AS own_v12 FROM ${v11} WHERE stream IN (${V1_STABLE_STREAMS}) OR source_device_id=$1`,
-        `SELECT ${columns},12 AS source_format,source_device_id=$1 AS own_v12 FROM ${v12Source}
+      legacy.push(`SELECT ${columns},11 AS source_format,false AS probe_history FROM ${v11} WHERE stream IN (${V1_STABLE_STREAMS}) OR source_device_id=$1`,
+        `SELECT ${columns},12 AS source_format,
+            (source_device_id=$1 OR source_manifest_id NOT IN (${v12HeadManifests(this.s,"$3")})) AS probe_history
+          FROM ${v12Source}
           WHERE (stream IN (1,3) AND source_device_id=ANY($2::text[]))
              OR (source_device_id=$1 AND source_manifest_id IN (${acceptedDeviceManifests("$1","$3")}))`);
     }
@@ -504,9 +518,10 @@ class ClassificationWork {
     // id, which no session id is (2 to 257 bytes), so the key stays hashable.
     // Quota pairs carry the dropped legacy record, session pairs its session.
     // A usage pair is final here: its token quantities are not compared.
-    // Own v1.2 references establish the dropped side. A candidate already
-    // present in that history is still evaluated by the accepted-history
-    // probe, alongside twins found against older formats or other devices.
+    // A v1.2 match on another device's current head can be recognized
+    // directly. Older references also establish a dropped occurrence, but
+    // keep their exemptions on the accepted-history probe. That probe checks
+    // the actual accepted day and manifest before exempting an existing ID.
     let remaining = number((await this.stages.run("rekey_pairs_ctas", () => this.client.query(`CREATE TEMP TABLE ${pairs} ON COMMIT DROP AS
       WITH rekeyed_legacy AS NOT MATERIALIZED (${legacy.join(" UNION ALL ")}),
       dropped AS MATERIALIZED (SELECT DISTINCT legacy.stream,legacy.observed_day,legacy.observed_at_ms,
@@ -518,7 +533,7 @@ class ClassificationWork {
       SELECT twin.id,twin.stream,twin.observed_day,twin.observed_at_ms,twin.occurrence_id,dropped.legacy_id,dropped.legacy_format,dropped.legacy_session
         FROM ${candidate} twin JOIN dropped ON dropped.stream=twin.stream AND dropped.observed_day=twin.observed_day
          AND dropped.observed_at_ms=twin.observed_at_ms AND dropped.session_key=COALESCE(twin.session_id,''::bytea)
-       WHERE NOT EXISTS (SELECT 1 FROM rekeyed_legacy matched WHERE NOT matched.own_v12 AND matched.stream=twin.stream
+       WHERE NOT EXISTS (SELECT 1 FROM rekeyed_legacy matched WHERE NOT matched.probe_history AND matched.stream=twin.stream
            AND matched.occurrence_id=twin.occurrence_id)`, v12 ? [this.input.deviceId, others, this.input.participantId] : []))).rowCount);
     this.built.add("rekey_twins");
     let introduced = 0;
