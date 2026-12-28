@@ -200,7 +200,9 @@ function v11ChunkScope(s: string, candidate: boolean): string {
 
 /** Page the same proof -> chunk -> allocation -> membership relationship as
  * typed_v11_record_admissions. Use the chunk index before looking up payload
- * columns. The record foreign keys tie its owner and device to this chunk. */
+ * columns. The record foreign keys tie its owner and device to this chunk.
+ * Keep only the id predicate inside the record lookup. Without statistics,
+ * PostgreSQL can otherwise scan an entire manifest for every proof row. */
 function v11BatchSql(s: string): string {
   return `SELECT record.id,record.stream,record.occurrence_id,record.observed_at_ms,record.observed_day,
       record.canonical_digest,record.provider_id,usage.model_id,session.value AS session_id,chunk.device_id AS source_device_id
@@ -210,11 +212,13 @@ function v11BatchSql(s: string): string {
       WHERE chunk_key=chunk.id OFFSET 0
     ) proof ON proof.manifest_key=chunk.manifest_id
     JOIN LATERAL (
-      SELECT id,stream,occurrence_id,observed_at_ms,observed_day,canonical_digest,provider_id
+      SELECT id,stream,occurrence_id,observed_at_ms,observed_day,canonical_digest,provider_id,
+             format,chunk_id,manifest_id,source_row_id
         FROM ${t(s,"typed_telemetry_records")}
-       WHERE id=proof.typed_record_id AND format=11 AND chunk_id=chunk.id AND manifest_id=chunk.manifest_id
-         AND source_row_id>=chunk.first_source_row_id AND source_row_id<chunk.first_source_row_id+chunk.record_count OFFSET 0
-    ) record ON true
+       WHERE id=proof.typed_record_id OFFSET 0
+    ) record ON record.format=11 AND record.chunk_id=chunk.id AND record.manifest_id=chunk.manifest_id
+      AND record.source_row_id>=chunk.first_source_row_id
+      AND record.source_row_id<chunk.first_source_row_id+chunk.record_count
     LEFT JOIN LATERAL (
       SELECT model_id,session_id FROM ${t(s,"typed_telemetry_usage")} WHERE record.stream=1 AND record_id=record.id OFFSET 0
     ) usage ON true

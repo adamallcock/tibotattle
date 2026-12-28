@@ -4644,6 +4644,8 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
   const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
   await initializeScaleV11(modules, pool, context.schema, options);
   await grantScaleV11(modules, pool, participant, principal, options);
+  // Exercise a new import before the planner has statistics on the records.
+  await pool.query(`ALTER TABLE ${context.table("typed_telemetry_records")} SET (autovacuum_enabled=false)`);
   const legacyDomain = modules.live.createPostgresTelemetryV11Domain(pool, options);
   const legacy = [Array.from({ length: 511 }, (_, index) => v11At(days[0], index, KNOWN)),
     [v11At(days[1], 0, KNOWN)], [v11At(days[2], 0)]];
@@ -4696,6 +4698,7 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
       (SELECT id FROM ${context.table("telemetry_v11_chunks")} WHERE manifest_id=$1)`,
     membership: `DELETE FROM ${context.table("typed_v11_manifest_memberships")} WHERE manifest_id=$1`,
   };
+  const recordLookups = [];
   for (const mode of ["timeout", "short", "allocation", "membership"]) {
     let removed = 0;
     let secondBatches = 0;
@@ -4705,6 +4708,12 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
         const db = await pool.connect();
         return {
           async query(sql, values) {
+            if (mode === "timeout" && sql.startsWith('CREATE TEMP TABLE pg_temp."classification_source_11"')) {
+              const select = sql.slice(sql.indexOf("SELECT record.id"));
+              const plan = (await db.query(`EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ${select}`, values))
+                .rows[0]["QUERY PLAN"][0].Plan;
+              recordLookups.push(...[...planNodes(plan)].filter(node => node["Relation Name"] === "typed_telemetry_records"));
+            }
             if (missing[mode] && sql.startsWith('CREATE TEMP TABLE pg_temp."classification_v11_chunks"')) {
               // Simulate incomplete lineage inside this activation's rollback boundary.
               removed += (await db.query(missing[mode], [oldIds[2]])).rowCount;
@@ -4734,6 +4743,12 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
     assert.deepEqual(await snapshot(context), before, "no links, head, journal or predecessor consumption");
     assert.deepEqual(await syncHold(context, principal), held, "retain the last proven conflict");
   }
+
+  assert.equal(recordLookups.length, 1);
+  assert.equal(recordLookups[0]["Actual Loops"], 512);
+  assert.equal(recordLookups[0]["Actual Rows"], 1);
+  assert.equal(recordLookups[0]["Rows Removed by Filter"] ?? 0, 0,
+    "a proof looks up one record by id without scanning its entire manifest for every row");
 
   const activated = await context.domain.activate(principal, manifest);
   assert.equal(activated.replay, false);
