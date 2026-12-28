@@ -1,7 +1,7 @@
 // Local, content-free support trail. The fixed vocabulary prevents a raw
 // transport error, identifier or path from entering the private diagnostics log.
 const FAILURES = new Set([
-  "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable",
+  "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable", "history_conflict",
 ]);
 const INTERVAL_MS = 60 * 60 * 1000;
 const canonicalInstant = (value) => typeof value === "string"
@@ -15,7 +15,7 @@ export function createAccountlessDiagnosticRecorder({ recordNote, createReferenc
   let lastObservedSuccessAt = null;
   return async (snapshot) => {
     let code = null;
-    if (["retry_wait", "paused", "recovery_required", "unavailable"].includes(snapshot?.state)
+    if (["retry_wait", "history_hold", "paused", "recovery_required", "unavailable"].includes(snapshot?.state)
         && FAILURES.has(snapshot?.lastFailureCode)) {
       code = `accountless_${snapshot.lastFailureCode}`;
     } else if (snapshot?.state === "uploading") {

@@ -85,6 +85,7 @@ export async function runLocalUnifiedIndexOffMainWorkerThread({
       ...data.options,
       signal: abortController.signal,
       onProgress: data.hasProgress === true ? reportProgress : null,
+      onDiscoveryProgress: data.hasProgress === true ? reportProgress : null,
     });
     port.postMessage({ type: "result", result });
   } catch (error) {

@@ -62,6 +62,39 @@ async function consume(source, options) {
   for await (const chunk of readCompressedRolloutBytes(source, options)) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks);
 }
+
+nativeTest("compressed discovery reports bounded counts and remains cancellable", async (t) => {
+  const value = await fixture(t);
+  for (let index = 1; index <= 140; index += 1) {
+    const id = `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
+    await compressed(value.path(id), jsonl([meta(id), context(), tokens(index)]));
+  }
+  await writeFile(value.path(A), "DO_NOT_LEAK malformed bytes", { mode: 0o600 });
+  const options = { codexHome: value.root, startAt: START, endAt: END };
+  const progress = [];
+  const startedAt = performance.now();
+  const infos = await scanner.discoverCodexRolloutInfos({
+    ...options,
+    onDiscoveryProgress: (counts) => progress.push(counts),
+  });
+  assert.equal(infos.length, 140);
+  assert.equal(scanner.codexRolloutDiscoveryReceipt(infos).skippedSourceCount, 1);
+  assert.deepEqual(progress[0], { filesDiscovered: 141, filesProcessed: 0 });
+  assert.deepEqual(progress.at(-1), { filesDiscovered: 141, filesProcessed: 141 });
+  assert.ok(progress.length <= 3 + Math.ceil((performance.now() - startedAt) / 1_000));
+  assert.ok(progress.every((entry, index) =>
+    Object.keys(entry).length === 2 && entry.filesDiscovered === 141
+      && (index === 0 || entry.filesProcessed > progress[index - 1].filesProcessed)));
+
+  const controller = new AbortController();
+  await assert.rejects(scanner.discoverCodexRolloutInfos({
+    ...options,
+    signal: controller.signal,
+    onDiscoveryProgress: ({ filesProcessed }) => {
+      if (filesProcessed >= 128) controller.abort();
+    },
+  }), { name: "AbortError" });
+});
 function safeCode(code) {
   return (error) => {
     assert.equal(error.code, code);

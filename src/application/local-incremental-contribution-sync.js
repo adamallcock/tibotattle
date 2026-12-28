@@ -885,8 +885,8 @@ class IncrementalContributionSyncController {
             pausedReason: "consent_rejected",
           });
         } else if (failure.code === "admission_exhausted") {
-          // The service's daily chunk budget is spent: resume at the next
-          // admission window, dithered, never before the advertised floor.
+          // A device or daily upload window is full. Resume with jitter after
+          // the advertised floor. Only a missing floor uses the UTC rollover.
           const floor = Number.isSafeInteger(failure.retryAfterMilliseconds)
             && failure.retryAfterMilliseconds > 0
             ? Math.min(

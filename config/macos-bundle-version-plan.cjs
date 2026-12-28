@@ -60,6 +60,10 @@ const SIGNED_MACOS_BUNDLE_VERSION_PLAN = Object.freeze({
   "0.1.33": Object.freeze({ stable: "1041" }),
   // Signed catalog reader. Build 2026122101 identifies the candidate separately.
   "0.1.34": Object.freeze({ stable: "1042" }),
+  // Community recovery. Provenance build 2026122701.
+  "0.1.35": Object.freeze({ stable: "1043" }),
+  // Skip the unshipped 1043 candidate. Provenance build 2026122801.
+  "0.1.36": Object.freeze({ stable: "1044" }),
 });
 
 module.exports = { SIGNED_MACOS_BUNDLE_VERSION_PLAN };

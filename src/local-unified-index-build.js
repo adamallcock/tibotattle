@@ -1022,6 +1022,7 @@ export async function rebuildLocalUnifiedIndex({
   attemptToken = null,
   signal = null,
   onProgress = null,
+  onDiscoveryProgress = null,
   discoveryLimits = null,
 } = {}) {
   if (typeof codexHome !== "string" || codexHome.length < 1) {
@@ -1039,6 +1040,9 @@ export async function rebuildLocalUnifiedIndex({
   }
   if (onProgress !== null && typeof onProgress !== "function") {
     throw new TypeError("onProgress must be a function or null");
+  }
+  if (onDiscoveryProgress !== null && typeof onDiscoveryProgress !== "function") {
+    throw new TypeError("onDiscoveryProgress must be a function or null");
   }
   validateLocalUnifiedIndexAttemptToken(attemptToken);
   const startedAt = performance.now();
@@ -1064,6 +1068,7 @@ export async function rebuildLocalUnifiedIndex({
     endAt,
     signal,
     discoveryLimits,
+    onDiscoveryProgress,
   });
   const discovery = codexRolloutDiscoveryReceipt(infos);
   const discoveredAt = performance.now();

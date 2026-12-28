@@ -145,7 +145,7 @@ const ELECTRON_SHARING_STATES = new Set([
   "disabled",
   "legacy_preserved",
 ]);
-const ELECTRON_SHARING_TRANSPORT_STATUSES = new Set(["unavailable", "off", "uploading", "pending", "up_to_date", "retry_wait", "paused", "recovery_required"]);
+const ELECTRON_SHARING_TRANSPORT_STATUSES = new Set(["unavailable", "off", "uploading", "pending", "up_to_date", "retry_wait", "history_hold", "paused", "recovery_required"]);
 
 function electronSharingBridge(windowRef = globalThis.window) {
   const bridge = windowRef?.tibotattleDesktop;
@@ -910,7 +910,7 @@ function electronSharingStateMessageKey(preference) {
 
 function electronSharingTransportMessageKey(preference) {
   switch (preference?.transportStatus) {
-    case "uploading": case "pending": case "up_to_date": case "retry_wait": case "paused": case "recovery_required":
+    case "uploading": case "pending": case "up_to_date": case "retry_wait": case "history_hold": case "paused": case "recovery_required":
       return `electron.sharing.transport.${preference.transportStatus}`;
     case "off":
       return "electron.sharing.transport.off";
@@ -11562,6 +11562,9 @@ async function requestRefresh({ autoContinue = false, detailed = false } = {}) {
       const progress = refresh.progress ?? refresh.result?.indexing ?? null;
       const collectorProgress = progress?.kind === undefined;
       const archiveScanning = progress?.kind === "archive_index";
+      const unifiedDiscoveryScanning = progress?.kind === "unified_index"
+        && progress?.status === "scanning"
+        && progress?.phase === "rollout_discovery";
       const unifiedIndexScanning = progress?.kind === "unified_index"
         && progress?.status === "scanning"
         && progress?.phase === "rollout_index";
@@ -11582,7 +11585,8 @@ async function requestRefresh({ autoContinue = false, detailed = false } = {}) {
       const accountingStatus = outcome === "running"
         ? refreshAccountingStatus({ progress })
         : null;
-      const countedProgress = collectorProgress || unifiedIndexScanning;
+      const countedProgress = collectorProgress || unifiedIndexScanning
+        || (unifiedDiscoveryScanning && progress.filesSelected > 0);
       const processed = countedProgress
           && Number.isSafeInteger(progress?.filesProcessed)
         ? progress.filesProcessed : null;
@@ -11595,6 +11599,8 @@ async function requestRefresh({ autoContinue = false, detailed = false } = {}) {
           ? accountingStatus
         : archiveScanning
           ? "Indexing archive history…"
+        : unifiedDiscoveryScanning
+          ? "Checking local history…"
         : collectorProgress && progress?.phase === "quick_result"
           ? refreshQuickResultStatus({
               dashboardLoaded: quickResultLoaded,

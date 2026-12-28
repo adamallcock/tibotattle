@@ -10,6 +10,7 @@ import {
   WINDOWS_FINAL_UPGRADE_PREDECESSOR_V5 as predecessor031,
   WINDOWS_FINAL_UPGRADE_PREDECESSOR_V6 as predecessor032,
   WINDOWS_FINAL_UPGRADE_PREDECESSOR_V7 as predecessor033,
+  WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8 as predecessor034,
   windowsFinalUpgradePredecessorFile, validateWindowsFinalUpgradePair,
   validateWindowsFinalUpgradePredecessor, parseWindowsFinalUpgradeMode, resolveWindowsFinalUpgradeSuccessor,
   validateWindowsFinalUpgradePredecessorManifest, snapshotWindowsFinalUpgradeProfile,
@@ -279,6 +280,54 @@ test('034 admits only its exact build and the immutable 033 predecessor', async 
   }
 });
 
+test('035 admits only its exact build and the immutable 034 predecessor', async () => {
+  const successor = { version: '0.1.35', buildNumber: '2026122701' };
+  assert.deepEqual(validateWindowsFinalUpgradePair(predecessor034, successor), {
+    ...successor, receiptSchema: 'tibotattle-windows-final-upgrade-v9',
+  });
+  assert.equal(parseWindowsFinalUpgradeMode({ qualifyInstalled: 'true', qualifyUpgrade: 'true',
+    predecessorIntake: JSON.stringify(predecessor034) }), predecessor034);
+  assert.equal(windowsFinalUpgradePredecessorFile(predecessor034), 'TiboTattle-0.1.34-Windows-x64.exe');
+  const manifest = await readFile(new URL('./fixtures/releases/v0.1.34/release-manifest.json', import.meta.url));
+  const prior = await readFile(new URL('./fixtures/releases/v0.1.32/release-manifest.json', import.meta.url));
+  assert.equal(validateWindowsFinalUpgradePredecessorManifest(manifest, predecessor034), predecessor034);
+  assert.throws(() => validateWindowsFinalUpgradePredecessorManifest(prior, predecessor034), /PREDECESSOR_MANIFEST_INVALID/u);
+  assert.throws(() => validateWindowsFinalUpgradePredecessorManifest(manifest.subarray(0, -1), predecessor034), /PREDECESSOR_MANIFEST_INVALID/u);
+  for (const override of [{ sourceRevision: newRevision }, { installerSha256: 'f'.repeat(64) },
+    { installerBytes: 1 }, { extra: true }]) {
+    assert.throws(() => validateWindowsFinalUpgradePredecessor({ ...predecessor034, ...override }), /PREDECESSOR_INTAKE_INVALID/u);
+  }
+  assert.throws(() => validateWindowsFinalUpgradePair(predecessor033, successor), /PAIR_INVALID/u);
+  assert.throws(() => validateWindowsFinalUpgradePair(predecessor034, { version: '0.1.34', buildNumber: '2026122101' }), /PAIR_INVALID/u);
+  for (const buildNumber of ['2026122101', '2026122702', 2026122701]) {
+    assert.throws(() => validateWindowsFinalUpgradePair(predecessor034, { ...successor, buildNumber }), /SUCCESSOR_INTAKE_INVALID/u);
+  }
+});
+
+test('036 admits only its exact build and the immutable 034 predecessor', async () => {
+  const successor = { version: '0.1.36', buildNumber: '2026122801' };
+  assert.deepEqual(validateWindowsFinalUpgradePair(predecessor034, successor), {
+    ...successor, receiptSchema: 'tibotattle-windows-final-upgrade-v10',
+  });
+  assert.equal(parseWindowsFinalUpgradeMode({ qualifyInstalled: 'true', qualifyUpgrade: 'true',
+    predecessorIntake: JSON.stringify(predecessor034) }), predecessor034);
+  assert.equal(windowsFinalUpgradePredecessorFile(predecessor034), 'TiboTattle-0.1.34-Windows-x64.exe');
+  const manifest = await readFile(new URL('./fixtures/releases/v0.1.34/release-manifest.json', import.meta.url));
+  const prior = await readFile(new URL('./fixtures/releases/v0.1.32/release-manifest.json', import.meta.url));
+  assert.equal(validateWindowsFinalUpgradePredecessorManifest(manifest, predecessor034), predecessor034);
+  assert.throws(() => validateWindowsFinalUpgradePredecessorManifest(prior, predecessor034), /PREDECESSOR_MANIFEST_INVALID/u);
+  assert.throws(() => validateWindowsFinalUpgradePredecessorManifest(manifest.subarray(0, -1), predecessor034), /PREDECESSOR_MANIFEST_INVALID/u);
+  for (const override of [{ sourceRevision: newRevision }, { installerSha256: 'f'.repeat(64) },
+    { installerBytes: 1 }, { extra: true }]) {
+    assert.throws(() => validateWindowsFinalUpgradePredecessor({ ...predecessor034, ...override }), /PREDECESSOR_INTAKE_INVALID/u);
+  }
+  assert.throws(() => validateWindowsFinalUpgradePair(predecessor033, successor), /PAIR_INVALID/u);
+  assert.throws(() => validateWindowsFinalUpgradePair(predecessor034, { version: '0.1.34', buildNumber: '2026122101' }), /PAIR_INVALID/u);
+  for (const buildNumber of ['2026122701', '2026122802', 2026122801]) {
+    assert.throws(() => validateWindowsFinalUpgradePair(predecessor034, { ...successor, buildNumber }), /SUCCESSOR_INTAKE_INVALID/u);
+  }
+});
+
 test('one profile spans old rendered state, exact replacement and two new runtime launches', async () => {
   const f = fixture(); const receipt = await runWindowsFinalUpgradeContinuity(f.input, f.deps);
   assert.deepEqual(f.calls, ['verify:old', 'launch:seed', 'absence', 'optout', 'verify:old', 'snapshot',
@@ -305,6 +354,8 @@ test('authenticated release pairs select historical and current timing contracts
     [predecessor031, '0.1.32', '2026121101', performanceContracts.current, performanceContracts.current],
     [predecessor032, '0.1.33', '2026122001', performanceContracts.current, performanceContracts.current],
     [predecessor033, '0.1.34', '2026122101', performanceContracts.current, performanceContracts.current],
+    [predecessor034, '0.1.35', '2026122701', performanceContracts.current, performanceContracts.current],
+    [predecessor034, '0.1.36', '2026122801', performanceContracts.current, performanceContracts.current],
   ]) {
     const f = fixture({}, { selectedPredecessor, version, buildNumber });
     await runWindowsFinalUpgradeContinuity(f.input, f.deps);

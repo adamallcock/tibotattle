@@ -750,7 +750,7 @@ function publicArchiveIndexProgress(value) {
     : null;
 }
 
-// Unified ingestion reports an internal diagnostics object after each source.
+// Unified ingestion reports internal diagnostics as sources are completed.
 // Project only bounded counts into refresh status: paths, source bytes,
 // quarantine details, and parser counters remain inside the companion.
 function publicUnifiedIndexProgress(value) {
@@ -767,7 +767,7 @@ function publicUnifiedIndexProgress(value) {
   if (value.kind === UNIFIED_INDEX_PROGRESS_KIND) {
     if (!hasExactKeys(value, publicKeys)
         || value.status !== "scanning"
-        || value.phase !== "rollout_index"
+        || !["rollout_discovery", "rollout_index"].includes(value.phase)
         || ![
           value.filesDiscovered,
           value.filesSelected,
@@ -775,11 +775,15 @@ function publicUnifiedIndexProgress(value) {
           value.recordsWritten,
         ].every((count) => Number.isSafeInteger(count) && count >= 0)
         || value.filesSelected > value.filesDiscovered
-        || value.filesProcessed > value.filesSelected) return null;
+        || value.filesProcessed > value.filesSelected
+        || (value.phase === "rollout_discovery"
+          && (value.filesSelected !== value.filesDiscovered || value.recordsWritten !== 0))) {
+      return null;
+    }
     return {
       kind: UNIFIED_INDEX_PROGRESS_KIND,
       status: "scanning",
-      phase: "rollout_index",
+      phase: value.phase,
       filesDiscovered: value.filesDiscovered,
       filesSelected: value.filesSelected,
       filesProcessed: value.filesProcessed,
@@ -793,7 +797,9 @@ function publicUnifiedIndexProgress(value) {
     "insertedUsageEvents",
   ].some((key) => Object.hasOwn(value, key))) return null;
   const filesDiscovered = safeCount(value.sources);
-  const filesProcessed = safeCount(value.sourcesScanned);
+  // Checkpoint reuse and unchanged sources also count as completed. Older
+  // rebuild reporters provide only sourcesScanned.
+  const filesProcessed = safeCount(value.sourcesProcessed ?? value.sourcesScanned);
   if (filesProcessed > filesDiscovered) return null;
   return {
     kind: UNIFIED_INDEX_PROGRESS_KIND,
@@ -821,6 +827,14 @@ function publicRefreshProgress(value) {
 function terminalRefreshProgress(value) {
   return [ARCHIVE_INDEX_PROGRESS_KIND, ACCOUNTING_PROGRESS_KIND]
     .includes(value?.kind) ? null : value;
+}
+
+function settledRefreshProgress(previous, indexing) {
+  // The collector's quick result predates unified ingestion. Never replace
+  // measured deep-index progress with that earlier headline on interruption.
+  return previous?.kind === UNIFIED_INDEX_PROGRESS_KIND
+    ? previous
+    : publicIndexingResult(indexing) ?? terminalRefreshProgress(previous);
 }
 
 function mergeCollectorPasses(early, continued, now = Date.now()) {
@@ -1234,9 +1248,13 @@ export function createLocalCollectorRefreshRunner({
       // starts, even before discovery has produced its first measured count.
       if (publishUnifiedIndexProgress !== null) {
         await publishUnifiedIndexProgress({
-          sources: 0,
-          sourcesScanned: 0,
-          usageEvents: 0,
+          kind: UNIFIED_INDEX_PROGRESS_KIND,
+          status: "scanning",
+          phase: "rollout_discovery",
+          filesDiscovered: 0,
+          filesSelected: 0,
+          filesProcessed: 0,
+          recordsWritten: 0,
         });
       }
       // The unified index advances by its cursors, so this ordinarily reads
@@ -2065,7 +2083,7 @@ export class LocalCompanionRefreshController {
     if (this.#inFlight !== null) return false;
     const selectedTimeoutMs = this.#timeoutMsForRun === null
       ? this.#timeoutMs
-      : this.#timeoutMsForRun();
+      : this.#timeoutMsForRun({ mode });
     if (!Number.isSafeInteger(selectedTimeoutMs)
         || selectedTimeoutMs < 1_000
         || selectedTimeoutMs > LOCAL_COMPANION_REFRESH_TIMEOUT_MAX_MS) {
@@ -2217,8 +2235,7 @@ export class LocalCompanionRefreshController {
               : publicRefreshResult(result, this.#clock()),
             progress: result === CANCEL_SETTLEMENT_EXPIRED
               ? terminalRefreshProgress(this.#state.progress)
-              : publicIndexingResult(result?.indexing)
-              ?? terminalRefreshProgress(this.#state.progress),
+              : settledRefreshProgress(this.#state.progress, result?.indexing),
             quickResultAt: this.#state.quickResultAt,
             errorCode: "refresh_cancelled",
           };
@@ -2236,8 +2253,7 @@ export class LocalCompanionRefreshController {
             finishedAt: this.#state.finishedAt
               ?? new Date(this.#clock()).toISOString(),
             result: publicRefreshResult(result, this.#clock()),
-            progress: publicIndexingResult(result?.indexing)
-              ?? terminalRefreshProgress(this.#state.progress),
+            progress: settledRefreshProgress(this.#state.progress, result?.indexing),
             quickResultAt: this.#state.quickResultAt,
             errorCode: "refresh_timed_out",
           };
@@ -2259,8 +2275,14 @@ export class LocalCompanionRefreshController {
         if (this.#cancelRequested || timedOut || controller.signal.aborted) {
           throw new Error("Refresh interrupted during snapshot reload");
         }
-        const finalProgress = publicIndexingResult(result?.indexing);
         const degradation = unifiedIndexDegradation(result);
+        const hadUnifiedProgress = this.#state.progress?.kind === UNIFIED_INDEX_PROGRESS_KIND;
+        // A terminal deep-index outcome supersedes the earlier quick
+        // collector headline. Retain the last measured phase on failure;
+        // successful work has no active scanning progress.
+        const finalProgress = hadUnifiedProgress && result?.unifiedIndex != null
+          ? degradation?.failedStep === "unified_index" ? this.#state.progress : null
+          : publicIndexingResult(result?.indexing);
         this.#state = {
           status: degradation === null ? "succeeded" : "degraded",
           refreshId: this.#state.refreshId,
@@ -2284,7 +2306,6 @@ export class LocalCompanionRefreshController {
         if (mode === "detailed" && this.#state.status === "succeeded"
             && !this.#cancelRequested && !timedOut && !controller.signal.aborted
             && publication.status === "ingested" && result?.unifiedIndex?.unchanged === false
-            && publication.generation.status === "complete"
             && unifiedGenerationAuthoritative(publication)
             && this.#onIndexPublished !== null) {
           try {

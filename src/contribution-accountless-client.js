@@ -31,6 +31,11 @@ export const ACCOUNTLESS_ENROLLMENT_CLOCK_SKEW_MILLISECONDS = 5 * 60 * 1000;
 const MAXIMUM_RESPONSE_BYTES = 16_384;
 const DEFAULT_REQUEST_TIMEOUT_MILLISECONDS = 15_000;
 const MAXIMUM_REQUEST_TIMEOUT_MILLISECONDS = 60_000;
+const V12_ACTIVATION_TIMEOUT_MILLISECONDS = 105_000;
+// Allow two foreground admission waits without taking time from the activation
+// proof. Explicit caller deadlines still cap the entire pass, waits included.
+const V12_PASS_DURATION_MILLISECONDS = 150_000 + 2 * 60_000;
+const MAXIMUM_ACTIVATION_TIMEOUT_MILLISECONDS = 300_000;
 const DEVICE_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const SECRET_HASH_PATTERN = /^[0-9a-f]{64}$/u;
@@ -830,16 +835,32 @@ export function renewAccountlessContributionOwnership(options = {}) {
 async function negotiateAccountlessV12({ origin, backend, stateFile,
   withDeviceSecret, fetchImpl, signal, requestTimeoutMilliseconds, now,
   setTimeoutImpl, clearTimeoutImpl }) {
-  return withDeviceSecret({ backend, ...(stateFile === undefined ? {} : { stateFile }),
+  // Only a missing capability endpoint or an explicitly unaccepted lifecycle
+  // establishes that the older format may be used. Outages and failed grants
+  // retain their retry deadlines and cannot authorize a downgrade.
+  const result = await withDeviceSecret({ backend, ...(stateFile === undefined ? {} : { stateFile }),
     expectedOrigin: origin,
     operation: async (secret, device) => {
+      let capabilityStatus = null;
+      const capabilityFetch = async (...args) => {
+        const response = await fetchImpl(...args);
+        capabilityStatus = response instanceof Response && !response.redirected ? response.status : null;
+        return response;
+      };
       try {
         const deviceAuthorization = `Device um_device_${device.deviceId}.${secret.toString("base64url")}`;
-        const capability = await readTelemetryV12Capabilities({ serverBaseUrl: origin,
-          deviceAuthorization, fetchImpl, signal, clock: now,
-          requestTimeoutMs: requestTimeoutMilliseconds });
-        if (capability.authorityKind !== "accountless" || capability.successor.lifecycle !== "accepted") return false;
-        if (capability.successor.authorizationCurrent) return true;
+        let capability;
+        try {
+          capability = await readTelemetryV12Capabilities({ serverBaseUrl: origin,
+            deviceAuthorization, fetchImpl: capabilityFetch, signal, clock: now,
+            requestTimeoutMs: requestTimeoutMilliseconds });
+        } catch (error) {
+          if (capabilityStatus === 404) return { successor: false };
+          throw error;
+        }
+        if (capability.authorityKind !== "accountless") fail("ownership_rejected");
+        if (capability.successor.lifecycle !== "accepted") return { successor: false };
+        if (capability.successor.authorizationCurrent) return { successor: true };
         const receipt = await requestJsonWithDeadline({ fetchImpl,
           url: `${origin}/api/v1/accountless/telemetry-v1.2-authorization`,
           options: { method: "POST", cache: "no-store",
@@ -848,12 +869,34 @@ async function negotiateAccountlessV12({ origin, backend, stateFile,
           signal, requestTimeoutMilliseconds, setTimeoutImpl, clearTimeoutImpl,
           responseOptions: { rejectionCode: "ownership_rejected", ownership: true, now },
         });
-        return receipt !== null && typeof receipt === "object" && !Array.isArray(receipt)
-          && Object.keys(receipt).length === 4
-          && Object.entries(ACCOUNTLESS_V12_RUN_AUTHORIZATION).every(([key, value]) => receipt[key] === value);
-      } catch { return false; }
+        if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)
+            || Object.keys(receipt).length !== 4
+            || !Object.entries(ACCOUNTLESS_V12_RUN_AUTHORIZATION).every(([key, value]) => receipt[key] === value)) {
+          fail("response_invalid");
+        }
+        return { successor: true };
+      } catch (error) {
+        // The secret lease may normalize callback exceptions. Return only a
+        // bounded failure through the lease and throw it after release.
+        if (error instanceof ContributionAccountlessClientError) return { error };
+        const code = error?.failureCode;
+        if (code === "service_unavailable") {
+          return { error: new ContributionAccountlessClientError("service_unavailable", {
+            retryable: true, retryAfterMilliseconds: error.retryAfterMilliseconds ?? null,
+          }) };
+        }
+        if (code === "device_unavailable") {
+          return { error: new ContributionAccountlessClientError("device_unavailable") };
+        }
+        if (code === "response_invalid") {
+          return { error: new ContributionAccountlessClientError("response_invalid") };
+        }
+        return { error: new ContributionAccountlessClientError("ownership_rejected") };
+      }
     },
   });
+  if (result.error) throw result.error;
+  return result.successor;
 }
 
 function configuredAccountlessSync(options) {
@@ -880,6 +923,7 @@ function configuredAccountlessSync(options) {
     runIncrementalSync = runIncrementalContributionSyncOnce,
     signal = undefined,
     requestTimeoutMilliseconds = DEFAULT_REQUEST_TIMEOUT_MILLISECONDS,
+    activationTimeoutMilliseconds = undefined,
     maximumChunks = 500,
     maximumDurationMilliseconds = 60_000,
     now = Date.now,
@@ -904,6 +948,9 @@ function configuredAccountlessSync(options) {
       || !Number.isSafeInteger(requestTimeoutMilliseconds)
       || requestTimeoutMilliseconds < 1_000
       || requestTimeoutMilliseconds > MAXIMUM_REQUEST_TIMEOUT_MILLISECONDS
+      || (activationTimeoutMilliseconds !== undefined
+        && (!Number.isSafeInteger(activationTimeoutMilliseconds) || activationTimeoutMilliseconds < 1_000
+          || activationTimeoutMilliseconds > MAXIMUM_ACTIVATION_TIMEOUT_MILLISECONDS))
       || !Number.isSafeInteger(maximumChunks) || maximumChunks < 1 || maximumChunks > 2_000
       || !Number.isSafeInteger(maximumDurationMilliseconds)
       || maximumDurationMilliseconds < 1 || maximumDurationMilliseconds > 300_000
@@ -931,6 +978,7 @@ function configuredAccountlessSync(options) {
     runIncrementalSync,
     signal,
     requestTimeoutMilliseconds,
+    activationTimeoutMilliseconds,
     maximumChunks,
     maximumDurationMilliseconds,
     now,
@@ -1009,6 +1057,7 @@ export async function runAccountlessContributionSyncOnce(options = {}) {
     runIncrementalSync,
     signal,
     requestTimeoutMilliseconds,
+    activationTimeoutMilliseconds,
     maximumChunks,
     maximumDurationMilliseconds,
     now,
@@ -1107,7 +1156,10 @@ export async function runAccountlessContributionSyncOnce(options = {}) {
       withDeviceSecret,
       maximumChunks,
       requestTimeoutMilliseconds,
-      maximumDurationMilliseconds,
+      maximumDurationMilliseconds: successor && options.maximumDurationMilliseconds === undefined
+        ? V12_PASS_DURATION_MILLISECONDS : maximumDurationMilliseconds,
+      ...(successor && (activationTimeoutMilliseconds !== undefined || options.requestTimeoutMilliseconds === undefined)
+        ? { activationTimeoutMilliseconds: activationTimeoutMilliseconds ?? V12_ACTIVATION_TIMEOUT_MILLISECONDS } : {}),
       now,
       readAccountMarkers,
       loadExistingAccountObservationSecret,

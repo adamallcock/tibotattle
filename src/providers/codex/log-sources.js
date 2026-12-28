@@ -607,8 +607,12 @@ export function createCodexLogSources({ filesystem, lineReader }) {
     signal = null,
     discoveryLimits = null,
     selectedRolloutNames = undefined,
+    onDiscoveryProgress = null,
   }) {
     if (!validAbortSignal(signal)) throw new TypeError("signal must be an AbortSignal or null");
+    if (onDiscoveryProgress !== null && typeof onDiscoveryProgress !== "function") {
+      throw new TypeError("onDiscoveryProgress must be a function or null");
+    }
     throwIfAborted(signal);
     if (selectedRolloutNames === undefined) {
       selectedRolloutNames = await filesystem.readSelectedRolloutNames(codexHome);
@@ -642,6 +646,31 @@ export function createCodexLogSources({ filesystem, lineReader }) {
       ...archived.map((info) => [rolloutKey(info.path), { ...info, location: "archive" }]),
       ...active.map((info) => [rolloutKey(info.path), { ...info, location: "active" }]),
     ];
+    // Report only counts of inspected physical representations. Global
+    // lineage and quarantine checks still run after every inspection.
+    let inspected = 0;
+    let reported = -1;
+    let reportedAt = performance.now();
+    let progressChain = Promise.resolve();
+    async function reportDiscoveryProgress(force = false) {
+      if (onDiscoveryProgress === null) return;
+      if (!force && inspected - reported < 128
+          && performance.now() - reportedAt < 1_000) return;
+      if (reported === inspected) return;
+      throwIfAborted(signal);
+      reported = inspected;
+      reportedAt = performance.now();
+      const progress = Object.freeze({
+        filesDiscovered: representations.length,
+        filesProcessed: inspected,
+      });
+      // At most the existing bounded inspection workers may wait here. Keep
+      // callback order stable even when multiple inspections finish together.
+      progressChain = progressChain.then(() => onDiscoveryProgress(progress));
+      await progressChain;
+      throwIfAborted(signal);
+    }
+    await reportDiscoveryProgress(true);
     // Retain existing plain-file parallelism, but permit at most two native
     // decoder windows while discovering cold histories.
     const decoderWaiters = [];
@@ -707,7 +736,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
           signal,
           prefix: inspection?.prefix ?? null,
         });
-      return {
+      const result = {
         ...info,
         ...(inspection === null ? {} : {
           physicalSize: info.size,
@@ -727,7 +756,11 @@ export function createCodexLogSources({ filesystem, lineReader }) {
             === sourceName(info.path),
         lineage,
       };
+      inspected += 1;
+      await reportDiscoveryProgress();
+      return result;
     });
+    await reportDiscoveryProgress(true);
     throwIfAborted(signal);
 
     // Validate the physical and logical graphs before selecting a time

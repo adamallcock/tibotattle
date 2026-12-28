@@ -46,6 +46,16 @@ test("Electron exposes a fixed credential recovery transport state", async () =>
   coordinator.dispose();
 });
 
+test("Electron keeps a historical hold visible while respecting the sharing choice", async () => {
+  const coordinator = createDesktopSharingCoordinator({ ...OPTIONS, backend: memoryBackend(),
+    now: () => new Date(START) });
+  await coordinator.initialize();
+  coordinator.updateTransport({ state: "history_hold", lastAcceptedAt: null, nextAttemptAt: null });
+  assert.equal((await coordinator.inspect()).transportStatus, "history_hold");
+  assert.equal((await coordinator.setEnabled(false)).transportStatus, "off");
+  coordinator.dispose();
+});
+
 test("three actual notice receipts survive restart and activate only after the final grace period", async () => {
   const backend = memoryBackend();
   let clock = START;

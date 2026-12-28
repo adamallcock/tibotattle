@@ -8,7 +8,7 @@ version labels; it does not imply API stability before 1.0.
 
 - A release heading links to its checked-in notes. The date is the UTC calendar
   date on which the public GitHub Release was published, except the explicitly
-  marked, unpublished 0.1.25 and 0.1.27 tagged candidates, whose dates
+  marked, unpublished 0.1.25, 0.1.27 and 0.1.35 tagged candidates, whose dates
   are their source freezes.
 - Every released entry links to the public GitHub Release, its exact source
   revision, and the comparison with the preceding release source. Stable tags
@@ -36,6 +36,38 @@ Tool-assisted co-authorship is recorded in Git commit trailers; the maintainer
 remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
+
+## [0.1.36](./release-notes/0.1.36.md) - 2026-12-28
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.36) ·
+[changes since the 0.1.35 candidate](https://github.com/adamallcock/tibotattle/compare/v0.1.35...v0.1.36) ·
+[changes since the 0.1.34 public release](https://github.com/adamallcock/tibotattle/compare/v0.1.34...v0.1.36)
+
+- Recover first-turn Standard, Fast and Ultrafast measurements when Codex
+  records developer tools before the thread settings.
+- Let a large detailed refresh show file discovery progress and resume
+  verified work after an interruption.
+- Sync verified newer days while disputed history waits for review. Respect
+  the service's retry window and verify what it accepted after a dropped
+  connection. Community and Settings show when earlier activity is on hold.
+
+## [0.1.35](./release-notes/0.1.35.md) - 2026-12-28
+
+**Status:** Tagged candidate only. No public GitHub Release or stable update
+was published. Staging exposed a retry loop at the device request limit.
+0.1.36 carries these changes forward and fixes that loop.
+
+**Provenance:** [GitHub release location (unpublished)](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.35) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.35) ·
+[changes since 0.1.34](https://github.com/adamallcock/tibotattle/compare/v0.1.34...v0.1.35)
+
+- Give detailed refreshes of large local histories time to finish, show
+  discovery progress and resume verified work after an interruption.
+- With sharing enabled and a compatible service, sync verified newer days
+  while earlier changes wait for review. Community and Settings show when
+  earlier activity is on hold. After a connection drops, TiboTattle checks
+  what the service accepted before reporting a completed sync.
 
 ## [0.1.34](./release-notes/0.1.34.md) - 2026-12-23
 

@@ -1861,3 +1861,89 @@ test("the R1 server's v0.5 admin preview projects under its exact contract with 
     assert.deepEqual(projected.models.days.find(entry => entry.day === day.day).values, day.models, `${day.day} models`);
   }
 });
+
+
+test("origin bound catalogs survive independent browser releases and retain historical coverage", () => {
+  const preview = createAdminPro20PromaxAllowancePreviewPayload();
+  const version = "reviewed-model-catalog-2027-01-04.1";
+  const original = structuredClone(preview.models.modelConfig);
+  const replacement = { modelId: "gpt-synthetic-next", label: "GPT Synthetic Next",
+    allowanceTrack: "primary", pricingStatus: "published" };
+  // A new signed roster can have the same length as the browser's compiled
+  // roster. Coverage comes from the bound version, never from its length.
+  preview.models.modelConfig = [...original.slice(0, -1), replacement];
+  const oldId = SEPTEMBER29_ADMIN_MODEL_CONFIG.find(model => model.allowanceTrack === "primary").modelId;
+  const historicalVersion = "reviewed-model-catalog-synthetic-history";
+  preview.catalogBinding = { schemaVersion: "admin-allowance-catalog-binding-v0.1",
+    catalogVersion: version, models: structuredClone(preview.models.modelConfig), historicalCatalogs: [
+      { catalogVersion: SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION, models: structuredClone(SEPTEMBER29_ADMIN_MODEL_CONFIG) },
+      { catalogVersion: historicalVersion, models: structuredClone(original.slice(0, 3)) },
+    ] };
+  preview.models.days[0].catalogVersion = SEPTEMBER29_ADMIN_MODEL_HISTORY_CATALOG_VERSION;
+  preview.models.days[0].values = [[oldId, 123, 1]];
+  preview.models.days[1].catalogVersion = historicalVersion;
+  preview.models.days[1].values = [];
+  preview.models.days[2].catalogVersion = version;
+  preview.models.days[2].values = [[replacement.modelId, 789, 1]];
+  for (const day of preview.models.days.slice(3)) day.catalogVersion = version;
+  const result = projectAdminAllowancePreview(preview);
+  assert.deepEqual(result.models.modelConfig, preview.models.modelConfig);
+  assert.deepEqual(result.models.days[2].byModel[replacement.modelId], { capacityUsd: 789, participantCount: 1 });
+  assert.equal(result.models.days[0].byModel[replacement.modelId]?.participantCount ?? null, null);
+  assert.deepEqual(result.models.days[0].byModel[oldId], { capacityUsd: 123, participantCount: 1 });
+  assert.equal(result.models.days[1].catalogVersion, historicalVersion);
+  const appended = structuredClone(preview);
+  appended.models.modelConfig.push({ ...replacement, modelId: "gpt-synthetic-extra", label: "GPT Synthetic Extra" });
+  appended.catalogBinding.models = structuredClone(appended.models.modelConfig);
+  assert.equal(projectAdminAllowancePreview(appended).models.modelConfig.at(-1).modelId, "gpt-synthetic-extra");
+  for (const mutate of [
+    p => { delete p.catalogBinding; },
+    p => { p.catalogBinding.schemaVersion = "unknown"; },
+    p => { p.catalogBinding.catalogVersion = ""; },
+    p => { p.catalogBinding.extra = true; },
+    p => { p.catalogBinding.models[0].label = "mismatch"; },
+    p => { p.catalogBinding.models[0].modelId = p.catalogBinding.models[1].modelId; p.models.modelConfig[0].modelId = p.catalogBinding.models[0].modelId; },
+    p => { p.catalogBinding.models[0].allowanceTrack = "unknown"; p.models.modelConfig[0].allowanceTrack = "unknown"; },
+    p => { p.catalogBinding.models[0].pricingStatus = "unknown"; p.models.modelConfig[0].pricingStatus = "unknown"; },
+    p => { p.catalogBinding.models[0].label = "bad\nlabel"; p.models.modelConfig[0].label = "bad\nlabel"; },
+    p => { p.catalogBinding.historicalCatalogs.push(structuredClone(p.catalogBinding.historicalCatalogs[0])); },
+    p => { p.catalogBinding.historicalCatalogs[0].models[0].modelId = "unknown-model"; },
+    p => { p.catalogBinding.historicalCatalogs.push({ catalogVersion: "unused", models: p.catalogBinding.models }); },
+    p => { p.models.days[2].catalogVersion = "unverified-version"; },
+    p => { p.models.days[2].values[0][0] = "gpt-unverified"; },
+    p => { p.models.days[2].values.push([replacement.modelId, 1, 1]); },
+    p => { p.models.days[2].values[0][2] = p.models.days[2].fittedParticipantCount + 1; },
+    p => { p.models.days[2].extra = true; },
+    p => { p.schemaVersion = "admin-community-allowance-preview-v0.4"; },
+  ]) {
+    const invalid = structuredClone(preview); mutate(invalid);
+    assert.throws(() => projectAdminAllowancePreview(invalid), { code: "ADMIN_ALLOWANCE_PREVIEW_INVALID" }, mutate.toString());
+  }
+});
+
+test("v5 reconstruction validates independent v1.2 freshness evidence and unavailable bounds", async () => {
+  const body = await fixture("admin-reconstruction-full-refresh-valid.json");
+  body.schemaVersion = 5;
+  body.v12Freshness = { state: "available", latestHeadUpdatedAt: "2026-10-11T07:10:00.000Z",
+    latestActivationRecordedAt: "2026-10-11T07:11:00.000Z", latestActivatedThroughDay: "2026-10-10" };
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+  for (const edit of [
+    b => { b.v12Freshness.extra = "private"; },
+    b => { b.v12Freshness.state = "unknown"; },
+    b => { b.v12Freshness.latestHeadUpdatedAt = "yesterday"; },
+    b => { b.v12Freshness.latestActivatedThroughDay = "2026-02-30"; },
+    b => { b.v12Freshness.latestActivationRecordedAt = null; },
+    b => { b.v12Freshness.latestHeadUpdatedAt = null; },
+    b => { b.pipeline.ingestion.v12Heads = null; },
+    b => { b.schemaVersion = 4; },
+  ]) {
+    const candidate = structuredClone(body); edit(candidate);
+    assert.throws(() => projectAdminReconstructionProgress(candidate));
+  }
+  body.pipeline.ingestion.v12Heads = null;
+  body.v12Freshness = { state: "unavailable", latestHeadUpdatedAt: null, latestActivationRecordedAt: null, latestActivatedThroughDay: null };
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+  body.pipeline.ingestion.v12Heads = 0;
+  body.v12Freshness.state = "available";
+  assert.deepEqual(projectAdminReconstructionProgress(body), body);
+});

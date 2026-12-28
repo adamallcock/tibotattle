@@ -2,7 +2,7 @@
 // on Electron renderer IPC, an HTTP route, or a discoverable socket.
 const SCHEMA = "accountless-process-v1";
 const OPERATIONS = new Set(["preference", "read", "create", "delete", "status"]);
-const STATES = new Set(["off", "unavailable", "uploading", "pending", "up_to_date", "retry_wait", "paused", "recovery_required"]);
+const STATES = new Set(["off", "unavailable", "uploading", "pending", "up_to_date", "retry_wait", "history_hold", "paused", "recovery_required"]);
 const SECRET = /^[A-Za-z0-9_-]{43}$/u;
 const RETRYABLE_CREDENTIAL_UNAVAILABLE = "retryable_credential_unavailable";
 const CREDENTIAL_RECOVERY_REQUIRED = "credential_recovery_required";
