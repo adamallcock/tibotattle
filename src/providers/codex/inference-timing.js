@@ -112,6 +112,7 @@ function normalizeSavedContextHistory(value, isRecognizedModel) {
       invalid: entry.invalid,
       ...mode,
     };
+    if (Object.hasOwn(entry, 'threadConflict')) entries[key].threadConflict = entry.threadConflict !== false;
   }
   if (Object.keys(entries).length > MAX_CONTEXT_HISTORY) {
     return { entries: {}, invalid: true };
@@ -251,15 +252,17 @@ export function createParser(key, saved, onTurn, {
     }
   }
   if (s.tier.timeline.length === 0) {
-    // An observed mode on an active turn requires its declaration timeline.
-    // Keep fresh and explicitly unobserved turns as unknown without turning
-    // an empty, valid initial state into a global failure.
-    for (const turn of Object.values(s.turns)) {
-      if (!turn || typeof turn !== 'object') continue;
-      if ((turn.mode !== 'unknown' || turn.modeMixed
-          || turn.modeSource !== 'unobserved') && !turn.modeInvalid) {
-        turn.modeInvalid = true;
-      }
+    // A turn-level declaration at task start can precede all thread settings.
+    // Only its own matching, retained context can prove that mode on restart.
+    for (const [turnId, turn] of Object.entries(s.turns)) {
+      if (!turn || typeof turn !== 'object' || turn.modeInvalid) continue;
+      if (!turn.modeMixed && turn.mode === 'unknown' && turn.modeSource === 'unobserved') continue;
+      const context = s.contextHistory[turnId];
+      const provenAtStart = !turn.modeMixed && turn.modeInitializedAt === null
+        && turn.modeSource === 'turn_context_service_tier' && !s.contextHistoryInvalid
+        && context?.modeOverride && !context.invalid && !context.threadConflict && !context.modeInvalid
+        && context.at === turn.start && context.mode === turn.mode && context.modeSource === turn.modeSource;
+      if (!provenAtStart) turn.modeInvalid = true;
     }
   }
   if (s.contextHistoryInvalid) {
@@ -337,6 +340,7 @@ export function createParser(key, saved, onTurn, {
     const model = recognizedModelId(payload.model);
     const effort = knownEffort(model, payload.effort) ? payload.effort : null;
     const previous = turnId ? s.contextHistory[turnId] : null;
+    const conflictingThread = !matchesThread(payload.thread_id) || previous?.threadConflict === true;
     const modeEvidence = hasServiceTier
       ? contextModeFromRawTier(payload.service_tier)
       : previous ? {
@@ -345,6 +349,9 @@ export function createParser(key, saved, onTurn, {
         modeSource: previous.modeSource ?? 'unobserved',
         modeInvalid: previous.modeInvalid === true,
       } : defaultContextMode();
+    // A context may arrive before task_started. Keep the conflict separate
+    // from the model, effort and declared tier used for equal-time comparisons.
+    if (conflictingThread) modeEvidence.threadConflict = true;
     const globalRegressed = s.modelAt !== null && (!integer(at) || at < s.modelAt);
     const regressed = previous && (!integer(at) || at < previous.at);
     const equalConflict = previous && integer(at) && at === previous.at
@@ -382,7 +389,6 @@ export function createParser(key, saved, onTurn, {
     s.effort = effort;
     s.modelAt = at;
     const turn = turnId ? s.turns[turnId] : null;
-    const conflictingThread = !matchesThread(payload.thread_id);
     if (turn) {
       if (conflictingThread) turn.modeInvalid = true;
       if ((turn.responses || turn.first !== null || turn.legacy.observed || turn.legacy.first !== null || turn.legacy.end !== null)
@@ -726,7 +732,7 @@ export function createParser(key, saved, onTurn, {
       s.turns[tid] = { start: at, model: startModel, effort: startEffort, mixed: false,
         modelObserved: modelKnownAtStart, stableModel: modelKnownAtStart ? startModel : null, modelStable: true,
         mode: mode.mode, modeSource: mode.source, modeMixed: false,
-        modeInvalid: mode.invalid || !matchesThread(p.thread_id),
+        modeInvalid: mode.invalid || !matchesThread(p.thread_id) || context?.threadConflict === true,
         modeOutputSeen: false, modeInitializedAt: null,
         boundaryInvalid: false, turnDurationProof: true,
         attributionInvalid: !modelKnownAtStart && (s.contextHistoryInvalid || context?.invalid === true),

@@ -130,9 +130,13 @@ allowlisted model and speed-mode metadata, token counters, and response/turn bou
 reconstruct timing; raw content and raw IDs are never persisted or returned.
 Compressed-only histories and missing timing remain unavailable.
 
-Speed classification uses recorded declarations, never current preferences to
-fill historical gaps. An initial same-thread settings declaration may follow
-`task_started` while the only active turn is still waiting for its first output.
+Speed classification uses recorded declarations. Current preferences cannot
+fill historical gaps. A per-turn tier recorded at the task boundary takes
+precedence. It survives a restart before the first thread settings when the
+saved context still matches the turn and its start time.
+
+An initial same-thread settings declaration may follow `task_started` while
+the only active turn is still waiting for its first output.
 The declaration must identify the thread and any supplied turn ID must match.
 An earlier tier, an explicit clear or output before the declaration prevents
 initialization. The recorded first token must be at or after the declaration.
@@ -145,10 +149,12 @@ initialization. The recorded first token must be at or after the declaration.
   Both the cumulative and last output and reasoning counts must match that
   receipt. Quota-only snapshots cannot erase evidence of earlier usage.
 
-Conflicting IDs, concurrent turns, unreadable or oversized records, ambiguous
-output, missing first-token evidence and real mode changes leave the affected
-turn unknown or mixed. Independent timing measurements and later clean turns
-remain usable. Timing parser v24 replays available sources without changing
+For this late declaration, conflicting IDs, concurrent turns, unreadable or
+oversized records, ambiguous output, missing first-token evidence and real mode
+changes leave the affected turn unknown or mixed. Independent timing
+measurements and later clean turns remain usable.
+
+Timing parser v24 replays available sources without changing
 stable turn identities or timing values. Unavailable sources retain their
 previous measurements with incomplete parser provenance. The same classification
 determines speed groups in eligible daily performance reports. Their UTC

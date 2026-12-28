@@ -408,6 +408,47 @@ test('a conflicting context thread invalidates speed without inventing a model c
   assert.deepEqual(parse(rows.slice(5), saved, 5).result, [rowFor(rows)]);
 });
 
+test('context before tool setup preserves only same-thread speed evidence across restarts', () => {
+  for (const [thread, tier, mode, source] of [
+    ['other', undefined, 'unknown', 'unobserved'],
+    ['other', 'priority', 'unknown', 'unobserved'],
+    ['synthetic-session', undefined, 'fast', 'rollout_thread_settings'],
+    ['synthetic-session', 'priority', 'fast', 'turn_context_service_tier'],
+  ]) {
+    const rows = firstToolTurn();
+    const [boundary] = rows.splice(3, 1);
+    boundary.timestamp = rows[1].timestamp;
+    boundary.payload.thread_id = thread;
+    if (tier) boundary.payload.service_tier = tier;
+    rows.splice(1, 0, boundary);
+    const expected = { ...rowFor(firstToolTurn()), speed_mode: mode, speed_mode_source: source };
+    assert.deepEqual(rowFor(rows), expected);
+    for (let split = 1; split < rows.length; split++) {
+      const saved = JSON.parse(JSON.stringify(parse(rows.slice(0, split)).parser.state()));
+      assert.deepEqual(parse(rows.slice(split), saved, split).result, [expected],
+        `${thread} ${tier} checkpoint ${split}`);
+    }
+  }
+});
+
+test('a saved context tier requires matching task-boundary proof without a settings timeline', () => {
+  const rows = firstToolTurn();
+  rows[3].timestamp = rows[1].timestamp;
+  rows[3].payload.service_tier = 'priority';
+  const prefix = parse(rows.slice(0, 4));
+  for (const corrupt of [
+    entry => { entry.at--; },
+    entry => { entry.mode = 'standard'; },
+    entry => { entry.modeOverride = false; },
+  ]) {
+    const saved = structuredClone(prefix.parser.state());
+    corrupt(Object.values(saved.contextHistory)[0]);
+    const [row] = parse(rows.slice(4), saved, 4).result;
+    assert.equal(row.speed_mode, 'unknown');
+    assert.equal(row.sample_tokens, 150);
+  }
+});
+
 test('a quota-only snapshot cannot make a counter reset look like the first receipt', () => {
   for (const [label, earlier, mode] of [
     ['no earlier usage', [], 'fast'],
