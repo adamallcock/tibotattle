@@ -359,6 +359,7 @@ export async function ingestLocalUnifiedIndexOffMain(options = {}) {
       ...ingestOptions,
       signal,
       onProgress,
+      onDiscoveryProgress: onProgress,
     });
   }
   if (ingestOptions.coldRebuildIfMissing === undefined) {

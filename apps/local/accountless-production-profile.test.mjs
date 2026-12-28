@@ -40,7 +40,7 @@ function privateChannel({ readPreference, backend }) {
 
 async function until(predicate, timeoutMilliseconds = 3_000) {
   const deadline = Date.now() + timeoutMilliseconds;
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() >= deadline) throw new Error("Timed out waiting for accountless companion");
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -239,6 +239,12 @@ test("production-v1 companion retains account-observation ports while closing le
         }
         observed.push({ phase, markerCount: markers.length, rootLoaded: Buffer.isBuffer(observedRoot) });
         observedRoot?.fill(0);
+        if (phase === "hold") return {
+          status: "partial", daysTotal: 5, daysSynced: 2, daysPending: 3, chunksUploaded: 0,
+          acknowledgedThroughDay: null, domainGenerationId: "11111111-1111-4111-8111-111111111111",
+          failure: { code: "history_conflict", retryable: true, deviceUnavailable: false,
+            retryAfterMilliseconds: null },
+        };
         return { status: "complete", chunksUploaded: 0 };
       },
     });
@@ -300,6 +306,18 @@ test("production-v1 companion retains account-observation ports while closing le
       assert.deepEqual(Object.keys(reference).sort(), ["recordedAt", "reference"]);
     }
     assert.equal(JSON.stringify(diagnostics).includes("synthetic-private-canary"), false);
+    phase = "hold";
+    await host.invalidate();
+    await until(() => observed.length === 4);
+    let heldDiagnostics;
+    await until(async () => {
+      heldDiagnostics = await fetch(`${base}/api/local/diagnostics/contribution`)
+        .then((response) => response.json());
+      return heldDiagnostics?.accountless?.state === "history_hold";
+    });
+    assert.equal(heldDiagnostics.journeyPhase, "accountless_active");
+    assert.equal(heldDiagnostics.accountless.lastFailureCode, "history_conflict");
+    assert.equal(heldDiagnostics.accountless.lastSuccessfulSyncAt, diagnostics.accountless.lastSuccessfulSyncAt);
     for (const path of [
       "/api/local/identity/hosted-signin-handoff",
       "/api/local/contribution/prepare",
@@ -322,7 +340,7 @@ test("production-v1 companion retains account-observation ports while closing le
     await app?.close();
     host.dispose();
   }
-  assert.equal(calls.privateReads, 3, "the installation secret stays on FD3");
+  assert.equal(calls.privateReads, 4, "the installation secret stays on FD3");
   assert.equal(calls.retirementLockAcquires, 1,
     "the closed profile retains the shared companion instance lock");
   assert.equal(calls.retirementLockReleases, 1,

@@ -164,3 +164,20 @@ Both macOS architectures use bundle version `1042` after the published
 The allocation enables candidate preparation. Signing, notarization, installed
 qualification, updater delivery and publication each require separate evidence
 for the exact candidate bytes.
+
+## 2026-12-27 amendment for the 0.1.35 candidate
+
+Reserve bundle version `1043` for both macOS architectures after the
+published 0.1.34 bundle `1042`. The independent provenance build is
+`2026122701`. Verify signatures, notarization, installed behavior and
+updater delivery against the final bytes before claiming each result.
+
+## 2026-12-28 amendment for the 0.1.36 candidate
+
+Allocate bundle version `1044` to both macOS architectures with provenance
+build `2026122801`. The published predecessor is 0.1.34 with bundle `1042`.
+The unshipped 0.1.35 source candidate retains bundle `1043`, build
+`2026122701` and its source tag. The 0.1.36 updater qualification therefore
+uses the direct 0.1.34 to 0.1.36 route. Signing, notarization, installed
+qualification, updater delivery and publication require separate evidence for
+the exact 0.1.36 bytes.

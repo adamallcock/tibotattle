@@ -1227,7 +1227,37 @@ test("new accountless client negotiates an exact successor policy before selecti
   assert.equal(calls.length, 2);
 });
 
-for (const state of ["staged", "unavailable", "malformed"]) {
+test("accountless successor preserves scoped receipts and throttle headers through its guarded transport", async () => {
+  const held = { status: "partial", daysTotal: 5, daysSynced: 2, daysPending: 3,
+    acknowledgedThroughDay: null, domainGenerationId: "11111111-1111-4111-8111-111111111111",
+    chunksUploaded: 0, failure: { code: "history_conflict", retryable: true,
+      deviceUnavailable: false, retryAfterMilliseconds: null } };
+  const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+    negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+    fetchImpl: async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("sync-capabilities-v1.2")) return jsonResponse(successorCapabilities());
+      if (path.endsWith("telemetry-v1.2-authorization")) {
+        return jsonResponse({ schemaVersion: "accountless-upload-owner-v1.2",
+          policyVersion: "accountless-telemetry-v1.2-policy-v1",
+          authorizationBasis: "accountless-policy-v1.2",
+          telemetrySchemaVersion: "telemetry-contribution-v1.2" }, 201);
+      }
+      if (path.endsWith("domain-predecessor")) return jsonResponse({}, 201, { "x-tibotattle-sync-plan": "v1" });
+      return jsonResponse({ error: { code: "ATTEMPT_LIMIT_REACHED" } }, 429, { "retry-after": "120" });
+    },
+    runIncrementalSync: async (options) => {
+      const predecessor = await options.fetchImpl(new URL("/api/v1/me/telemetry-v12/domain-predecessor", LABORATORY_ORIGIN));
+      assert.equal(predecessor.headers.get("x-tibotattle-sync-plan"), "v1");
+      const throttle = await options.fetchImpl(new URL("/api/v1/device/telemetry/v1.2/day-manifests", LABORATORY_ORIGIN));
+      assert.equal(throttle.headers.get("retry-after"), "120");
+      return held;
+    },
+  }));
+  assert.deepEqual(result, { ...held, networkActivity: true });
+});
+
+for (const state of ["staged", "unsupported"]) {
   test(`accountless successor ${state} leaves legacy contribution available`, async () => {
     const calls = [];
     const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
@@ -1236,8 +1266,7 @@ for (const state of ["staged", "unavailable", "malformed"]) {
       fetchImpl: async (url) => {
         calls.push(new URL(url).pathname);
         return state === "staged" ? jsonResponse(successorCapabilities({ lifecycle: "staged" }))
-          : state === "unavailable" ? jsonResponse({ error: { code: "NOT_FOUND" } }, 404)
-            : jsonResponse({ unexpected: true });
+          : jsonResponse({ error: { code: "NOT_FOUND" } }, 404);
       },
       runIncrementalSync: async (options) => {
         assert.equal(options.authorization.telemetrySchemaVersion, "telemetry-contribution-v1.1");
@@ -1248,6 +1277,116 @@ for (const state of ["staged", "unavailable", "malformed"]) {
     assert.deepEqual(calls, ["/api/v1/device/sync-capabilities-v1.2"]);
   });
 }
+
+test("invalid successor capability or grant cannot fall back to an older upload", async () => {
+  for (const step of ["capability", "grant"]) {
+    const calls = [];
+    const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        calls.push(path);
+        return step === "grant" && path.endsWith("sync-capabilities-v1.2")
+          ? jsonResponse(successorCapabilities()) : jsonResponse({ unexpected: true });
+      },
+      runIncrementalSync: async () => assert.fail("Invalid successor response must stop uploads"),
+    }));
+    assert.equal(result.status, "failed");
+    assert.equal(result.failure.code, "response_invalid");
+    assert.equal(result.failure.retryable, false);
+    assert.equal(calls.length, step === "grant" ? 2 : 1);
+  }
+});
+
+test("successor discovery and grant outages preserve Retry-After without a legacy upload", async () => {
+  for (const step of ["capability", "grant"]) {
+    for (const status of [408, 429, 503]) {
+      const calls = [];
+      const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+        negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+        fetchImpl: async (url) => {
+          const path = new URL(url).pathname;
+          calls.push(path);
+          if (step === "grant" && path.endsWith("sync-capabilities-v1.2")) {
+            return jsonResponse(successorCapabilities());
+          }
+          return new Response(null, { status, headers: { "Retry-After": "120" } });
+        },
+        runIncrementalSync: async () => assert.fail("A transient successor failure must stop uploads"),
+      }));
+      assert.equal(result.status, "failed");
+      assert.equal(result.failure.code, "service_unavailable");
+      assert.equal(result.failure.retryable, true);
+      assert.equal(result.failure.retryAfterMilliseconds, 120_000);
+      assert.equal(calls.length, step === "grant" ? 2 : 1);
+    }
+  }
+});
+
+test("a missing grant route, revoked device or connection failure never selects legacy", async () => {
+  for (const [step, response, code, retryable] of [
+    ["grant", () => jsonResponse({ error: { code: "NOT_FOUND" } }, 404), "ownership_rejected", false],
+    ["capability", () => jsonResponse({ error: { code: "DEVICE_AUTH_INVALID" } }, 401), "device_unavailable", false],
+    ["capability", () => { throw new Error("synthetic connection failure"); }, "service_unavailable", true],
+    ["grant", () => { throw new Error("synthetic connection failure"); }, "service_unavailable", true],
+  ]) {
+    const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        return step === "grant" && path.endsWith("sync-capabilities-v1.2")
+          ? jsonResponse(successorCapabilities()) : response();
+      },
+      runIncrementalSync: async () => assert.fail("Failed negotiation must stop uploads"),
+    }));
+    assert.equal(result.failure.code, code);
+    assert.equal(result.failure.retryable, retryable);
+  }
+});
+
+test("a social successor capability cannot authorize accountless fallback", async () => {
+  const capability = successorCapabilities({ granted: true });
+  capability.authorityKind = "social";
+  capability.successor.consentCurrent = true;
+  const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+    negotiateSuccessors: true, enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+    fetchImpl: async () => jsonResponse(capability),
+    runIncrementalSync: async () => assert.fail("A different authority must stop uploads"),
+  }));
+  assert.equal(result.failure.code, "ownership_rejected");
+  assert.equal(result.failure.retryable, false);
+});
+
+test("successor pass and activation defaults respect explicit caller limits", async () => {
+  for (const [overrides, successor, pass, activation] of [
+    [{}, true, 270_000, 105_000],
+    [{ maximumDurationMilliseconds: 30_000 }, true, 30_000, 105_000],
+    [{ requestTimeoutMilliseconds: 5_000 }, true, 270_000, undefined],
+    [{ requestTimeoutMilliseconds: 5_000, activationTimeoutMilliseconds: 9_000 }, true, 270_000, 9_000],
+    [{}, false, 60_000, undefined],
+    [{ maximumDurationMilliseconds: 20_000 }, false, 20_000, undefined],
+  ]) {
+    let selected;
+    const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      ...overrides, negotiateSuccessors: true, enroll: async () => ({}),
+      claimOwnership: async () => ownershipReceipt(),
+      fetchImpl: async () => jsonResponse(successorCapabilities({ lifecycle: successor ? "accepted" : "staged", granted: successor })),
+      runIncrementalSync: async (options) => { selected = options; return { status: "complete" }; },
+    }));
+    assert.equal(result.status, "complete");
+    assert.equal(selected.maximumDurationMilliseconds, pass);
+    assert.equal(selected.activationTimeoutMilliseconds, activation);
+    assert.equal(Object.hasOwn(selected, "activationTimeoutMilliseconds"), activation !== undefined);
+  }
+});
+
+test("invalid activation timeout overrides are rejected before any network activity", async () => {
+  for (const activationTimeoutMilliseconds of [null, 0, 999, 300_001, 1.5, "105000"]) {
+    await assert.rejects(runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      activationTimeoutMilliseconds, fetchImpl: async () => assert.fail("Invalid configuration must fail first"),
+    })), isClientError("invalid_configuration"));
+  }
+});
 
 test("opt-out between successor discovery and authorization prevents both grant and usage", async () => {
   let enabled = true;

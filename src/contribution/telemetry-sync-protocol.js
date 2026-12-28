@@ -49,6 +49,11 @@ class SyncFailure extends Error {
   }
 }
 class PassBudgetReached extends Error {}
+class DeviceAttemptLimit extends SyncFailure {
+  constructor(delay) {
+    super("admission_exhausted", { retryable: true, retryAfterMilliseconds: delay });
+  }
+}
 const stop = (code, options) => { throw new SyncFailure(code, options); };
 function invalidConfiguration() {
   const error = new TypeError("Attribution contribution configuration is invalid");
@@ -172,10 +177,10 @@ function transport(options, maxDurationMs) {
     if (left <= 0) throw new PassBudgetReached();
     return left;
   }
-  async function bounded(operation, request = false) {
+  async function bounded(operation, timeoutMs = null) {
     const left = remaining();
-    const limit = Math.max(1, Math.ceil(Math.min(left, request ? requestTimeoutMs : left)));
-    const passDeadline = !request || left <= requestTimeoutMs;
+    const limit = Math.max(1, Math.ceil(Math.min(left, timeoutMs ?? left)));
+    const passDeadline = timeoutMs === null || left <= timeoutMs;
     const controller = new AbortController();
     let timer;
     let abort;
@@ -198,7 +203,8 @@ function transport(options, maxDurationMs) {
       controller.abort();
     }
   }
-  async function request(path, { body, authorization = deviceAuthorization, maximumBytes = MAX_RESPONSE_BYTES } = {}) {
+  async function requestOnce(path, { body, authorization = deviceAuthorization, maximumBytes = MAX_RESPONSE_BYTES,
+    planHeaders = false, recognizeRekeyHold = false, allowHeadRecheck = false, timeoutMs = requestTimeoutMs } = {}) {
     return bounded(async (requestSignal) => {
       let response;
       try {
@@ -234,9 +240,53 @@ function transport(options, maxDurationMs) {
         }
         throw error;
       }
-      if (!response.ok) classifyResponse(response, value, clock, authorization === deviceAuthorization);
-      return value;
-    }, true);
+      if (!response.ok) {
+        // These four routes share the edge's device_sync bucket. The edge's
+        // explicit refusal precedes dispatch. Neither an uncertain write nor
+        // a rejected upload authorization can enter the retry path.
+        if (options.paceDeviceSync && response.status === 429 && authorization === deviceAuthorization
+            && [contract.capabilitiesPath, contract.predecessorPath, contract.dayManifestsPath,
+              contract.activationPath].includes(path) && value?.error?.code === "ATTEMPT_LIMIT_REACHED") {
+          const delay = retryAfter(response, clock());
+          if (delay > 0) throw new DeviceAttemptLimit(delay);
+        }
+        if (recognizeRekeyHold && response.status === 409
+            && value?.error?.code === "TELEMETRY_MANIFEST_CONFLICT"
+            && response.headers.get("x-tibotattle-sync-hold") === "rekey") {
+          stop("history_conflict", { retryable: true });
+        }
+        if (allowHeadRecheck && response.status === 409 && value?.error?.code === "TELEMETRY_MANIFEST_CONFLICT") {
+          const error = new SyncFailure("revision_conflict", { retryable: true });
+          error.recheckHead = true;
+          throw error;
+        }
+        classifyResponse(response, value, clock, authorization === deviceAuthorization);
+      }
+      return planHeaders ? { value, supported: response.headers.get("x-tibotattle-sync-plan") === "v1" } : value;
+    }, timeoutMs);
+  }
+  let waits = 0;
+  async function request(path, parameters = {}) {
+    try { return await requestOnce(path, parameters); }
+    catch (error) {
+      if (!(error instanceof DeviceAttemptLimit)) throw error;
+      // A fully staged pass can need six calls against a five-call window.
+      // Restarting at discovery after every refusal would repeat that prefix
+      // forever. Keep the exact, guarded request and allow one retry of it.
+      const delay = error.retryAfterMilliseconds;
+      const expires = parameters.predecessorExpiresAt ?? Infinity;
+      const requestBudget = parameters.timeoutMs ?? requestTimeoutMs;
+      if (waits >= 2 || delay > 60_000 || remaining() <= delay + requestBudget
+          || clock() + delay >= expires) throw error;
+      waits++;
+      await bounded((waitSignal) => new Promise((resolve) => {
+        if (waitSignal.aborted) return resolve();
+        const timer = setTimeout(resolve, delay);
+        waitSignal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      }));
+      if (remaining() <= requestBudget || clock() >= expires) throw error;
+      return requestOnce(path, parameters);
+    }
   }
   return { origin, request, bounded, remaining, clock, networkActivity: () => networkActivity };
 }
@@ -373,6 +423,76 @@ function predecessor(value, clock) {
   return freeze(value);
 }
 
+function renewedPredecessor(value, before, fromDay, throughDay, clock) {
+  const renewed = predecessor(value, clock);
+  if (renewed.previousGenerationId !== before.previousGenerationId
+      || renewed.legacyFingerprint !== before.legacyFingerprint
+      || renewed.fromDay < fromDay || renewed.throughDay > throughDay) {
+    stop("revision_conflict", { retryable: true });
+  }
+  return renewed;
+}
+
+// The server binds a plan to the complete staged vector. A scoped plan may
+// retain previously accepted references in place of disputed local references.
+// Its receipt must subsequently identify the exact vector we construct here.
+function syncPlan(value, { before, vector, fromDay, throughDay, daysDigest, clock }) {
+  if (!plain(value) || value.schemaVersion !== "telemetry-sync-plan-v1.2"
+      || value.daysDigest !== daysDigest) stop("response_invalid");
+  if (value.state === "full") {
+    if (!exact(value, ["schemaVersion", "state", "daysDigest", "predecessor"])) stop("response_invalid");
+    // Unlike the discovery token, this one authorizes exactly the staged
+    // vector. The server checks the registration again under the write lock.
+    const renewed = predecessor(value.predecessor, clock);
+    const fingerprint = hash(JSON.stringify(["v12-participant-full-1", before.legacyFingerprint, daysDigest]));
+    if (renewed.previousGenerationId !== before.previousGenerationId
+        || renewed.legacyFingerprint !== fingerprint || renewed.fromDay !== fromDay || renewed.throughDay !== throughDay) {
+      stop("response_invalid");
+    }
+    return { before: renewed, fromDay, throughDay, days: vector, pending: 0 };
+  }
+  if (value.state === "held") {
+    if (!exact(value, ["schemaVersion", "state", "daysDigest", "heldThroughDay"])
+        || value.heldThroughDay !== throughDay) stop("response_invalid");
+    stop("history_conflict", { retryable: true });
+  }
+  if (value.state !== "scoped"
+      || !exact(value, ["schemaVersion", "state", "daysDigest", "heldThroughDay", "predecessor", "retainedDays"])
+      || !dayValid(value.heldThroughDay) || value.heldThroughDay < fromDay || value.heldThroughDay >= throughDay
+      || !Array.isArray(value.retainedDays) || value.retainedDays.length > vector.length) stop("response_invalid");
+  const renewed = predecessor(value.predecessor, clock);
+  if (renewed.previousGenerationId !== before.previousGenerationId
+      || renewed.legacyFingerprint === before.legacyFingerprint
+      || typeof renewed.token !== "string" || typeof renewed.legacyFingerprint !== "string"
+      || (renewed.previousGenerationId === null && value.retainedDays.length !== 0)) stop("response_invalid");
+  const pending = (Date.parse(value.heldThroughDay + "T00:00:00.000Z") - Date.parse(fromDay + "T00:00:00.000Z")) / DAY_MS + 1;
+  if (!Number.isSafeInteger(pending) || pending < 1 || pending >= vector.length
+      || value.retainedDays.length > pending) stop("response_invalid");
+  const retained = [];
+  const ids = new Set();
+  const localDaysById = new Map();
+  for (const entry of vector) {
+    if (localDaysById.has(entry.manifestId)) stop("response_invalid");
+    localDaysById.set(entry.manifestId, entry);
+  }
+  for (let i = 0; i < value.retainedDays.length; i += 1) {
+    const entry = value.retainedDays[i];
+    const expected = vector[pending - value.retainedDays.length + i];
+    if (!exact(entry, ["day", "manifestId", "manifestDigest"]) || entry.day !== expected?.day
+        || typeof entry.manifestId !== "string" || typeof entry.manifestDigest !== "string"
+        || !UUID.test(entry.manifestId ?? "") || !DIGEST.test(entry.manifestDigest ?? "")
+        || ids.has(entry.manifestId)
+        || (localDaysById.has(entry.manifestId)
+          && (localDaysById.get(entry.manifestId).day !== entry.day
+            || localDaysById.get(entry.manifestId).manifestDigest !== entry.manifestDigest))) stop("response_invalid");
+    ids.add(entry.manifestId);
+    retained.push(Object.freeze({ ...entry }));
+  }
+  const selected = [...retained, ...vector.slice(pending)];
+  if (renewed.fromDay !== selected[0]?.day || renewed.throughDay !== throughDay) stop("response_invalid");
+  return { before: renewed, fromDay: renewed.fromDay, throughDay, days: selected, pending };
+}
+
 function snapshotDay(value, day) {
   try {
     if (!exact(value, ["manifest", "chunks"]) || !Array.isArray(value.chunks)
@@ -486,13 +606,15 @@ function progressContext(publication, capability, deviceAuthorization, journalBi
   return hash(contract.canonicalJson(context));
 }
 
-function progressSnapshot(value, expected, revalidateProgress) {
+function progressSnapshot(value, expected, revalidateProgress, allowHeadAdvance = false) {
   if (!exact(value, ["schemaVersion", "contextDigest", "sourceFingerprint", "validatedDays",
     "previousGenerationId", "legacyFingerprint", "fromDay", "throughDay", "days"])
       || value.schemaVersion !== PROGRESS_VERSION || value.contextDigest !== expected.contextDigest
       || !DIGEST.test(value.sourceFingerprint ?? "")
-      || value.previousGenerationId !== expected.previousGenerationId
-      || value.legacyFingerprint !== expected.legacyFingerprint
+      || !(value.previousGenerationId === null || UUID.test(value.previousGenerationId ?? ""))
+      || !DIGEST.test(value.legacyFingerprint ?? "")
+      || (!allowHeadAdvance && (value.previousGenerationId !== expected.previousGenerationId
+        || value.legacyFingerprint !== expected.legacyFingerprint))
       || value.fromDay !== expected.fromDay || !dayValid(value.throughDay)
       || value.throughDay < value.fromDay || value.throughDay > expected.throughDay
       || !Array.isArray(value.days) || value.days.length > expected.count
@@ -506,7 +628,12 @@ function progressSnapshot(value, expected, revalidateProgress) {
         || !UUID.test(entry.manifestId ?? "") || !DIGEST.test(entry.manifestDigest ?? "")) return null;
     days.push(Object.freeze({ ...entry }));
   }
+  // An acknowledged head can advance while the client loses the response.
+  // Recheck every local digest before using the staged references with a new
+  // predecessor. The server must still validate the exact vector in its plan.
   const reset = revalidateProgress || value.sourceFingerprint !== expected.sourceFingerprint
+    || value.previousGenerationId !== expected.previousGenerationId
+    || value.legacyFingerprint !== expected.legacyFingerprint
     || value.throughDay !== expected.throughDay;
   return { days, validatedDays: reset ? 0 : value.validatedDays, reset };
 }
@@ -516,12 +643,13 @@ async function runSync({
   serverBaseUrl, deviceAuthorization, consent, authorization = undefined, laboratory = undefined, rehearsal = false, production = false, days, readDay, createEnvelope,
   fetchImpl = globalThis.fetch, signal, clock = Date.now,
   maxChunks = 500, maxDurationMs = 60_000, requestTimeoutMs = 30_000,
-  maxDays = contract.maximumDomainDays,
+  activationTimeoutMs = requestTimeoutMs, maxDays = contract.maximumDomainDays,
   progressStore = null, sourcePublication = null, revalidateProgress = false,
   preparePublication = null,
 } = {}) {
   const selectedAuthorization = transportAuthorization({ consent, authorization, laboratory, rehearsal, production, serverBaseUrl });
   if (!integer(maxChunks, 2_000) || maxChunks < 1 || !integer(maxDurationMs, 300_000) || maxDurationMs < 1
+      || !integer(activationTimeoutMs, 300_000) || activationTimeoutMs < 1
       || !integer(maxDays, contract.maximumDomainDays) || maxDays < 1
       || !Array.isArray(days) || days.length > maxDays || typeof readDay !== "function" || typeof createEnvelope !== "function"
       || days.some((day, index) => !dayValid(day) || (index > 0 && day <= days[index - 1]))) invalidConfiguration();
@@ -531,13 +659,17 @@ async function runSync({
       || typeof progressStore.read !== "function" || typeof progressStore.write !== "function"))) invalidConfiguration();
   let publication = progressStore === null || preparePublication !== null ? null : publicationSnapshot(sourcePublication);
   const localDays = [...days];
-  const client = transport({ serverBaseUrl, deviceAuthorization, fetchImpl, signal, clock, requestTimeoutMs }, maxDurationMs);
+  const client = transport({ serverBaseUrl, deviceAuthorization, fetchImpl, signal, clock, requestTimeoutMs,
+    paceDeviceSync: contract.scopedSyncPlan === true }, maxDurationMs);
   let daysTotal = localDays.length;
   let stagedDays = 0;
+  let newDayCheckpoint = false;
   let chunksUploaded = 0;
   let chunksSkipped = 0;
   let recordsUploaded = 0;
   let active = null;
+  let scopedPending = 0;
+  let conflictDiscovery = null;
   async function progressOperation(operation) {
     try { return await client.bounded(operation); }
     catch (error) {
@@ -546,16 +678,27 @@ async function runSync({
     }
   }
   function outcome(error = null) {
-    const failure = error instanceof SyncFailure ? Object.freeze({
+    const failure = scopedPending > 0 ? Object.freeze({
+      code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null,
+    }) : error instanceof SyncFailure ? Object.freeze({
       code: error.failureCode, retryable: error.retryable, deviceUnavailable: error.deviceUnavailable,
       retryAfterMilliseconds: error.retryAfterMilliseconds,
     }) : null;
     return Object.freeze({
       schemaVersion: RUN_VERSION,
-      status: active ? "complete" : failure && failure.code !== "admission_exhausted" && failure.code !== "interrupted" ? "failed" : "partial",
-      daysTotal, daysSynced: active ? daysTotal : 0, daysPending: active ? 0 : daysTotal,
+      status: scopedPending > 0 ? "partial" : active ? "complete"
+        : failure && !["admission_exhausted", "interrupted", "history_conflict"].includes(failure.code) ? "failed" : "partial",
+      daysTotal, daysSynced: active ? daysTotal - scopedPending : 0,
+      daysPending: active ? scopedPending : daysTotal,
       chunksUploaded, chunksSkipped, recordsUploaded, stagedDays,
-      acknowledgedThroughDay: active?.throughDay ?? null, domainGenerationId: active?.generationId ?? null,
+      acknowledgedThroughDay: scopedPending > 0 ? null : active?.throughDay ?? null,
+      domainGenerationId: active?.generationId ?? null,
+      ...(contract.scopedSyncPlan === true ? {
+        activationAccepted: active !== null && active.replay === false && active.unchanged !== true,
+        // An in-process scheduling hint only. Re-reading an old checkpoint
+        // or validating it against a new local index is not new network work.
+        ...(error instanceof DeviceAttemptLimit && newDayCheckpoint ? { admissionProgress: true } : {}),
+      } : {}),
       orphanChunkIds: Object.freeze([]), failure, networkActivity: client.networkActivity(),
     });
   }
@@ -576,7 +719,9 @@ async function runSync({
           { retryable: true });
       }
     }
-    let before = predecessor(await client.request(contract.predecessorPath, { body: {} }), clock);
+    const initial = await client.request(contract.predecessorPath, { body: {}, planHeaders: contract.scopedSyncPlan === true });
+    const negotiated = contract.scopedSyncPlan === true && initial.supported === true;
+    let before = predecessor(contract.scopedSyncPlan === true ? initial.value : initial, clock);
     const fromDay = localDays.length ? [before.fromDay, localDays[0]].sort()[0] : before.fromDay;
     const throughDay = localDays.length ? [before.throughDay, localDays.at(-1)].sort().at(-1) : before.throughDay;
     const first = Date.parse(fromDay + "T00:00:00.000Z");
@@ -603,7 +748,7 @@ async function runSync({
     }
     if (progressStore !== null) {
       const saved = await progressOperation(() => progressStore.read());
-      const resumed = progressSnapshot(saved, scope, revalidateProgress);
+      const resumed = progressSnapshot(saved, scope, revalidateProgress, negotiated);
       if (resumed !== null) {
         vector = resumed.days;
         validatedDays = resumed.validatedDays;
@@ -679,6 +824,7 @@ async function runSync({
       vector.push({ day, manifestId: candidate.manifestId, manifestDigest: prepared.manifest.manifestDigest });
       validatedDays = vector.length;
       await saveProgress();
+      if (progressStore !== null) newDayCheckpoint = true;
       // Yield between days without retaining their records; the local
       // companion must remain responsive while historical projection runs.
       await client.bounded(() => new Promise((resolve) => setImmediate(resolve)));
@@ -690,21 +836,40 @@ async function runSync({
     // A resumed prefix is trusted only for the pinned predecessor, not merely
     // for its date range. Re-read that state before the atomic server proof;
     // this also renews the short-lived token without persisting a capability.
-    if (progressStore !== null || Date.parse(before.expiresAt) <= clock() + requestTimeoutMs) {
-      const renewed = predecessor(await client.request(contract.predecessorPath, { body: {} }), clock);
-      if (renewed.previousGenerationId !== before.previousGenerationId || renewed.legacyFingerprint !== before.legacyFingerprint
-          || renewed.fromDay < fromDay || renewed.throughDay > throughDay) stop("revision_conflict", { retryable: true });
-      before = renewed;
+    let selected = { fromDay, throughDay, days: vector, pending: 0 };
+    if (negotiated) {
+      // Only conflicts while planning or activating this negotiated vector
+      // can be retried against a newly proven head. Keep the original
+      // discovery state, since a scoped predecessor has a different digest.
+      conflictDiscovery = before;
+      const daysDigest = hash(contract.canonicalJson(vector));
+      const response = await client.request(contract.predecessorPath, {
+        body: { schemaVersion: "telemetry-sync-plan-request-v1.2",
+          previousGenerationId: before.previousGenerationId, legacyFingerprint: before.legacyFingerprint,
+          fromDay, throughDay, daysDigest },
+        maximumBytes: MAX_VECTOR_RESPONSE_BYTES, allowHeadRecheck: true,
+      });
+      selected = syncPlan(response, { before, vector, fromDay, throughDay, daysDigest, clock });
+      before = selected.before;
+    } else if (progressStore !== null || Date.parse(before.expiresAt) <= clock() + activationTimeoutMs) {
+      before = renewedPredecessor(await client.request(contract.predecessorPath, { body: {} }), before, fromDay, throughDay, clock);
     }
     const manifest = {
-      schemaVersion: contract.domainManifestSchemaVersion, fromDay, throughDay,
+      schemaVersion: contract.domainManifestSchemaVersion, fromDay: selected.fromDay, throughDay: selected.throughDay,
       predecessor: { token: before.token, previousGenerationId: before.previousGenerationId, legacyFingerprint: before.legacyFingerprint },
-      days: vector, manifestDigest: "0".repeat(64),
+      days: selected.days, manifestDigest: "0".repeat(64),
     };
     manifest.manifestDigest = hash(contract.domainManifestDigestInput(manifest));
-    contract.parseDomainManifest(manifest);
-    active = activation(await client.request(contract.activationPath, { body: manifest }), manifest);
-    if (progressStore !== null) {
+    try { contract.parseDomainManifest(manifest); } catch { stop("response_invalid"); }
+    // A full proof can outlast an ordinary request. Its own deadline is
+    // still capped by the remaining pass and the caller's cancellation.
+    active = activation(await client.request(contract.activationPath, {
+      body: manifest, recognizeRekeyHold: negotiated, allowHeadRecheck: negotiated, timeoutMs: activationTimeoutMs,
+      predecessorExpiresAt: Date.parse(before.expiresAt),
+    }), manifest);
+    conflictDiscovery = null;
+    scopedPending = selected.pending;
+    if (progressStore !== null && scopedPending === 0) {
       // The verified server receipt is authoritative even if cleanup fails.
       // A leftover cursor has the old predecessor and cannot acknowledge a
       // different generation on the next pass.
@@ -712,8 +877,21 @@ async function runSync({
     }
     return outcome();
   } catch (error) {
+    let changedHead = false;
+    if (progressStore !== null && conflictDiscovery !== null && error instanceof SyncFailure
+        && error.failureCode === "revision_conflict" && error.recheckHead === true) {
+      try {
+        const fresh = await client.request(contract.predecessorPath, { body: {}, planHeaders: true });
+        if (fresh.supported) {
+          const current = predecessor(fresh.value, clock);
+          changedHead = current.previousGenerationId !== conflictDiscovery.previousGenerationId
+            || current.legacyFingerprint !== conflictDiscovery.legacyFingerprint;
+        }
+      } catch { /* An unproven change cannot preserve a conflicting cursor. */ }
+    }
     if (progressStore !== null && error instanceof SyncFailure
-        && ["local_index_changed", "revision_conflict"].includes(error.failureCode)) {
+        && (error.failureCode === "local_index_changed"
+          || (error.failureCode === "revision_conflict" && !changedHead))) {
       try { await progressOperation(() => progressStore.write(null)); } catch { /* The next read revalidates its scope. */ }
     }
     if (error instanceof PassBudgetReached || error instanceof SyncFailure) return outcome(error);

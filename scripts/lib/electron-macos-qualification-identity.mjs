@@ -39,6 +39,12 @@ const fail = reason => { throw Object.assign(new Error('MACOS_QUALIFICATION_IDEN
 // v9 admits only published 0.1.33 -> 0.1.34. The predecessor manifest SHA-256 is
 // cf52ccefbc10945cd31aa4d328cbbca361c4ec30107aa46f30e4c87523dff7a2:
 // https://github.com/adamallcock/tibotattle/releases/download/v0.1.33/release-manifest.json
+// v10 retains the 0.1.34 -> 0.1.35 candidate route. Its predecessor manifest SHA-256 is
+// 2b68322b113719c8a1cd36d7a9f53c0cceecc36990939a75fd04220d8380b96b:
+// https://github.com/adamallcock/tibotattle/releases/download/v0.1.34/release-manifest.json
+// v11 admits the published 0.1.34 -> 0.1.36 route. The unpublished 0.1.35
+// candidate is not a predecessor. The v10 historical route remains unchanged.
+// ASAR hashes come from the published ZIPs bound by the pinned updater metadata.
 // 0.1.26 DMGs/source are pinned by the immutable published manifest:
 // https://github.com/adamallcock/tibotattle/releases/download/v0.1.26/release-manifest.json
 // SHA-256 be65a83f8c1f060b7c5cf6141b6332c02df730dc1a2aac696442e4e433c123cc.
@@ -140,6 +146,32 @@ const PRODUCTION_UPDATE_PREDECESSORS = Object.freeze({
     asarSha256: Object.freeze({
       'darwin-arm64': 'ea434e463bd460d8bf685504c75f5024683a8521bd6a101729ce470a3b4498f3',
       'darwin-x64': 'c0407eddf2bcde26671a8f759f8f50eda0d16d4f041727a67775e8e8dbe2492b',
+    }),
+  }),
+  'tibotattle-production-electron-update-intake-v10': Object.freeze({
+    version: '0.1.34', sourceRevision: '9ca2c1f9dece0bdf1331142ea352fb2ea57d6986',
+    buildNumber: '2026122101', bundleVersion: '1042', successorVersion: '0.1.35',
+    successorBuildNumber: '2026122701',
+    dmgSha256: Object.freeze({
+      'darwin-arm64': 'ac74fa089ace84bb4592f581f19d0ed1f653aa4c8f948bb2d203fdc2055e4be6',
+      'darwin-x64': 'cfa06c41281ec8fd0fc585bd5f35de037633a4888a84c4c3339481ce867e4fa2',
+    }),
+    asarSha256: Object.freeze({
+      'darwin-arm64': '16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de',
+      'darwin-x64': 'cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c',
+    }),
+  }),
+  'tibotattle-production-electron-update-intake-v11': Object.freeze({
+    version: '0.1.34', sourceRevision: '9ca2c1f9dece0bdf1331142ea352fb2ea57d6986',
+    buildNumber: '2026122101', bundleVersion: '1042', successorVersion: '0.1.36',
+    successorBuildNumber: '2026122801',
+    dmgSha256: Object.freeze({
+      'darwin-arm64': 'ac74fa089ace84bb4592f581f19d0ed1f653aa4c8f948bb2d203fdc2055e4be6',
+      'darwin-x64': 'cfa06c41281ec8fd0fc585bd5f35de037633a4888a84c4c3339481ce867e4fa2',
+    }),
+    asarSha256: Object.freeze({
+      'darwin-arm64': '16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de',
+      'darwin-x64': 'cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c',
     }),
   }),
 });

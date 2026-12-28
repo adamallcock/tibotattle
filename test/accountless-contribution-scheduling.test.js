@@ -103,6 +103,146 @@ test("partial uploads keep remaining work explicit until the next bounded pass",
   await scheduler.stop();
 });
 
+test("a verified historical hold waits for the regular interval or a new publication", async () => {
+  const clock = timers();
+  let time = Date.parse("2026-09-22T12:00:00.000Z");
+  let calls = 0;
+  let current = ready;
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock, now: () => time,
+    readPreference: async () => current,
+    runner: async () => {
+      calls++;
+      return { status: "partial", daysTotal: 5, daysSynced: 2, daysPending: 3,
+        acknowledgedThroughDay: null, domainGenerationId: "11111111-1111-4111-8111-111111111111",
+        chunksUploaded: 0, failure: { code: "history_conflict", retryable: true,
+          deviceUnavailable: false, retryAfterMilliseconds: null } };
+    } });
+  scheduler.start();
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().state, "history_hold");
+  assert.equal(scheduler.inspect().lastAcceptedAt, null, "a hold does not invent an upload receipt");
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null, "partial is never a full sync");
+  assert.equal(scheduler.inspectDiagnostics().lastFailureCode, "history_conflict");
+  assert.equal([...clock.pending.values()][0].delay, 4 * 60 * 60_000);
+  assert.equal(scheduler.notifyIndexPublished(), true);
+  assert.equal(scheduler.inspect().state, "history_hold");
+  assert.equal([...clock.pending.values()][0].delay, 60_000);
+  const deadline = scheduler.inspect().nextAttemptAt;
+  time += 30_000;
+  assert.equal(scheduler.notifyIndexPublished(), true);
+  assert.equal(scheduler.inspect().nextAttemptAt, deadline);
+  current = { ...ready, enabled: false };
+  await scheduler.runNow();
+  assert.equal(calls, 1, "opt-out prevents the next attempt");
+  assert.equal(scheduler.inspect().state, "off");
+  await scheduler.stop();
+});
+
+test("a publication during a held pass queues one retry and malformed holds use backoff", async () => {
+  const clock = timers();
+  let finish;
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock,
+    readPreference: async () => ready,
+    runner: () => new Promise((resolve) => { finish = resolve; }) });
+  scheduler.start();
+  const pass = scheduler.runNow();
+  await tick();
+  assert.equal(scheduler.notifyIndexPublished(), true);
+  finish({ status: "partial", daysTotal: 3, daysSynced: 0, daysPending: 3,
+    acknowledgedThroughDay: null, domainGenerationId: null, chunksUploaded: 0,
+    failure: { code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null } });
+  await pass;
+  assert.equal(scheduler.inspect().state, "history_hold");
+  assert.equal([...clock.pending.values()][0].delay, 60_000);
+  const next = scheduler.runNow();
+  await tick();
+  finish({ status: "partial", daysTotal: 3, daysSynced: 3, daysPending: 0,
+    acknowledgedThroughDay: "2026-09-22", domainGenerationId: null,
+    failure: { code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null } });
+  await next;
+  assert.equal(scheduler.inspect().state, "retry_wait");
+  assert.equal(scheduler.inspectDiagnostics().lastFailureCode, "transient_failure");
+  await scheduler.stop();
+});
+
+test("history holds negotiate once promptly and record only fresh activation receipts", async () => {
+  const clock = timers();
+  let time = Date.parse("2026-09-22T12:00:00.000Z");
+  const generation = "11111111-1111-4111-8111-111111111111";
+  const hold = (domainGenerationId, activationAccepted, chunksUploaded = 0) => ({
+    status: "partial", daysTotal: 5, daysSynced: domainGenerationId ? 2 : 0,
+    daysPending: domainGenerationId ? 3 : 5, acknowledgedThroughDay: null,
+    domainGenerationId, activationAccepted, chunksUploaded,
+    failure: { code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null },
+  });
+  const results = [
+    hold(null, false, 1), hold(null, false, 1),
+    hold(generation, true), hold(generation, false, 1),
+    { status: "complete", activationAccepted: true, domainGenerationId: generation,
+      acknowledgedThroughDay: "2026-09-22", chunksUploaded: 0 },
+    { status: "complete", activationAccepted: false, domainGenerationId: generation,
+      acknowledgedThroughDay: "2026-09-22", chunksUploaded: 2 },
+  ];
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock, now: () => time,
+    readPreference: async () => ready, runner: async () => results.shift() });
+  scheduler.start();
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().state, "history_hold");
+  assert.equal([...clock.pending.values()][0].delay, 60_000);
+  assert.equal(scheduler.inspect().lastAcceptedAt, null);
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  time += 60_000;
+  await scheduler.runNow();
+  assert.equal([...clock.pending.values()][0].delay, 4 * 60 * 60_000);
+  assert.equal(scheduler.inspect().lastAcceptedAt, null);
+  time += 60_000;
+  await scheduler.runNow();
+  const accepted = new Date(time).toISOString();
+  assert.equal(scheduler.inspect().lastAcceptedAt, accepted, "previously staged activation is fresh");
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  time += 60_000;
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().lastAcceptedAt, accepted, "replayed activation does not refresh acceptance");
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  time += 60_000;
+  await scheduler.runNow();
+  const completeAccepted = new Date(time).toISOString();
+  assert.equal(scheduler.inspect().lastAcceptedAt, completeAccepted);
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, completeAccepted);
+  time += 60_000;
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().lastAcceptedAt, completeAccepted, "uploads alone cannot refresh acceptance");
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, new Date(time).toISOString(),
+    "a verified complete replay still finishes synchronization");
+  await scheduler.stop();
+});
+
+test("an explicitly unverified partial pass does not claim a successful synchronization", async () => {
+  const clock = timers();
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock,
+    readPreference: async () => ready,
+    runner: async () => ({ status: "partial", activationAccepted: false, chunksUploaded: 3 }) });
+  scheduler.start();
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().state, "pending");
+  assert.equal(scheduler.inspect().lastAcceptedAt, null);
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  await scheduler.stop();
+});
+
+test("an explicit activation flag cannot turn uploaded chunks into a full receipt", async () => {
+  const clock = timers();
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock,
+    readPreference: async () => ready,
+    runner: async () => ({ status: "complete", activationAccepted: false, chunksUploaded: 3 }) });
+  scheduler.start();
+  await scheduler.runNow();
+  assert.equal(scheduler.inspect().state, "retry_wait");
+  assert.equal(scheduler.inspect().lastAcceptedAt, null);
+  assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  await scheduler.stop();
+});
+
 test("index publications coalesce without postponing an earlier upload", async () => {
   const clock = timers();
   let time = Date.parse("2026-09-22T12:00:00.000Z");
@@ -415,7 +555,8 @@ test("a status update is accepted while a credential read is pending", async () 
     const read = client.backend.read({});
     await tick();
     await client.reportStatus({ state: "retry_wait", lastAcceptedAt: null, nextAttemptAt: null });
-    assert.deepEqual(seen, ["retry_wait"]);
+    await client.reportStatus({ state: "history_hold", lastAcceptedAt: null, nextAttemptAt: null });
+    assert.deepEqual(seen, ["retry_wait", "history_hold"]);
     finishRead.reject(Object.assign(new Error("temporary provider unavailable"), {
       code: "contribution_device_credential_unavailable", retryable: true,
     }));
@@ -594,6 +735,37 @@ test("channel contention before enrollment schedules a bounded retry that comple
   }
 });
 
+test("newly checkpointed days keep progressing across admission windows without sync credit", async () => {
+  const clock = timers();
+  let progress = true;
+  let stagedDays = 0;
+  let floor = 60_000;
+  const scheduler = createAccountlessContributionScheduler({ origin, readPreference: async () => ready,
+    ...clock, runner: async () => ({
+      status: "partial", activationAccepted: false, acknowledgedThroughDay: null, domainGenerationId: null,
+      daysSynced: 0, stagedDays: progress ? ++stagedDays : stagedDays, ...(progress ? { admissionProgress: true } : {}),
+      failure: { code: "admission_exhausted", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: floor },
+    }) });
+  scheduler.start();
+  async function check(delay) {
+    await scheduler.runNow();
+    assert.equal(scheduler.inspect().state, "retry_wait");
+    assert.equal(scheduler.notifyIndexPublished(), false);
+    assert.deepEqual([...clock.pending.values()].map(timer => timer.delay), [delay]);
+    assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+    assert.equal(scheduler.inspect().lastAcceptedAt, null);
+  }
+  for (let i = 0; i < 12; i++) await check(60_000);
+  progress = false;
+  await check(60_000);
+  await check(120_000);
+  await check(240_000);
+  progress = true;
+  floor = 90_000;
+  await check(90_000);
+  await scheduler.stop();
+});
+
 test("server Retry-After remains the minimum delay after admission rejection", async () => {
   const clock = timers();
   const scheduler = createAccountlessContributionScheduler({ origin, readPreference: async () => ready,
@@ -623,6 +795,41 @@ test("partial progress survives the private channel and a saved opt-out masks la
     await client.reportStatus({ state: "up_to_date", lastAcceptedAt: null, nextAttemptAt: null });
     assert.equal((await coordinator.inspect()).transportStatus, "off");
   } finally {
+    client.dispose();
+    host.dispose();
+    coordinator.dispose();
+  }
+});
+
+test("fresh scoped activation with no new chunks reaches the desktop through the private channel", async () => {
+  const coordinator = createDesktopSharingCoordinator({
+    installationState: "fresh", destinationOrigin: origin,
+    backend: { load: async () => null, save: async () => {} },
+  });
+  await coordinator.initialize();
+  const { parent, child } = channels();
+  const host = attachAccountlessParentChannel({ channel: parent,
+    readPreference: coordinator.readAuthorization, backend: vault(), onStatus: coordinator.updateTransport });
+  const client = createAccountlessChildChannel({ channel: child });
+  const time = Date.parse("2026-09-22T12:00:00.000Z");
+  const scheduler = createAccountlessContributionScheduler({ origin, ...timers(), now: () => time,
+    readPreference: coordinator.readAuthorization,
+    onStatus: (status) => { void client.reportStatus(status).catch(() => {}); },
+    runner: async () => ({ status: "partial", daysTotal: 5, daysSynced: 2, daysPending: 3,
+      acknowledgedThroughDay: null, domainGenerationId: "11111111-1111-4111-8111-111111111111",
+      chunksUploaded: 0, activationAccepted: true,
+      failure: { code: "history_conflict", retryable: true, deviceUnavailable: false, retryAfterMilliseconds: null } }) });
+  try {
+    scheduler.start();
+    await scheduler.runNow();
+    await tick();
+    const projected = await coordinator.inspect();
+    assert.equal(projected.transportStatus, "history_hold");
+    assert.equal(projected.lastAcceptedAt, new Date(time).toISOString());
+    assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+  } finally {
+    await scheduler.stop();
+    await tick();
     client.dispose();
     host.dispose();
     coordinator.dispose();

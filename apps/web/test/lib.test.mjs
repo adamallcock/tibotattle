@@ -3071,10 +3071,14 @@ test("contribution diagnostics project only fixed, content-free support state", 
     ["off", "accountless_off"], ["unavailable", "accountless_unavailable"],
     ["paused", "accountless_unavailable"], ["recovery_required", "accountless_unavailable"],
     ["uploading", "accountless_active"], ["pending", "accountless_active"], ["up_to_date", "accountless_active"],
+    ["history_hold", "accountless_active"],
   ]) {
     assert.equal(normalizeLocalContributionDiagnostics({ ...accountless, journeyPhase,
       accountless: { ...accountless.accountless, state } }).status, "available");
   }
+  assert.equal(normalizeLocalContributionDiagnostics({ ...accountless, journeyPhase: "accountless_active",
+    accountless: { ...accountless.accountless, state: "history_hold", lastFailureCode: "history_conflict" },
+  }).status, "available");
   for (const invalid of [
     { ...accountless, accountless: null },
     { ...accountless, accountless: { ...accountless.accountless, privatePath: "synthetic-private-canary" } },

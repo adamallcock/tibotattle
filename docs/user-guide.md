@@ -579,8 +579,15 @@ when sharing is off or uploads are unavailable.
 The shared dashboard no longer presents Google/Apple sign-in, legacy field
 review, consent, pairing or device-disconnect controls. Their backend contracts
 remain available to legacy clients. Successful collection, upload and aggregate
-publication are separate states. Keep the displayed status or sanitized error
-if support is needed.
+publication are separate states. A history hold can occur when older evidence
+cannot be safely matched. A compatible service and app can continue with
+verified later days while the earlier history remains held. Community and
+Settings show when earlier activity is held for review. While open, the app
+retries shortly after a new conflict. It checks again on the ordinary schedule
+or after indexing new usage. If the service asks the app to wait, it waits
+before trying again. A lost reply can leave the status pending while the
+app checks whether the service accepted the days. Keep the displayed
+status or sanitized error if support is needed.
 
 ### Stop sharing on this device
 

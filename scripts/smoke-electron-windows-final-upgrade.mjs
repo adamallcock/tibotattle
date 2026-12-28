@@ -101,6 +101,15 @@ export const WINDOWS_FINAL_UPGRADE_PREDECESSOR_V7 = Object.freeze({
   installerSha256: 'ba97aaa9c6d070eb04aaee8265fbb34ee10d305c9e4725e443926b5c0153bfe4',
   installerBytes: 105915352,
 });
+export const WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8 = Object.freeze({
+  schemaVersion: 'tibotattle-windows-final-upgrade-predecessor-v8',
+  version: '0.1.34',
+  target: 'win32-x64',
+  sourceRevision: '9ca2c1f9dece0bdf1331142ea352fb2ea57d6986',
+  manifestSha256: '2b68322b113719c8a1cd36d7a9f53c0cceecc36990939a75fd04220d8380b96b',
+  installerSha256: '8d889f4a9fae17a037276dfa876a0a5d3b3b67f90efb775051910a1752b5f369',
+  installerBytes: 105986808,
+});
 const PREDECESSORS = Object.freeze({
   [WINDOWS_FINAL_UPGRADE_PREDECESSOR.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR,
   [WINDOWS_FINAL_UPGRADE_PREDECESSOR_V2.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR_V2,
@@ -109,6 +118,7 @@ const PREDECESSORS = Object.freeze({
   [WINDOWS_FINAL_UPGRADE_PREDECESSOR_V5.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR_V5,
   [WINDOWS_FINAL_UPGRADE_PREDECESSOR_V6.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR_V6,
   [WINDOWS_FINAL_UPGRADE_PREDECESSOR_V7.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR_V7,
+  [WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8.schemaVersion]: WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8,
 });
 const PREDECESSOR_MANIFEST_BYTES = Object.freeze({
   '0.1.26': 5866,
@@ -118,6 +128,7 @@ const PREDECESSOR_MANIFEST_BYTES = Object.freeze({
   '0.1.31': 5819,
   '0.1.32': 5819,
   '0.1.33': 5819,
+  '0.1.34': 5819,
 });
 const SUCCESSOR_PREDECESSORS = Object.freeze({
   '0.1.27': WINDOWS_FINAL_UPGRADE_PREDECESSOR,
@@ -128,6 +139,8 @@ const SUCCESSOR_PREDECESSORS = Object.freeze({
   '0.1.32': WINDOWS_FINAL_UPGRADE_PREDECESSOR_V5,
   '0.1.33': WINDOWS_FINAL_UPGRADE_PREDECESSOR_V6,
   '0.1.34': WINDOWS_FINAL_UPGRADE_PREDECESSOR_V7,
+  '0.1.35': WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8,
+  '0.1.36': WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8,
 });
 const FINAL_SUCCESSORS = Object.freeze({
   '0.1.27': Object.freeze({ version: '0.1.27', buildNumber: '2026100301',
@@ -146,6 +159,10 @@ const FINAL_SUCCESSORS = Object.freeze({
     receiptSchema: 'tibotattle-windows-final-upgrade-v7' }),
   '0.1.34': Object.freeze({ version: '0.1.34', buildNumber: '2026122101',
     receiptSchema: 'tibotattle-windows-final-upgrade-v8' }),
+  '0.1.35': Object.freeze({ version: '0.1.35', buildNumber: '2026122701',
+    receiptSchema: 'tibotattle-windows-final-upgrade-v9' }),
+  '0.1.36': Object.freeze({ version: '0.1.36', buildNumber: '2026122801',
+    receiptSchema: 'tibotattle-windows-final-upgrade-v10' }),
 });
 // Select the response grammar from authenticated release identity, never from
 // whatever the running application happens to return. New releases need review.
@@ -159,6 +176,8 @@ const PERFORMANCE_CONTRACTS = Object.freeze({
   '0.1.32': WINDOWS_NORMAL_CANDIDATE_PERFORMANCE_CONTRACTS.current,
   '0.1.33': WINDOWS_NORMAL_CANDIDATE_PERFORMANCE_CONTRACTS.current,
   '0.1.34': WINDOWS_NORMAL_CANDIDATE_PERFORMANCE_CONTRACTS.current,
+  '0.1.35': WINDOWS_NORMAL_CANDIDATE_PERFORMANCE_CONTRACTS.current,
+  '0.1.36': WINDOWS_NORMAL_CANDIDATE_PERFORMANCE_CONTRACTS.current,
 });
 export function resolveWindowsFinalUpgradeSuccessor({ version, buildNumber } = {}) {
   const successor = typeof version === 'string' && Object.hasOwn(FINAL_SUCCESSORS, version)

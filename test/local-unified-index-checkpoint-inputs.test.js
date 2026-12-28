@@ -288,7 +288,7 @@ for (const newSourceLarger of [true, false]) {
     let mutated = false;
     await assert.rejects(ingest({
       onProgress: async ({ sourcesScanned, sourcesSkipped }) => {
-        if (sourcesScanned === 1) {
+        if (sourcesScanned === 1 && !mutated) {
           if (!newSourceLarger) assert.ok(sourcesSkipped >= 1);
           else assert.equal(sourcesSkipped, 0);
           await write(old, oldRecords(999));

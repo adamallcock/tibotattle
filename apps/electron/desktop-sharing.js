@@ -121,7 +121,7 @@ export function createDesktopSharingCoordinator({
       }
     },
     updateTransport(value) {
-      if (["off", "unavailable", "uploading", "pending", "up_to_date", "retry_wait", "paused", "recovery_required"].includes(value?.state)) {
+      if (["off", "unavailable", "uploading", "pending", "up_to_date", "retry_wait", "history_hold", "paused", "recovery_required"].includes(value?.state)) {
         transportStatus = value.state;
         if (typeof value.lastAcceptedAt === "string"
             && Number.isFinite(Date.parse(value.lastAcceptedAt))

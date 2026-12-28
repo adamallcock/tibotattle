@@ -355,7 +355,13 @@ const COLD_REFRESH_V24_PREDECESSOR_PARSERS = Object.freeze([
   "unified-rollout-typed-v23",
 ]);
 
-function publishedParserUpgradeNeedsColdRefresh(database, compatibility, schemaVersion) {
+// A current index can still require a full rescan when the source filesystem
+// identity changes. Use the last published workload only to choose a deadline.
+// The worker independently revalidates every source and its checkpoint.
+const LARGE_REFRESH_MINIMUM_SOURCES = 10_000;
+const LARGE_REFRESH_MINIMUM_BYTES = 16 * 1024 ** 3;
+
+function publishedV24RefreshRequirement(database, compatibility, schemaVersion) {
   // This is a deadline decision, not permission to read or publish facts. The
   // worker still validates the complete index. Only reviewed v10 through v23
   // predecessors can receive the v24 rescan window. Their physical schema and
@@ -381,16 +387,16 @@ function publishedParserUpgradeNeedsColdRefresh(database, compatibility, schemaV
         !== LOCAL_UNIFIED_INDEX_MINIMUM_READER_USER_VERSION
       || compatibility.minimumWriterUserVersion
         !== LOCAL_UNIFIED_INDEX_MINIMUM_WRITER_USER_VERSION) {
-    return false;
+    return null;
   }
   const metadata = database.prepare("SELECT value FROM meta WHERE key = ?");
   if (metadata.get("source_identity_version")?.value
         !== LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION
       || metadata.get("contract_version")?.value !== TELEMETRY_SCHEMA_VERSION) {
-    return false;
+    return null;
   }
   const generationId = Number(metadata.get("current_generation_id")?.value);
-  if (!Number.isSafeInteger(generationId) || generationId < 1) return false;
+  if (!Number.isSafeInteger(generationId) || generationId < 1) return null;
 
   // Follow only the published generation, never a rotated source's older
   // parser row. Fixed-key/primary-key reads avoid loading meta/issue collections
@@ -415,14 +421,33 @@ function publishedParserUpgradeNeedsColdRefresh(database, compatibility, schemaV
           AND g.tool_provenance_complete = 0)
       )
   `).get(generationId);
-  return COLD_REFRESH_V24_PREDECESSOR_PARSERS.includes(generation?.parser_version)
-    && generation.parser_contract_version === TELEMETRY_SCHEMA_VERSION
-    && generation.contract_version === TELEMETRY_SCHEMA_VERSION
-    && Number.isSafeInteger(generation.completed_at_ms)
-    && generation.completed_at_ms >= 0;
+  if (!generation
+      || generation.parser_contract_version !== TELEMETRY_SCHEMA_VERSION
+      || generation.contract_version !== TELEMETRY_SCHEMA_VERSION
+      || !Number.isSafeInteger(generation.completed_at_ms)
+      || generation.completed_at_ms < 0) return null;
+  if (COLD_REFRESH_V24_PREDECESSOR_PARSERS.includes(generation.parser_version)) {
+    return "parser_upgrade";
+  }
+  if (generation.parser_version !== LOCAL_UNIFIED_INDEX_PARSER_VERSION) return null;
+  // Fixed primary-key lookup only. Never count source or fact rows on the
+  // companion event loop, even for a very large retained index.
+  const workload = database.prepare(`
+    SELECT discovered_source_count, discovered_source_bytes
+    FROM index_generation WHERE id = ?
+  `).get(generationId);
+  if (![workload?.discovered_source_count, workload?.discovered_source_bytes]
+    .every((value) => Number.isSafeInteger(value) && value >= 0)) return null;
+  if (workload.discovered_source_count === 0 && workload.discovered_source_bytes !== 0) {
+    return null;
+  }
+  return workload.discovered_source_count >= LARGE_REFRESH_MINIMUM_SOURCES
+      || workload.discovered_source_bytes >= LARGE_REFRESH_MINIMUM_BYTES
+    ? "large_retained_corpus"
+    : null;
 }
 
-function inspectColdRefreshLocalUnifiedIndex(indexFile, inspect, openDatabase) {
+function inspectLongRefreshLocalUnifiedIndex(indexFile, inspect, openDatabase) {
   let before;
   try {
     before = inspect(indexFile);
@@ -468,7 +493,7 @@ function inspectColdRefreshLocalUnifiedIndex(indexFile, inspect, openDatabase) {
     // only bounded compatibility metadata; the off-main ingestion worker owns
     // full schema, integrity, migration, and publication validation.
     requiresColdRefresh = compatibility.userVersion < LOCAL_UNIFIED_INDEX_USER_VERSION
-      || publishedParserUpgradeNeedsColdRefresh(database, compatibility, schemaVersion);
+      || publishedV24RefreshRequirement(database, compatibility, schemaVersion) !== null;
   } catch {
     requiresColdRefresh = false;
   } finally {
@@ -491,13 +516,15 @@ function inspectColdRefreshLocalUnifiedIndex(indexFile, inspect, openDatabase) {
 /**
  * Select the refresh deadline from the index's actual state at the start of
  * each run. An exact missing target, read-only-proven migratable schema, or
- * supported published parser-upgrade rescan gets the bounded cold-build window.
- * Current-parser, future, clearly corrupt, foreign, or otherwise uncertain
- * state keeps the normal deadline.
+ * supported published parser-upgrade rescan or a verified large current
+ * publication gets the bounded cold-build window for detailed refreshes.
+ * Quick, small, future, corrupt, foreign, or uncertain state keeps the normal
+ * deadline.
  */
 export function localCompanionRefreshTimeoutForUnifiedIndex(
   indexFile,
   {
+    mode = "detailed",
     existingTimeoutMs = LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS,
     freshTimeoutMs = LOCAL_COMPANION_FRESH_INDEX_REFRESH_TIMEOUT_MS,
     inspect = lstatSync,
@@ -523,13 +550,17 @@ export function localCompanionRefreshTimeoutForUnifiedIndex(
       throw new TypeError(`${name} is outside the refresh timeout bound`);
     }
   }
+  if (!["quick", "detailed"].includes(mode)) {
+    throw new TypeError("mode must be quick or detailed");
+  }
+  if (mode === "quick") return existingTimeoutMs;
   const resolvedIndexFile = resolve(indexFile);
   try {
     inspect(resolvedIndexFile);
   } catch (error) {
     return error?.code === "ENOENT" ? freshTimeoutMs : existingTimeoutMs;
   }
-  return inspectColdRefreshLocalUnifiedIndex(
+  return inspectLongRefreshLocalUnifiedIndex(
     resolvedIndexFile,
     inspect,
     openDatabase,
@@ -2746,10 +2777,10 @@ function contributionDiagnosticQueueState(queue) {
 }
 
 const ACCOUNTLESS_DIAGNOSTIC_STATES = new Set([
-  "off", "unavailable", "uploading", "recovery_required", "paused", "pending", "up_to_date", "retry_wait",
+  "off", "unavailable", "uploading", "recovery_required", "paused", "pending", "up_to_date", "retry_wait", "history_hold",
 ]);
 const ACCOUNTLESS_DIAGNOSTIC_FAILURE_CODES = new Set([
-  null, "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable",
+  null, "transient_failure", "terminal_failure", "credential_recovery_required", "preference_unavailable", "history_conflict",
 ]);
 const ACCOUNTLESS_DIAGNOSTIC_KEYS = [
   "state", "lastAttemptAt", "lastSuccessfulSyncAt", "lastAcceptedAt", "nextAttemptAt", "lastFailureCode",
@@ -3560,9 +3591,9 @@ function createPreparedLocalCompanionServer({
       && environment.CODEX_HOME.length > 0,
   }),
   refreshTimeoutMs = LOCAL_COMPANION_INCREMENTAL_REFRESH_TIMEOUT_MS,
-  refreshTimeoutMsForRun = () => localCompanionRefreshTimeoutForUnifiedIndex(
+  refreshTimeoutMsForRun = ({ mode }) => localCompanionRefreshTimeoutForUnifiedIndex(
     statePaths.unifiedIndexFile,
-    { existingTimeoutMs: refreshTimeoutMs },
+    { existingTimeoutMs: refreshTimeoutMs, mode },
   ),
   centralOrigin = environment.USAGE_MONITOR_CENTRAL_ORIGIN ?? null,
   centralFetch = globalThis.fetch,
