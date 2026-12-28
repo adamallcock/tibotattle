@@ -568,8 +568,14 @@ proof refuses a partial typed mapping or a mismatch with the selected
 chunks’ declared record counts before comparing records. Once typed v1.1
 admission is qualified, every selected v1.1 chunk needs both its manifest
 membership and its allocation. Losing both cannot turn a typed chunk into
-a legacy-only one. Empty days require no chunks. A cancelled copy rolls
-back the activation. Legacy-only storage contributes no typed rows.
+a legacy-only one. A cancelled copy rolls back the activation.
+
+A legacy v1.2 READY day can have its complete records in the original
+JSON storage. The retention rules still protect that evidence. A new
+typed activation that needs those chunks for the proposal or a historical
+comparison refuses until the typed evidence is complete. This refusal
+does not establish a duplicate or create a history hold. Empty days
+have no chunks and remain eligible.
 The statement limit applies separately to each query. The complete proof
 can outlast the HTTP response window.
 

@@ -216,8 +216,7 @@ function session(provider = "unknown") {
     firstEventTime: `${DAY_ONE}T12:05:00.000Z`, provider, toolClassCounts: { shell: 2, browser: 1 } };
 }
 
-/** Same real register/stage/ready path as typed-v12-domain-unchanged. */
-async function stage(context, principal, day, stream, record, { parserVersion = "synthetic-classification-pg17" } = {}) {
+async function beginChunk(context, principal, day, stream, record, { parserVersion = "synthetic-classification-pg17" } = {}) {
   const nowEpoch = Date.now();
   const consent = telemetryV12RequiredConsent();
   const records = Array.isArray(record) ? record : [record];
@@ -245,6 +244,13 @@ async function stage(context, principal, day, stream, record, { parserVersion = 
   [authorizationId, principal.participantId, principal.deviceId, randomBytes(32), envelopeDigest, now, expires]);
   await pool.query(`INSERT INTO ${context.table("pending_objects")}(contribution_id,object_key,object_kind)
     VALUES ($1,$2,'telemetry_v12')`, [chunkRowId, r2Key]);
+  return { chunk, candidate, chunkRowId, r2Key, envelopeDigest, authorizationId, nowEpoch };
+}
+
+/** Same real register/stage/ready path as typed-v12-domain-unchanged. */
+async function stage(context, principal, day, stream, record, options) {
+  const { chunk, candidate, chunkRowId, r2Key, envelopeDigest, authorizationId, nowEpoch } =
+    await beginChunk(context, principal, day, stream, record, options);
   await modules.persistPostgresTypedV12StagedChunk(pool, principal, chunk,
     { chunkRowId, r2Key, envelopeDigest, deviceUploadAuthorizationId: authorizationId }, nowEpoch, context.options);
   const ready = (await pool.query(`SELECT state,expected_chunk_count FROM ${context.table("telemetry_v12_day_manifests")}
@@ -252,7 +258,7 @@ async function stage(context, principal, day, stream, record, { parserVersion = 
   assert.deepEqual(ready, { state: "ready", expected_chunk_count: 1 });
   const ids = (await pool.query(`SELECT id::text FROM ${context.table("telemetry_v12_typed_records")} WHERE manifest_id=$1`,
     [candidate.manifestId])).rows.map(row => row.id);
-  assert.equal(ids.length, records.length);
+  assert.equal(ids.length, chunk.records.length);
   return { day, manifestId: candidate.manifestId, manifestDigest: candidate.manifestDigest, ids, chunkRowId };
 }
 
@@ -4762,4 +4768,143 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
   const committed = await snapshot(context);
   assert.deepEqual(await context.domain.activate(principal, manifest), { ...activated, replay: true });
   assert.deepEqual(await snapshot(context), committed, "replay cannot duplicate the final correction");
+}));
+
+// Raw-only READY is a valid retained legacy representation, but it cannot
+// supply the typed occurrence evidence needed by a new activation proof.
+async function stageRawReadyDay(context, principal, day) {
+  const record = usageAt(day, 0, KNOWN);
+  const { chunk, candidate, chunkRowId, r2Key, envelopeDigest, authorizationId, nowEpoch } =
+    await beginChunk(context, principal, day, "usage", record);
+  const { chunkId, chunkDigest, parserVersion } = chunk;
+  const now = new Date(nowEpoch).toISOString();
+  const consumed = await pool.query(`UPDATE ${context.table("device_upload_authorizations")}
+    SET state='consumed', consumed_at=$2, consume_lease_expires_at=NULL, consumed_contribution_id=$3
+    WHERE id=$1 AND state='consuming'`, [authorizationId, now, chunkRowId]);
+  assert.equal(consumed.rowCount, 1);
+  // This is the retained 0006 representation. The 0028 integrity trigger
+  // validates the complete raw day when it becomes READY.
+  await pool.query(`INSERT INTO ${context.table("telemetry_v12_chunks")}(
+    id,manifest_id,participant_id,device_id,stream,chunk_day,chunk_seq,chunk_id,
+    chunk_digest,envelope_digest,parser_version,record_count,r2_key,device_upload_authorization_id,created_at
+  ) VALUES ($1,$2,$3,$4,'usage',$5::date,0,$6,$7,$8,$9,1,$10,$11,$12)`,
+  [chunkRowId, candidate.manifestId, principal.participantId, principal.deviceId, day,
+    chunkId, chunkDigest, envelopeDigest, parserVersion, r2Key, authorizationId, now]);
+  await pool.query(`INSERT INTO ${context.table("telemetry_v12_records")}(
+    chunk_id,manifest_id,stream,occurrence_id,observed_at,record_json
+  ) VALUES ($1,$2,'usage',$3,$4::timestamptz,$5)`,
+  [chunkRowId, candidate.manifestId, record.eventId, record.eventTime, canonicalTelemetryV12Json(record)]);
+  const ready = await pool.query(`UPDATE ${context.table("telemetry_v12_day_manifests")}
+    SET state='ready',ready_at=$2 WHERE id=$1 RETURNING state`, [candidate.manifestId, now]);
+  assert.equal(ready.rows[0]?.state, "ready");
+  const counts = (await pool.query(`SELECT
+    (SELECT count(*)::int FROM ${context.table("telemetry_v12_records")} WHERE manifest_id=$1) AS raw,
+    (SELECT count(*)::int FROM ${context.table("telemetry_v12_typed_records")} WHERE manifest_id=$1) AS typed`,
+  [candidate.manifestId])).rows[0];
+  assert.deepEqual(counts, { raw: 1, typed: 0 });
+  return { day, manifestId: candidate.manifestId, manifestDigest: candidate.manifestDigest };
+}
+
+async function assertRawProofRefused(context, principal, manifest) {
+  const holds = await syncHold(context, principal);
+  await refused(context, principal, manifest, null);
+  assert.deepEqual(await syncHold(context, principal), holds, "storage failure cannot create a hold");
+}
+
+for (const mode of ["ordinary", "negotiated"]) {
+  test(`raw-only READY v1.2 cannot enter a typed activation proof (${mode})`, {
+    skip: !PG_TEST_SOCKET, timeout: 180_000,
+  }, async () => withSchema(async context => {
+    const day = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+    const participant = await seedParticipant(context, "raw-proof");
+    const principal = await seedDevice(context, participant, "raw-proof");
+    const raw = await stageRawReadyDay(context, principal, day);
+    const unavailable = () => assert.rejects(usageCounts(context, participant, day, day),
+      { code: "ANALYTICS_V2_SOURCE_UNAVAILABLE" });
+    await unavailable();
+    if (mode === "ordinary") {
+      await assertRawProofRefused(context, principal, await prepared(context, principal, [raw]));
+    } else {
+      const full = await syncProposal(context, principal, [raw]);
+      assert.equal(full.plan.state, "full");
+      await assertRawProofRefused(context, principal, full.selected);
+    }
+    assert.equal(await head(context, principal), undefined);
+    await unavailable();
+  }));
+}
+
+test("a v1.2 day without chunks remains eligible for typed activation", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => withSchema(async context => {
+  const day = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+  const emptyOwner = await seedParticipant(context, "empty-proof");
+  const emptyDevice = await seedDevice(context, emptyOwner, "empty-proof");
+  const empty = await stageScaleV12Day(modules, pool, context.schema, context.options, emptyDevice, day, []);
+  const accepted = await context.domain.activate(emptyDevice, await prepared(context, emptyDevice, [empty]));
+  assert.equal(accepted.replay, false);
+  assert.deepEqual(await usageCounts(context, emptyOwner, day, day), {});
+}));
+
+// Reproduce a retained head containing a legacy day. Normal head triggers
+// still perform the bridge and journal writes for this synthetic generation.
+async function publishLegacyRawHead(context, principal, days) {
+  const manifest = await prepared(context, principal, days);
+  const tokenHash = sha256Hex(manifest.predecessor.token);
+  const generation = randomUUID();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const predecessor = (await client.query(`SELECT input_revision FROM ${context.table("telemetry_v12_domain_predecessors")}
+      WHERE token_hash=$1`, [tokenHash])).rows[0];
+    assert.ok(predecessor);
+    const now = new Date().toISOString();
+    await client.query(`INSERT INTO ${context.table("telemetry_v12_domains")}(
+      id,participant_id,device_id,predecessor_token_hash,previous_generation_id,manifest_digest,
+      legacy_fingerprint,input_revision,from_day,through_day,days_json,created_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::date,$10::date,$11,$12)`,
+    [generation, principal.participantId, principal.deviceId, tokenHash,
+      manifest.predecessor.previousGenerationId, manifest.manifestDigest, manifest.predecessor.legacyFingerprint,
+      predecessor.input_revision, manifest.fromDay, manifest.throughDay, canonicalTelemetryV12Json(manifest.days), now]);
+    for (const day of manifest.days) {
+      await client.query(`INSERT INTO ${context.table("telemetry_v12_domain_days")}
+        (generation_id,observed_day,manifest_id,manifest_digest) VALUES ($1,$2::date,$3,$4)`,
+      [generation, day.day, day.manifestId, day.manifestDigest]);
+    }
+    await client.query(`INSERT INTO ${context.table("telemetry_v12_domain_heads")}
+      (participant_id,generation_id,revision,updated_at) VALUES ($1,$2,1,$3)`,
+    [principal.participantId, generation, now]);
+    const consumed = await client.query(`UPDATE ${context.table("telemetry_v12_domain_predecessors")}
+      SET consumed_at=$1 WHERE token_hash=$2 AND consumed_at IS NULL`, [now, tokenHash]);
+    assert.equal(consumed.rowCount, 1);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  return generation;
+}
+
+test("retained raw-only v1.2 on another device blocks a new typed proof", {
+  skip: !PG_TEST_SOCKET, timeout: 180_000,
+}, async () => withSchema(async context => {
+  const first = new Date(Date.now() - 2 * DAY_MS).toISOString().slice(0, 10);
+  const second = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+  const participant = await seedParticipant(context, "raw-retained");
+  const old = await seedDevice(context, participant, "raw-retained-old");
+  const next = await seedDevice(context, participant, "raw-retained-next");
+  const raw = await stageRawReadyDay(context, old, first);
+  const typed = await stageScaleV12Day(modules, pool, context.schema, context.options, old, second,
+    [usageAt(second, 0, KNOWN)]);
+  const generation = await publishLegacyRawHead(context, old, [raw, typed]);
+  assert.deepEqual(await head(context, old), { generation_id: generation, revision: 1 });
+  const before = await usageCounts(context, participant, second, second);
+  assert.deepEqual(before, { [second]: 1 });
+  const candidate = await stageScaleV12Day(modules, pool, context.schema, context.options, next, second,
+    [usageAt(second, 1, KNOWN)]);
+  await assertRawProofRefused(context, next, await prepared(context, next, [candidate]));
+  assert.deepEqual(await head(context, old), { generation_id: generation, revision: 1 });
+  assert.deepEqual(await usageCounts(context, participant, second, second), before);
 }));

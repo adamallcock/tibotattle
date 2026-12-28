@@ -337,13 +337,12 @@ class ClassificationWork {
   constructor(private readonly client: PostgresClient, private readonly s: string,
     private readonly input: PostgresClassificationActivation, private readonly stages: FailureStageContext) {}
   private v12Selection(name: RecordSet): string {
-    // Ordinary activation keeps the legacy-only storage contract. Scoped
-    // history recovery needs complete typed evidence. Include even a chunk
-    // without its first typed row so the count check below refuses it.
-    const join = this.input.deferredDays ? "LEFT JOIN" : "JOIN";
+    // A legacy READY manifest can contain raw records only. Its chunks
+    // still count toward the expected total. Never treat a missing typed
+    // row as an empty day in either a new proposal or retained evidence.
     return `SELECT chunk.*, (row_number() OVER (ORDER BY first_record.id) - 1) / ${CHUNKS_PER_BATCH} AS batch
       FROM (${v12ChunkScope(this.s, name !== "source_12")}) chunk
-      ${join} LATERAL (
+      LEFT JOIN LATERAL (
         SELECT id FROM ${t(this.s,"telemetry_v12_typed_records")}
         WHERE chunk_id=chunk.id ORDER BY record_index LIMIT 1
       ) first_record ON true`;
