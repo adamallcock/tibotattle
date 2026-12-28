@@ -656,7 +656,7 @@ export function createPostgresTypedV12Domain(
         await recheckAuthority(client, principal);
         return current;
       };
-      let preparedPublication = false;
+      let exactReceiptPrepared = false;
       const result = await withPostgresMutation(pool, async (connection) => {
         const client = trackActivationQueryFailures(connection, () => transactionQueryStage,
           () => !preciseQueryStageActive, (stage) => { classificationFailureStage ??= stage; });
@@ -667,7 +667,10 @@ export function createPostgresTypedV12Domain(
         const state = await stateRow(client, schema, principal.participantId);
         if (ownerRecovery && state.generation_id !== (history?.generationId ?? null)) throw conflict("state");
         const replay = await readReplay(client, state);
-        if (replay) return activationResult(replay, true);
+        if (replay) {
+          exactReceiptPrepared = true;
+          return activationResult(replay, true);
+        }
         const predecessorResult = await client.query<PredecessorRow>(
           `SELECT input_revision, to_char(from_day, 'YYYY-MM-DD') AS from_day,
                   to_char(through_day, 'YYYY-MM-DD') AS through_day,
@@ -902,7 +905,7 @@ export function createPostgresTypedV12Domain(
         );
         if (consumed.rowCount !== 1) throw conflict("state");
         if (!history) await clearCoveredRekey(client, schema, principal, manifest.fromDay, manifest.throughDay);
-        preparedPublication = true;
+        exactReceiptPrepared = true;
         return activationResult({
           id: generationId,
           manifest_digest: manifest.manifestDigest,
@@ -915,11 +918,12 @@ export function createPostgresTypedV12Domain(
         preserveSafeError,
       }).catch(async (error) => {
         const lifecycle = transactionFailureStage(error, operation);
-        // Concurrent submissions already serialize before the first read.
-        // Only a lost COMMIT response can have published this transaction.
-        // A definite failure (including a lock timeout) must not wait again.
-        const uncertain = preparedPublication && lifecycle.matched && lifecycle.stage === "transaction_finalization";
-        const replay = uncertain ? await withPostgresMutation(pool, async (client) => {
+        // Finalization errors include lost COMMIT responses. Read back once
+        // under fresh locks, without repeating a write. Only a publication or
+        // its exact replay qualifies. An unchanged receipt may name a different
+        // digest, and refusals and pre-commit failures must not wait again.
+        const verifyReceipt = exactReceiptPrepared && lifecycle.matched && lifecycle.stage === "transaction_finalization";
+        const replay = verifyReceipt ? await withPostgresMutation(pool, async (client) => {
           if (ownerRecovery) {
             await assertPostgresCollectionControl(client, config.primarySchema, "processing", { forShare: true });
           }

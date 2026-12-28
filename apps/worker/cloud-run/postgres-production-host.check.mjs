@@ -378,12 +378,17 @@ test("v1.2 failure stages follow the terminal transaction lifecycle and replay r
 
   async function runScenario(scenario) {
     let connections = 0;
+    const replayClockReads = [];
     const makeClient = (main) => ({
       async query(sql, values) {
         if (main && scenario === "begin" && sql === "BEGIN") throw trigger;
         if (main && (scenario === "rollback" || scenario === "release")
             && sql.includes("SELECT typed.schema_version")) throw trigger;
         if (main && (scenario === "commit" || scenario === "commit_replay") && sql === "COMMIT") throw trigger;
+        if (sql === "SELECT clock_timestamp() AS now") {
+          replayClockReads.push(main ? "original" : "readback");
+          return { rows: [{ now: new Date(now + replayClockReads.length) }], rowCount: 1 };
+        }
         if (sql.startsWith("SELECT typed.schema_version")) return { rows: [versions], rowCount: 1 };
         if (sql.startsWith("SELECT v.revision AS input_revision")) {
           assert.match(sql, /FOR UPDATE OF v/u);
@@ -429,6 +434,8 @@ test("v1.2 failure stages follow the terminal transaction lifecycle and replay r
       const result = await observe("v1.2", activate);
       assert.equal(result.replay, true);
       assert.equal(connections, 2, "a failed commit requires fresh authorized readback");
+      assert.deepEqual(replayClockReads, ["original", "readback"],
+        "each replay must recheck current database time under its own lock");
       assert.equal(events.length, 1);
       assert.equal(events[0].outcome, "replayed");
       assert.equal(events[0].failureStage, null, "a recovered commit error is a successful replay, not a failure stage");

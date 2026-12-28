@@ -742,8 +742,11 @@ function newGeneration(result, previousGenerationId) {
   return result;
 }
 
-for (const scenario of ["current", "new-revision", "expired-device"]) {
-  test(`lost activation COMMIT response rechecks current head and authority: ${scenario}`, {
+const lostCommitScenarios = ["current", "new-revision", "expired-device"];
+for (const { scenario, replay } of lostCommitScenarios.flatMap((scenario) => [
+  { scenario, replay: false }, { scenario, replay: true },
+])) {
+  test(`lost ${replay ? "replayed " : ""}activation COMMIT response rechecks current head and authority: ${scenario}`, {
     skip: !PG_TEST_SOCKET,
     timeout: 180_000,
   }, async () => {
@@ -753,6 +756,11 @@ for (const scenario of ["current", "new-revision", "expired-device"]) {
       const day = await registerEmptyDay(context, principal, DAY_ONE);
       const manifest = domainManifest(await context.domain.createPredecessor(principal), [day]);
       const before = await maxSequence(context);
+      if (replay) {
+        const initial = await context.domain.activate(principal, manifest);
+        assert.equal(initial.replay, false);
+        assert.equal(await maxSequence(context), before + 1);
+      }
       const nowEpoch = Date.now();
       const interrupted = interposeAfterQuery(pool, text => text === "COMMIT", async () => {
         if (scenario === "new-revision") {
