@@ -391,10 +391,16 @@ function catchLogLevel(error: ApiError): "error" | "warn" {
   return error.status >= 500 && !EXPECTED_CONTAINMENT_CODES.has(error.code) ? "error" : "warn";
 }
 
-function passThroughHeaders(source: Headers): Headers {
+function passThroughHeaders(source: Headers, routeId?: ExactWorkerRouteId, status?: number): Headers {
   const headers = new Headers();
   for (const [name, value] of source) {
     if (name === "set-cookie" || DROPPED_RESPONSE_HEADER_SET.has(name)) continue;
+    // These negotiation signals apply only to the exact authenticated v1.2
+    // responses. Discard malformed, combined, or unrelated origin values.
+    if (name === "x-tibotattle-sync-plan"
+        && (routeId !== "telemetry_v12_domain_predecessor" || status !== 201 || value !== "v1")) continue;
+    if (name === "x-tibotattle-sync-hold"
+        && (routeId !== "telemetry_v12_domain_activate" || status !== 409 || value !== "rekey")) continue;
     headers.append(name, value);
   }
   for (const cookie of source.getSetCookie()) headers.append("set-cookie", cookie);
@@ -837,7 +843,7 @@ export function createEdgeOriginProxy(options: EdgeOriginProxyOptions): EdgeOrig
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
-      headers: passThroughHeaders(response.headers),
+      headers: passThroughHeaders(response.headers, routeId, response.status),
     });
   }
 

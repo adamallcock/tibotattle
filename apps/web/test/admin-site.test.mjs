@@ -13,7 +13,7 @@ const fixture = async (name) => JSON.parse(await readFile(
 ));
 const ADMIN_READ_PATHS = [
   "/api/v1/admin/overview", "/api/v1/admin/community/allowance-preview",
-  "/api/v1/admin/metrics/history", "/api/v1/admin/reconstruction-progress?detail=preparation",
+  "/api/v1/admin/metrics/history", "/api/v1/admin/reconstruction-progress?detail=preparation&freshness=v1",
 ];
 
 function metricsHistoryPayload() {
@@ -2172,6 +2172,58 @@ test("full-refresh panels render real recorded evidence without incremental grap
   });
 });
 
+test("full-refresh freshness distinguishes accepted uploads, journal changes, evidence days and runs", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  overview.counts.contributions.latestAcceptedAt = "2026-10-11T07:25:00.000Z";
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress) : healthyAdminRead(path, overview), async documentRef => {
+    await waitFor(() => reconstructionText(documentRef).includes("latest accepted upload"));
+    const text = reconstructionText(documentRef);
+    assert.ok(text.includes(`Latest accepted upload ${formatReportingTime(overview.counts.contributions.latestAcceptedAt)}`));
+    assert.ok(text.includes(`Latest journal change ${formatReportingTime(progress.pipeline.ingestion.latestRecordedAt)}`));
+    assert.match(text, /Latest published evidence day 2026-10-10/u);
+    assert.ok(text.includes(`Refresh finished ${formatReportingTime(progress.work.lastRun.finishedAt)}`));
+    assert.match(text, /newer than the latest journal change/u);
+    assert.match(text, /newer than the latest published evidence day/u);
+    assert.match(text, /after the last recorded refresh finished/u);
+    assert.match(text, /Journal changes can include other events/u);
+    assert.match(text, /Activation authorizations remain unconsumed/u);
+  });
+});
+
+test("full-refresh freshness preserves missing timestamps and stale overview evidence", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  overview.counts.contributions.latestAcceptedAt = null;
+  progress.pipeline.ingestion.pendingActivations = null;
+  let fail = false;
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress)
+    : path === ADMIN_READ_PATHS[0] && fail ? unavailableResponse() : healthyAdminRead(path, overview), async documentRef => {
+    await waitFor(() => reconstructionText(documentRef).includes("Latest accepted upload None recorded"));
+    assert.match(reconstructionText(documentRef), /Unconsumed activation authorizations Unavailable/u);
+    assert.doesNotMatch(reconstructionText(documentRef), /latest accepted upload is newer|Activation authorizations remain unconsumed/u);
+    fail = true;
+    await documentRef.byId.get("refresh").listeners.get("click")();
+    await waitFor(() => documentRef.byId.get("service-state").textContent.includes("Refresh unavailable"));
+    assert.doesNotMatch(reconstructionText(documentRef), /latest accepted upload is newer/u);
+  });
+});
+
+test("full-refresh freshness marks the retained upload when the overview read fails", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  overview.counts.contributions.latestAcceptedAt = "2026-10-11T07:25:00.000Z";
+  let fail = false;
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress)
+    : path === ADMIN_READ_PATHS[0] && fail ? unavailableResponse() : healthyAdminRead(path, overview), async documentRef => {
+    await waitFor(() => reconstructionText(documentRef).includes("after the last recorded refresh finished"));
+    fail = true;
+    await documentRef.byId.get("refresh").listeners.get("click")();
+    await waitFor(() => reconstructionText(documentRef).includes("Latest accepted upload Last known"));
+    assert.doesNotMatch(reconstructionText(documentRef), /latest accepted upload is newer|after the last recorded refresh finished/u);
+  });
+});
+
 test("full-refresh unknown cursor, missing runs and failed reads never become zeros or idle", async () => {
   const overview = await fixture("admin-overview-valid.json");
   const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
@@ -2921,4 +2973,36 @@ test("admin.js links against a public reader that predates v1.5 and spells the v
     ["COMMUNITY_ALLOWANCE_NORMALIZATION", "COMMUNITY_ALLOWANCE_PRO10_NORMALIZATION", "planWeeklyApiEquivalentUsd"]);
   assert.ok(source.includes(`"${COMMUNITY_ALLOWANCE_PRO20_PROMAX_NORMALIZATION}"`),
     "the admin's spelled-out v1.5 normalization matches the public reader's");
+});
+
+test("v5 reconstruction shows activation separately from upload and published days", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  progress.schemaVersion = 5;
+  progress.v12Freshness = { state: "available", latestHeadUpdatedAt: "2026-10-11T07:10:00.000Z",
+    latestActivationRecordedAt: "2026-10-11T07:11:00.000Z", latestActivatedThroughDay: "2026-10-09" };
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress) : healthyAdminRead(path, overview), async documentRef => {
+    await waitFor(() => reconstructionText(documentRef).includes("Newest activated v1.2 range through 2026-10-09"));
+    const text = reconstructionText(documentRef);
+    assert.ok(text.includes(`Latest stored v1.2 head update ${formatReportingTime(progress.v12Freshness.latestHeadUpdatedAt)}`));
+    assert.ok(text.includes(`Latest recorded v1.2 activation ${formatReportingTime(progress.v12Freshness.latestActivationRecordedAt)}`));
+    assert.match(text, /Latest published evidence day 2026-10-10/u);
+    assert.match(text, /can include empty days/u);
+  });
+});
+
+test("an old origin rejects the opt-in and falls back to v4 without inventing activation", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  const oldPath = "/api/v1/admin/reconstruction-progress?detail=preparation";
+  let fellBack = false;
+  await withAdminPage(async path => {
+    if (path === ADMIN_READ_PATHS[3]) return { ok: false, status: 400, async json() { return { error: { code: "BODY_INVALID" } }; } };
+    if (path === oldPath) { fellBack = true; return response(progress); }
+    return healthyAdminRead(path, overview);
+  }, async documentRef => {
+    await waitFor(() => reconstructionText(documentRef).includes("Latest recorded v1.2 activation Unavailable"));
+    assert.equal(fellBack, true);
+    assert.match(reconstructionText(documentRef), /Newest activated v1.2 range through Unavailable/u);
+  });
 });
