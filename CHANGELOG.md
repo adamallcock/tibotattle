@@ -37,7 +37,12 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
-[0.1.36 candidate notes](./release-notes/0.1.36.md)
+## [0.1.36](./release-notes/0.1.36.md) - 2026-12-28
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.36) ·
+[changes since the 0.1.35 candidate](https://github.com/adamallcock/tibotattle/compare/v0.1.35...v0.1.36) ·
+[changes since the 0.1.34 public release](https://github.com/adamallcock/tibotattle/compare/v0.1.34...v0.1.36)
 
 - Recover first-turn Standard, Fast and Ultrafast measurements when Codex
   records developer tools before the thread settings.
