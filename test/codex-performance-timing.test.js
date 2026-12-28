@@ -291,6 +291,201 @@ test('first same-thread settings before any output initialize a mode after task 
   }
 });
 
+function firstToolTurn(tier = 'priority') {
+  const [session, start, declaration, model, completed, receipt, end] = initialSettingsFixture(tier);
+  const response = (at, type) => record(at, 'response_item', {
+    type, internal_chat_message_metadata_passthrough: { turn_id: 'synthetic-turn' },
+  });
+  const count = baselineCount(1200, 100, 100);
+  delete count.payload.turn_id;
+  return [
+    session, start,
+    record(100, 'response_item', { type: 'additional_tools', role: 'developer', tools: [{ type: 'namespace' }] }),
+    model, declaration, response(800, 'agent_message'), completed, receipt,
+    response(1100, 'custom_tool_call_output'), count,
+    item(1600, 'synthetic-turn', 1400, 1600, 'AgentMessage'),
+    usage(1600, 'synthetic-turn', 'synthetic-second', 50, 150), end,
+  ];
+}
+
+test('first tool turn retains its declared speed across checkpoints without counting usage twice', () => {
+  for (const [tier, mode] of [['default', 'standard'], ['priority', 'fast'], ['ultrafast', 'ultrafast']]) {
+    const rows = firstToolTurn(tier);
+    const row = rowFor(rows);
+    assert.equal(row.speed_mode, mode);
+    assert.equal(row.speed_mode_source, 'rollout_thread_settings');
+    assert.equal(row.sample_tokens, 150);
+    assert.equal(row.sample_duration, 400);
+    assert.equal(row.ttft, 800);
+    const report = modelPerformanceProjection([row], { speedMode: mode, now: BASE + 3000 });
+    assert.equal(report.models[0].speedTurns, 1);
+    assert.equal(report.models[0].speed[0].points[0].median, 375);
+    const daily = projectTelemetryPerformanceDay([row], {
+      day: '2026-09-01', provider: 'openai_codex', now: BASE + 3000,
+    });
+    assert.equal(daily.find(group => group.speedMode === mode)?.speedTurns, 1);
+    Object.assign(rows[2].payload, { thread_id: 'synthetic-session', turn_id: 'synthetic-turn' });
+    for (const entry of [rows[1], rows[3], rows.at(-1)]) entry.payload.thread_id = 'synthetic-session';
+    rows[4].payload.turn_id = 'synthetic-turn';
+    rows[8].payload.type = 'function_call_output';
+    assert.deepEqual(rowFor(rows), row);
+    for (let split = 1; split < rows.length; split++) {
+      const prefix = parse(rows.slice(0, split));
+      const saved = JSON.parse(JSON.stringify(prefix.parser.state()));
+      assert.deepEqual(parse(rows.slice(split), saved, split).result, [row], `${tier} checkpoint ${split}`);
+    }
+  }
+});
+
+test('first tool turn still rejects conflicting, incomplete and out-of-order speed evidence', () => {
+  for (const [label, mutate] of [
+    ['wrong start thread', rows => { rows[1].payload.thread_id = 'other'; }],
+    ['wrong context thread', rows => { rows[3].payload.thread_id = 'other'; }],
+    ['explicitly cleared context tier', rows => { rows[3].payload.service_tier = null; }],
+    ['wrong settings turn', rows => { rows[4].payload.turn_id = 'other'; }],
+    ['malformed settings turn', rows => { rows[4].payload.turn_id = null; }],
+    ['wrong completion thread', rows => { rows.at(-1).payload.thread_id = 'other'; }],
+    ['wrong setup role', rows => { rows[2].payload.role = 'assistant'; }],
+    ['wrong setup thread', rows => { rows[2].payload.thread_id = 'other'; }],
+    ['wrong setup turn', rows => { rows[2].payload.turn_id = 'other'; }],
+    ['conflicting setup metadata', rows => {
+      rows[2].payload.internal_chat_message_metadata_passthrough = { turn_id: 'other' };
+    }],
+    ['setup predates turn', rows => { rows[2].timestamp = new Date(BASE - 1).toISOString(); }],
+    ['missing tools', rows => { delete rows[2].payload.tools; }],
+    ['malformed tools', rows => { rows[2].payload.tools = [null]; }],
+    ['blank tool type', rows => { rows[2].payload.tools = [{ type: ' ' }]; }],
+    ['earlier agent message', rows => { rows[5].timestamp = rows[2].timestamp; }],
+    ['unattributed message', rows => { delete rows[5].payload.internal_chat_message_metadata_passthrough; }],
+    ['other tool turn', rows => { rows[8].payload.internal_chat_message_metadata_passthrough.turn_id = 'other'; }],
+    ['conflicting tool thread', rows => { rows[8].payload.thread_id = 'other'; }],
+    ['conflicting message thread', rows => {
+      rows[5].payload.internal_chat_message_metadata_passthrough.thread_id = 'other';
+    }],
+    ['wrong count turn', rows => { rows[9].payload.turn_id = 'other'; }],
+    ['wrong count thread', rows => { rows[9].payload.thread_id = 'other'; }],
+    ['count predates receipt', rows => { rows[9].timestamp = rows[5].timestamp; }],
+    ['different total', rows => { rows[9].payload.info.total_token_usage.output_tokens++; }],
+    ['different total reasoning', rows => { rows[9].payload.info.total_token_usage.reasoning_output_tokens++; }],
+    ['different last output', rows => { rows[9].payload.info.last_token_usage.output_tokens++; }],
+    ['different last usage', rows => { rows[9].payload.info.last_token_usage.reasoning_output_tokens++; }],
+    ['changed mode', rows => rows.splice(10, 0, settings(1300, 'default'))],
+  ]) {
+    const rows = firstToolTurn();
+    mutate(rows);
+    const row = rowFor(rows);
+    assert.ok(['unknown', 'mixed'].includes(row.speed_mode), label);
+    assert.equal(row.sample_tokens, 150, label);
+    assert.equal(row.sample_duration, 400, label);
+  }
+});
+
+test('settings from another thread cannot label the next turn after tool setup', () => {
+  const rows = firstToolTurn();
+  rows[4].payload.thread_id = 'other';
+  const next = performanceFixture({ turnId: 'next', start: 4000, includeSetting: false }).slice(1);
+  const prefix = parse(rows);
+  assert.equal(prefix.result[0].speed_mode, 'unknown');
+  const saved = JSON.parse(JSON.stringify(prefix.parser.state()));
+  const [unobserved] = parse(next, structuredClone(saved), rows.length).result;
+  assert.equal(unobserved.speed_mode, 'unknown');
+  const own = event(3000, 'thread_settings_applied', {
+    thread_id: 'synthetic-session', turn_id: undefined, thread_settings: { service_tier: 'default' },
+  });
+  const [observed] = parse([own, ...next], saved, rows.length).result;
+  assert.equal(observed.speed_mode, 'standard');
+});
+
+test('a conflicting context thread invalidates speed without inventing a model change', () => {
+  const rows = firstToolTurn();
+  const expected = { ...rowFor(rows), speed_mode: 'unknown', speed_mode_source: 'unobserved' };
+  rows[3].payload.service_tier = 'priority';
+  const repeated = structuredClone(rows[3]);
+  repeated.payload.thread_id = 'other';
+  rows.splice(4, 0, repeated);
+  assert.deepEqual(rowFor(rows), { ...expected, offset: rows.length });
+  const saved = JSON.parse(JSON.stringify(parse(rows.slice(0, 5)).parser.state()));
+  assert.deepEqual(parse(rows.slice(5), saved, 5).result, [rowFor(rows)]);
+});
+
+test('context before tool setup preserves only same-thread speed evidence across restarts', () => {
+  for (const [thread, tier, mode, source] of [
+    ['other', undefined, 'unknown', 'unobserved'],
+    ['other', 'priority', 'unknown', 'unobserved'],
+    ['synthetic-session', undefined, 'fast', 'rollout_thread_settings'],
+    ['synthetic-session', 'priority', 'fast', 'turn_context_service_tier'],
+  ]) {
+    const rows = firstToolTurn();
+    const [boundary] = rows.splice(3, 1);
+    boundary.timestamp = rows[1].timestamp;
+    boundary.payload.thread_id = thread;
+    if (tier) boundary.payload.service_tier = tier;
+    rows.splice(1, 0, boundary);
+    const expected = { ...rowFor(firstToolTurn()), speed_mode: mode, speed_mode_source: source };
+    assert.deepEqual(rowFor(rows), expected);
+    for (let split = 1; split < rows.length; split++) {
+      const saved = JSON.parse(JSON.stringify(parse(rows.slice(0, split)).parser.state()));
+      assert.deepEqual(parse(rows.slice(split), saved, split).result, [expected],
+        `${thread} ${tier} checkpoint ${split}`);
+    }
+  }
+});
+
+test('a saved context tier requires matching task-boundary proof without a settings timeline', () => {
+  const rows = firstToolTurn();
+  rows[3].timestamp = rows[1].timestamp;
+  rows[3].payload.service_tier = 'priority';
+  const prefix = parse(rows.slice(0, 4));
+  for (const corrupt of [
+    entry => { entry.at--; },
+    entry => { entry.mode = 'standard'; },
+    entry => { entry.modeOverride = false; },
+  ]) {
+    const saved = structuredClone(prefix.parser.state());
+    corrupt(Object.values(saved.contextHistory)[0]);
+    const [row] = parse(rows.slice(4), saved, 4).result;
+    assert.equal(row.speed_mode, 'unknown');
+    assert.equal(row.sample_tokens, 150);
+  }
+});
+
+test('a quota-only snapshot cannot make a counter reset look like the first receipt', () => {
+  for (const [label, earlier, mode] of [
+    ['no earlier usage', [], 'fast'],
+    ['prior cumulative count', [baselineCount(-100, 1000, 100)], 'unknown'],
+    ['prior receipt in another turn', [
+      event(-1000, 'task_started', { turn_id: 'prior-turn' }),
+      usage(-500, 'prior-turn', 'prior-response', 30, 30),
+      event(-100, 'task_complete', { turn_id: 'prior-turn', duration_ms: 900 }),
+    ], 'unknown'],
+  ]) {
+    const rows = firstToolTurn();
+    rows.splice(9, 0, event(1150, 'token_count', { info: null }));
+    rows.splice(1, 0, ...earlier);
+    const expected = parse(rows).result;
+    const turn = expected.at(-1);
+    assert.equal(turn.speed_mode, mode, label);
+    assert.equal(turn.sample_tokens, 150, label);
+    assert.equal(turn.sample_duration, 400, label);
+    for (let split = 1; split < rows.length; split++) {
+      const prefix = parse(rows.slice(0, split));
+      const saved = JSON.parse(JSON.stringify(prefix.parser.state()));
+      const suffix = parse(rows.slice(split), saved, split);
+      assert.deepEqual([...prefix.result, ...suffix.result], expected, `${label} checkpoint ${split}`);
+    }
+  }
+});
+
+test('a checkpoint without prior usage evidence cannot prove a first receipt', () => {
+  const rows = firstToolTurn();
+  const saved = JSON.parse(JSON.stringify(parse(rows.slice(0, 9)).parser.state()));
+  delete saved.initialUsage;
+  const [row] = parse(rows.slice(9), saved, 9).result;
+  assert.equal(row.speed_mode, 'unknown');
+  assert.equal(row.sample_duration, 400);
+  assert.equal(row.sample_tokens, 150);
+});
+
 test('late initialization requires thread identity, unique turn, and no preceding output or tier', () => {
   for (const [label, mutate] of [
     ['missing thread identity', rows => { delete rows[2].payload.thread_id; }],

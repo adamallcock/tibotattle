@@ -482,7 +482,7 @@
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
     "workloadCodeFileCount": 457,
-    "workloadCodeSha256": "d6e1e5f348fc7d2b50c34e948f663afbd7f388471b13d5121e2fbc6f848048bb"
+    "workloadCodeSha256": "95327b5984337c12a4163b66d428ef93d27749dd97afcbfe2ef3f7607dfe4188"
   },
   "determinism": {
     "comparisons": {
@@ -500,8 +500,8 @@
     "projectionVersion": "g1-r7-release-deterministic-projection-v0.1",
     "runCount": 2,
     "runProjectionSha256es": [
-      "d87fec9a717db3e2b5b389a1ecdf7b1f769a9f0b5e3b12b94f9d2fea590fc1ac",
-      "d87fec9a717db3e2b5b389a1ecdf7b1f769a9f0b5e3b12b94f9d2fea590fc1ac"
+      "d5d7732f7a6f6f952377ac972ac2b3c03e1c213967fadeec351841fc13ccb4ca",
+      "d5d7732f7a6f6f952377ac972ac2b3c03e1c213967fadeec351841fc13ccb4ca"
     ],
     "status": "partial"
   },
@@ -822,20 +822,20 @@
       "decodedBytes": 0,
       "durablePeakRssBytes": 0,
       "encodedBytes": 0,
-      "externalPeakRssBytes": 358219776,
-      "externalRssSampleCount": 68,
-      "externalRssSampleFailureCount": 1,
+      "externalPeakRssBytes": 354598912,
+      "externalRssSampleCount": 62,
+      "externalRssSampleFailureCount": 0,
       "filesystem": {
         "afterBytes": 0,
         "beforeBytes": 0,
-        "sampledHighWaterBytes": 30832840
+        "sampledHighWaterBytes": 30807725
       },
       "outputRecords": 0,
-      "parentElapsedMs": 3576,
+      "parentElapsedMs": 3146,
       "runCount": 2,
       "sourceBytes": 0,
       "sourceFiles": 0,
-      "stderrBytes": 169,
+      "stderrBytes": 168,
       "stdoutBytes": 42487
     },
     "kind": "release_materialized_boundaries",
@@ -894,7 +894,7 @@
     }
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "e9fe219d8aedd04650bf3860bab6aaaa50de9b28428cbaa927b0c32c8a264511",
+  "receiptSha256": "b59e4adffd6847f818e6bbe67d6da0e009207e5f76fb03a4dd26bf37ffbe3f11",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",

@@ -4,7 +4,7 @@ import { createHmac } from 'node:crypto';
 
 export const METHOD = 2;
 // Parsing semantics can advance without changing stable timing HMAC identities.
-export const INFERENCE_TIMING_PARSER_VERSION = 23;
+export const INFERENCE_TIMING_PARSER_VERSION = 24;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
@@ -112,6 +112,7 @@ function normalizeSavedContextHistory(value, isRecognizedModel) {
       invalid: entry.invalid,
       ...mode,
     };
+    if (Object.hasOwn(entry, 'threadConflict')) entries[key].threadConflict = entry.threadConflict !== false;
   }
   if (Object.keys(entries).length > MAX_CONTEXT_HISTORY) {
     return { entries: {}, invalid: true };
@@ -204,7 +205,7 @@ export function createParser(key, saved, onTurn, {
   toolFree = false, recognizedModelId = model => MODELS.has(model) ? model : null,
 } = {}) {
   const s = saved ?? { own: null, blocked: false, model: null, effort: null, turns: {},
-    legacyTotal: null,
+    legacyTotal: null, initialUsage: 'none',
     diagnostics: { malformed: 0, oversized: 0, orphan: 0, capacity: 0, completed: 0 } };
   const rejectToolFree = () => {
     for (const turn of Object.values(s.turns)) {
@@ -251,15 +252,17 @@ export function createParser(key, saved, onTurn, {
     }
   }
   if (s.tier.timeline.length === 0) {
-    // An observed mode on an active turn requires its declaration timeline.
-    // Keep fresh and explicitly unobserved turns as unknown without turning
-    // an empty, valid initial state into a global failure.
-    for (const turn of Object.values(s.turns)) {
-      if (!turn || typeof turn !== 'object') continue;
-      if ((turn.mode !== 'unknown' || turn.modeMixed
-          || turn.modeSource !== 'unobserved') && !turn.modeInvalid) {
-        turn.modeInvalid = true;
-      }
+    // A turn-level declaration at task start can precede all thread settings.
+    // Only its own matching, retained context can prove that mode on restart.
+    for (const [turnId, turn] of Object.entries(s.turns)) {
+      if (!turn || typeof turn !== 'object' || turn.modeInvalid) continue;
+      if (!turn.modeMixed && turn.mode === 'unknown' && turn.modeSource === 'unobserved') continue;
+      const context = s.contextHistory[turnId];
+      const provenAtStart = !turn.modeMixed && turn.modeInitializedAt === null
+        && turn.modeSource === 'turn_context_service_tier' && !s.contextHistoryInvalid
+        && context?.modeOverride && !context.invalid && !context.threadConflict && !context.modeInvalid
+        && context.at === turn.start && context.mode === turn.mode && context.modeSource === turn.modeSource;
+      if (!provenAtStart) turn.modeInvalid = true;
     }
   }
   if (s.contextHistoryInvalid) {
@@ -337,6 +340,7 @@ export function createParser(key, saved, onTurn, {
     const model = recognizedModelId(payload.model);
     const effort = knownEffort(model, payload.effort) ? payload.effort : null;
     const previous = turnId ? s.contextHistory[turnId] : null;
+    const conflictingThread = !matchesThread(payload.thread_id) || previous?.threadConflict === true;
     const modeEvidence = hasServiceTier
       ? contextModeFromRawTier(payload.service_tier)
       : previous ? {
@@ -345,6 +349,9 @@ export function createParser(key, saved, onTurn, {
         modeSource: previous.modeSource ?? 'unobserved',
         modeInvalid: previous.modeInvalid === true,
       } : defaultContextMode();
+    // A context may arrive before task_started. Keep the conflict separate
+    // from the model, effort and declared tier used for equal-time comparisons.
+    if (conflictingThread) modeEvidence.threadConflict = true;
     const globalRegressed = s.modelAt !== null && (!integer(at) || at < s.modelAt);
     const regressed = previous && (!integer(at) || at < previous.at);
     const equalConflict = previous && integer(at) && at === previous.at
@@ -383,6 +390,7 @@ export function createParser(key, saved, onTurn, {
     s.modelAt = at;
     const turn = turnId ? s.turns[turnId] : null;
     if (turn) {
+      if (conflictingThread) turn.modeInvalid = true;
       if ((turn.responses || turn.first !== null || turn.legacy.observed || turn.legacy.first !== null || turn.legacy.end !== null)
         && (turn.model !== s.model || turn.effort !== s.effort)) turn.mixed = true;
       if (!turn.modelObserved) {
@@ -408,10 +416,10 @@ export function createParser(key, saved, onTurn, {
     for (const active of Object.values(s.turns)) {
       if (active.model !== s.model || active.effort !== s.effort) active.mixed = true;
       if (active.modelObserved && active.stableModel !== s.model) active.modelStable = false;
-      if (hasServiceTier) active.modeInvalid = true;
+      if (hasServiceTier || conflictingThread) active.modeInvalid = true;
     }
   }
-  function setTierEvent(payload, at) {
+  function setTierEvent(payload, at, declaredTurnId) {
     const settings = payload?.thread_settings;
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
       markModeEvidenceInvalid(s);
@@ -421,6 +429,11 @@ export function createParser(key, saved, onTurn, {
     // evidence about speed. It must not manufacture a mode or reset the last
     // observed tier.
     if (!Object.hasOwn(settings, 'service_tier')) return;
+    if (!matchesThread(payload.thread_id)) {
+      // An unrelated declaration cannot become this thread's next default.
+      observeModeOutput();
+      return;
+    }
     const rawTier = settings.service_tier;
     if (!integer(at) || (rawTier !== null && typeof rawTier !== 'string')) {
       markModeEvidenceInvalid(s);
@@ -441,21 +454,21 @@ export function createParser(key, saved, onTurn, {
       return;
     }
     const normalized = modeFromRawTier(rawTier);
-    const active = Object.values(s.turns);
+    const active = Object.entries(s.turns);
     const firstDeclaration = !s.tier.invalid && s.tier.timeline.length === 0
-      && id(payload.thread_id) && hash('session', payload.thread_id) === s.own
-      && active.length === 1;
+      && id(payload.thread_id) && active.length === 1;
     if (s.tier.timeline.length >= MAX_TIER_EVENTS) {
       // A completed declaration is sufficient for future task-start lookup;
       // active turns already captured their mode. Keep the newest prior
       // declaration plus this event instead of poisoning all later rows.
       s.tier.timeline = s.tier.timeline.slice(-1);
     }
-    for (const turn of active) {
+    for (const [turnId, turn] of active) {
       if (at < turn.start) {
         turn.modeInvalid = true;
         markModeEvidenceInvalid(s);
-      } else if (firstDeclaration && !turn.modeInvalid && !turn.modeMixed
+      } else if (firstDeclaration && (payload.turn_id === undefined || declaredTurnId === turnId)
+          && !s.contextHistory[turnId]?.modeOverride && !turn.modeInvalid && !turn.modeMixed
           && turn.mode === 'unknown' && turn.modeSource === 'unobserved'
           && ['standard', 'fast', 'ultrafast'].includes(normalized.mode)
           && !turn.modeOutputSeen && !turn.modernSeen && turn.responses === 0
@@ -474,18 +487,36 @@ export function createParser(key, saved, onTurn, {
     s.tier.timeline.push({ at, mode: normalized.mode, source: normalized.modeSource });
     s.tier.lastAt = at;
   }
+  function matchesThread(threadId) {
+    return threadId === undefined || id(threadId) && hash('session', threadId) === s.own;
+  }
+  function matchesTurn(p, turn) {
+    if (!turn || !p || typeof p !== 'object' || Array.isArray(p) || !matchesThread(p.thread_id)) return false;
+    return p.turn_id === undefined || id(p.turn_id) && s.turns[hash('turn', `${s.own}/${p.turn_id}`)] === turn;
+  }
   function legacyCount(p, at) {
     const total = p.info?.total_token_usage, last = p.info?.last_token_usage;
+    // Quota-only snapshots clear the legacy timing baseline. Losing that
+    // baseline must not make a later counter reset look like first usage.
+    const firstAfterReceipt = s.initialUsage === 'single_receipt';
+    if (p.info != null) s.initialUsage = 'closed';
     const before = s.legacyTotal;
     s.legacyTotal = integer(total?.output_tokens) && integer(total?.reasoning_output_tokens)
       && total.reasoning_output_tokens <= total.output_tokens
       ? { output: total.output_tokens, reasoning: total.reasoning_output_tokens } : null;
     const active = Object.values(s.turns);
+    const turn = active.length === 1 ? active[0] : null;
     if (!s.legacyTotal || !before) {
       if (p.info != null && (!s.legacyTotal || s.legacyTotal.output !== 0
           || !integer(last?.output_tokens) || last.output_tokens !== 0
           || !integer(last?.reasoning_output_tokens) || last.reasoning_output_tokens > last.output_tokens)) {
-        observeModeOutput();
+        // A new thread can have a receipt before its first token_count. Only
+        // treat the count as attributable if it mirrors that single receipt.
+        const mirror = firstAfterReceipt && !before && turn?.responses === 1 && !turn.fatal && at >= turn.previous
+          && turn.tokens > 0 && turn.tokens === turn.finalTokens && turn.reasoning === turn.finalReasoning
+          && turn.tokens === s.legacyTotal?.output && turn.reasoning === s.legacyTotal.reasoning
+          && turn.tokens === last?.output_tokens && turn.reasoning === last.reasoning_output_tokens;
+        observeModeOutput(mirror && matchesTurn(p, turn) ? turn : null, at);
       }
       rejectToolFree();
       for (const t of active) {
@@ -498,10 +529,7 @@ export function createParser(key, saved, onTurn, {
     if (n === 0 && reasoning === 0) return; // Repeated snapshots are not responses.
     const matched = integer(n) && n > 0 && integer(reasoning) && reasoning <= n
       && n === last?.output_tokens && reasoning === last?.reasoning_output_tokens;
-    const turn = active.length === 1 ? active[0] : null;
-    const sameThread = p.thread_id === undefined || id(p.thread_id) && hash('session', p.thread_id) === s.own;
-    const sameTurn = p.turn_id === undefined || id(p.turn_id) && s.turns[hash('turn', `${s.own}/${p.turn_id}`)] === turn;
-    observeModeOutput(matched && sameThread && sameTurn ? turn : null, at);
+    observeModeOutput(matched && matchesTurn(p, turn) ? turn : null, at);
     if (active.length !== 1) {
       rejectToolFree();
       for (const t of active) { resetLegacy(t, at); t.legacy.windowBad = true; }
@@ -608,7 +636,7 @@ export function createParser(key, saved, onTurn, {
     }
     if (r.type === 'event_msg' && p.type === 'thread_settings_applied') {
       if (toolFree) { rejectToolFree(); return; }
-      setTierEvent(p, at);
+      setTierEvent(p, at, tid);
       return;
     }
     if (r.type === 'turn_context') {
@@ -617,28 +645,35 @@ export function createParser(key, saved, onTurn, {
     }
     if (r.type === 'event_msg' && ['agent_message', 'agent_reasoning', 'agent_reasoning_raw_content',
       'agent_message_delta', 'agent_reasoning_delta', 'agent_reasoning_raw_content_delta'].includes(p.type)) {
-      const sameThread = p.thread_id === undefined || id(p.thread_id) && hash('session', p.thread_id) === s.own;
-      observeModeOutput(sameThread ? s.turns[tid] : null, at);
+      observeModeOutput(matchesThread(p.thread_id) ? s.turns[tid] : null, at);
       return;
     }
     if (r.type === 'response_item') {
-      if (['function_call_output', 'custom_tool_call_output'].includes(p.type)) {
-        observeModeOutput();
-        for (const t of Object.values(s.turns)) t.legacy.toolSeen = true;
-        return;
-      }
       if (p.type === 'compaction') { invalidate(); return; }
-      if (!['reasoning', 'function_call', 'custom_tool_call'].includes(p.type)
+      if (p.type === 'message' && ['user', 'system', 'developer'].includes(p.role)) return;
+      const meta = p.internal_chat_message_metadata_passthrough;
+      const toolResult = p.type === 'function_call_output' || p.type === 'custom_tool_call_output';
+      if (!toolResult && !['reasoning', 'function_call', 'custom_tool_call', 'agent_message'].includes(p.type)
         && !(p.type === 'message' && p.role === 'assistant')) {
-        if (!(p.type === 'message' && ['user', 'system', 'developer'].includes(p.role))) observeModeOutput();
-        if (p.type !== 'agent_message' && !(p.type === 'message' && ['user', 'system', 'developer'].includes(p.role)))
-          for (const t of Object.values(s.turns)) t.legacy.windowBad = true;
+        // Codex can declare developer tools before the first thread settings.
+        const active = Object.values(s.turns);
+        const toolSetup = p.type === 'additional_tools' && p.role === 'developer'
+          && active.length === 1 && integer(at) && at >= active[0].start
+          && matchesTurn(p, active[0]) && (meta === undefined || matchesTurn(meta, active[0]))
+          && Array.isArray(p.tools) && p.tools.every(tool => id(tool?.type) && tool.type.trim() !== '');
+        if (!toolSetup) observeModeOutput();
+        for (const t of active) t.legacy.windowBad = true;
         return;
       }
-      const meta = p.internal_chat_message_metadata_passthrough;
       const target = id(meta?.turn_id) ? hash('turn', `${s.own}/${meta.turn_id}`) : null;
       const t = s.turns[target];
-      observeModeOutput(t, at);
+      observeModeOutput(matchesThread(meta?.thread_id) && matchesTurn(p, t) ? t : null, at);
+      // Attributable output can establish ordering without becoming a timing endpoint.
+      if (toolResult) {
+        for (const active of Object.values(s.turns)) active.legacy.toolSeen = true;
+        return;
+      }
+      if (p.type === 'agent_message') return;
       if (!t) {
         for (const a of Object.values(s.turns)) {
           a.legacy.windowBad = true;
@@ -651,6 +686,9 @@ export function createParser(key, saved, onTurn, {
       return;
     }
     if (r.type === 'event_msg' && p.type === 'token_count') { legacyCount(p, at); return; }
+    if (r.type === 'token_usage_record') {
+      s.initialUsage = s.initialUsage === 'none' ? 'single_receipt' : 'closed';
+    }
     if (r.type === 'token_usage_record' || r.type === 'event_msg'
         && p.type === 'item_completed' && p.item?.type !== 'UserMessage') {
       const sameThread = id(p.thread_id) && hash('session', p.thread_id) === s.own;
@@ -693,7 +731,8 @@ export function createParser(key, saved, onTurn, {
       const modelKnownAtStart = contextAtStart && startModel !== null;
       s.turns[tid] = { start: at, model: startModel, effort: startEffort, mixed: false,
         modelObserved: modelKnownAtStart, stableModel: modelKnownAtStart ? startModel : null, modelStable: true,
-        mode: mode.mode, modeSource: mode.source, modeMixed: false, modeInvalid: mode.invalid,
+        mode: mode.mode, modeSource: mode.source, modeMixed: false,
+        modeInvalid: mode.invalid || !matchesThread(p.thread_id) || context?.threadConflict === true,
         modeOutputSeen: false, modeInitializedAt: null,
         boundaryInvalid: false, turnDurationProof: true,
         attributionInvalid: !modelKnownAtStart && (s.contextHistoryInvalid || context?.invalid === true),
@@ -782,10 +821,11 @@ export function createParser(key, saved, onTurn, {
         && t.first === null && t.duration <= elapsed + 2000;
       const ttft = boundary && !p.error && !attributionInvalid && integer(p.time_to_first_token_ms)
         && p.time_to_first_token_ms <= elapsed ? p.time_to_first_token_ms : null;
-      // An absent or earlier first-token observation cannot prove that all
-      // measured inference followed this late initial declaration.
+      // Only this thread's first-token evidence can confirm a late declaration.
       if (t.modeInitializedAt !== null
-          && (ttft === null || t.start + ttft < t.modeInitializedAt)) t.modeInvalid = true;
+          && (!matchesThread(p.thread_id) || ttft === null || t.start + ttft < t.modeInitializedAt)) {
+        t.modeInvalid = true;
+      }
       const sampled = boundary && reconciled && !t.fatal && !attributionInvalid && !p.error
         && t.covered > 0 && t.duration > 0 && t.duration <= elapsed + 2000;
       const legacy = boundary && !t.modernSeen && !t.fatal && !attributionInvalid && !p.error

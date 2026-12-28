@@ -128,8 +128,10 @@ test('parser upgrade reclassifies initial settings without changing retained tim
   const rows = fixture();
   rows[2].timestamp = new Date(BASE + 100).toISOString();
   rows[3].payload.started_at_ms = BASE + 200;
-  rows.splice(2, 0, rec(100, 'event_msg', { type: 'thread_settings_applied',
-    thread_id: 'synthetic-session', thread_settings: { service_tier: 'priority' } }));
+  rows.splice(2, 0,
+    rec(50, 'response_item', { type: 'additional_tools', role: 'developer', tools: [] }),
+    rec(100, 'event_msg', { type: 'thread_settings_applied',
+      thread_id: 'synthetic-session', thread_settings: { service_tier: 'priority' } }));
   await writeFile(file, lines(rows), { mode: 0o600 });
   const priorParser = (key, saved, emit) => createParser(key, saved, row => emit({
     ...row, speed_mode: 'mixed', speed_mode_source: 'mixed',
@@ -183,7 +185,7 @@ async function assertTimingModelUpgradeReplay(t, { model, previousVersion, newEf
   assert.ok(before.sources.every(source => source.parserVersion === previousVersion));
   old.close();
   await rm(absentFile);
-  assert.equal(INFERENCE_TIMING_PARSER_VERSION, 23);
+  assert.equal(INFERENCE_TIMING_PARSER_VERSION, 24);
   let current = await openTimingStore(directory, { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
   try {
     assert.deepEqual(readTimingRows(current, { withRevision: true }), before, 'opening does not relabel retained facts');
