@@ -500,6 +500,7 @@
         "test/web-release-lane.test.js",
         "scripts/reconcile-release-publication.mjs",
         "apps/worker/scripts/production-deploy.mjs",
+        "apps/worker/scripts/production-deploy.check.mjs",
         "apps/worker/scripts/production-release-archive.mjs",
         "test/electron-public-site.test.js"
       ],
