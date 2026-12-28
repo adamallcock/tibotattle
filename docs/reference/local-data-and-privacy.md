@@ -133,23 +133,25 @@ Compressed-only histories and missing timing remain unavailable.
 Speed classification uses recorded declarations, never current preferences to
 fill historical gaps. An initial same-thread settings declaration may follow
 `task_started` while the only active turn is still waiting for its first output.
-It initializes that turn's mode only when no earlier tier or output was observed,
-the intervening evidence is readable and attributable, and the recorded first-token
-time also follows the declaration. A developer `additional_tools` declaration
-counts as setup only when any supplied IDs match the sole active turn.
-Agent messages and tool results with matching turn metadata
-can establish output order without extending the measured response. A first
-`token_count` can confirm an existing receipt only when its totals and last
-usage match that single response, including reasoning tokens. Ambiguous legacy
-output, unreadable or oversized records, unattributed output and delayed
-earlier receipts prevent or revoke this inference
-for the affected turn. Independent timing measurements and later clean turns remain
-usable. Missing identity, concurrent turns, earlier or missing first-token evidence,
-and actual mode changes remain unknown or mixed. Timing parser v24 replays retained
-sources to repair earlier classifications without changing stable turn identities
-or timing values. Unavailable sources retain their previous measurements with
-incomplete parser provenance; they are not claimed as repaired. This classification
-also determines speed groups in eligible daily performance reports; their UTC
+The declaration must identify the thread and any supplied turn ID must match.
+An earlier tier, an explicit clear or output before the declaration prevents
+initialization. The recorded first token must be at or after the declaration.
+
+- A developer `additional_tools` record counts as setup when its tool list is
+  well formed and any supplied thread and turn IDs agree.
+- Agent messages and tool results with matching turn metadata establish output
+  order without extending the measured response.
+- The first usage-bearing `token_count` may confirm a single earlier receipt.
+  Both the cumulative and last output and reasoning counts must match that
+  receipt. Quota-only snapshots cannot erase evidence of earlier usage.
+
+Conflicting IDs, concurrent turns, unreadable or oversized records, ambiguous
+output, missing first-token evidence and real mode changes leave the affected
+turn unknown or mixed. Independent timing measurements and later clean turns
+remain usable. Timing parser v24 replays available sources without changing
+stable turn identities or timing values. Unavailable sources retain their
+previous measurements with incomplete parser provenance. The same classification
+determines speed groups in eligible daily performance reports. Their UTC
 calendar and sharing authorization remain unchanged.
 
 Page reads and daily-report requests renew a 60-second lease. Discovery is capped at 50,000 entries;
@@ -189,8 +191,8 @@ Mac app. Preserve both locations and migration backups during recovery.
 | `private/catalog-manifests-v1.json`, `private/catalog-feed-state-v1.json` | Signed active, candidate and scheduled catalogs, one optional signed checkpoint for a long update, retry and quarantine state, timestamps and counters. | Owner-only bounded files. Every restart rechecks held signatures. Unknown state versions remain untouched. |
 | `inference-timing-v2/source-<Codex-home digest>/catalog-local-v1/` | Separate local timing rows for newly reviewed identities, with version and digest. Never used to prepare shared performance reports. | Bounded replay from retained logs, keeping the existing performance stores and reporting formats intact. |
 | `inference-timing-v2/model-performance-snapshot.json` | At most twelve default UTC period/mode and twelve requested calendar/window completed timing projections, fixed model IDs, a validated IANA time zone, and numeric bins; 4 MiB owner-only, schema/digest-checked v6 envelope bound to the configured Codex source. Cache keys include period, speed mode, calendar and any exact end instant. | Uses the same atomic snapshot transport as Overview. Earlier receipts, including UTC-only v5 projections, are preserved and refused until reconstruction from retained timing rows produces a v6 replacement; they are never relabeled as local-calendar data. Unknown and mixed-mode turns are excluded from all selectable modes. Restored measurements keep their observation date while background scanning runs or fails; incomplete scans cannot replace them. First result saves immediately, then hourly, with latest completed results flushed on clean shutdown. |
-| `inference-timing-v2/source-<Codex-home digest>/timing-experiment.sqlite` (development source) | Separate owner-only timing sidecar: one row per completed turn, counts/durations/coverage, local HMAC keys, source cursors and bounded pending state. No raw content or IDs. | Maximum 256 MiB per selected source; parser method 2 and SQLite user version 4. The forward migration retains existing TPS/TTFT, adds nullable completion/mode fields and source revision counters, and fences older writers. The legacy unscoped sidecar is preserved without reading or migrating its unknown source provenance; first use rebuilds measurements from retained source logs. Incompatible stores, including version 1, are preserved and refused. Display periods do not delete evidence or migrate the accounting index. |
-| `inference-timing-v2/source-<Codex-home digest>/tool-free-v1/timing-experiment.sqlite` (development source) | Independent supplement for reconciled single-response turns without tools, plus its own source cursors and bounded scalar pending state. Shares the original private timing correlation key for local joins only. | Maximum 256 MiB; parser method 3 and SQLite user version 5. Its forward migration preserves previous supplement measurements and fences older writers; the original primary store remains separate. An incompatible or unavailable supplement does not hide original measurements. |
+| `inference-timing-v2/source-<Codex-home digest>/timing-experiment.sqlite` (development source) | Separate owner-only timing sidecar: one row per completed turn, counts/durations/coverage, local HMAC keys, source cursors and bounded pending state. No raw content or IDs. | Maximum 256 MiB per selected source; parser method 2 and SQLite user version 6. The forward migration retains existing TPS/TTFT, adds nullable completion/mode fields and source revision counters, and fences older writers. The legacy unscoped sidecar is preserved without reading or migrating its unknown source provenance; first use rebuilds measurements from retained source logs. Incompatible stores, including version 1, are preserved and refused. Display periods do not delete evidence or migrate the accounting index. |
+| `inference-timing-v2/source-<Codex-home digest>/tool-free-v1/timing-experiment.sqlite` (development source) | Independent supplement for reconciled single-response turns without tools, plus its own source cursors and bounded scalar pending state. Shares the original private timing correlation key for local joins only. | Maximum 256 MiB; parser method 3 and SQLite user version 7. Its forward migration preserves previous supplement measurements and fences older writers; the original primary store remains separate. An incompatible or unavailable supplement does not hide original measurements. |
 | `local-collector-state-v1.sqlite` | App-server quota observations, checkpoints, dedupe, locks, and replay-safe collector state. | Accumulates until explicit local erase or a reviewed migration/retention workflow. |
 | `private/` settings/handoff state | Automatic/incremental contribution settings, bounded OAuth restart handle, fast-mode preference, and speed baselines. | Settings persist; the OAuth handle expires and is bounded. |
 | Prepared contribution/review directories and queue | Exact local review, delivery, retry, and audit state. | Retained for replay-safe completion, explicit cleanup, or local erase. |
