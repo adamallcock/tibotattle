@@ -24,9 +24,9 @@ import { v12RetainedAuthorizationScopeSql } from "./analytics-v2/owners";
 import type { TelemetryActivationFailureStage } from "./telemetry-activation-observation";
 
 const CLASSIFICATION_WORK_MEM = "64MB";
-// The v1.2 storage contract admits at most 200 records per chunk. One
+// The v1.1 and v1.2 storage contracts admit at most 200 records per chunk. One
 // statement therefore copies at most 102,400 records, even for a single day.
-const V12_CHUNKS_PER_BATCH = 512;
+const CHUNKS_PER_BATCH = 512;
 
 export interface PostgresClassificationActivation {
   /** Owner reconciliation only. Refusal evidence for cross-day sessions,
@@ -158,17 +158,70 @@ function failureStageContext(client: PostgresClient,
   };
 }
 
-function v11CandidateSql(s: string): string {
+/** Apply v1.1 membership once per chunk. A candidate names the submitting
+ * device's READY days. Historical comparisons include every receipt-backed
+ * generation on every device, even if several generations reuse a day.
+ * A typed day needs both its manifest membership and an allocation per
+ * chunk (0033/0060). Keep partial mappings in the count so a short copy
+ * fails. Legacy-only days have neither. */
+function v11ChunkScope(s: string, candidate: boolean): string {
+  const scope = candidate
+    ? `SELECT day.manifest_id, $3::text AS device_id FROM candidate_days day
+        JOIN ${t(s,"telemetry_v11_day_manifests")} manifest ON manifest.id=day.manifest_id
+       WHERE manifest.participant_id=$2 AND manifest.device_id=$3
+         AND manifest.state='ready' AND manifest.chunk_day=day.day`
+    : `SELECT DISTINCT day.manifest_id, receipt.device_id
+        FROM ${t(s,"telemetry_v11_domains")} generation
+        JOIN ${t(s,"storage_v11_event_sources")} receipt ON receipt.generation_id=generation.id
+        JOIN ${t(s,"telemetry_v11_domain_days")} day ON day.generation_id=generation.id
+        JOIN ${t(s,"telemetry_v11_day_manifests")} manifest ON manifest.id=day.manifest_id
+       WHERE generation.participant_id=$2 AND receipt.participant_id=$2 AND manifest.participant_id=$2
+         AND manifest.device_id=receipt.device_id AND manifest.state='ready'`;
+  return `WITH selected AS MATERIALIZED (${scope}), devices AS MATERIALIZED (
+      SELECT device.id, ${t(s,"typed_legacy_admission_decode_id")}(device.original_id) AS device_id
+        FROM ${t(s,"typed_telemetry_owner_memberships")} membership
+        JOIN ${t(s,"typed_telemetry_devices")} device ON device.namespace_id=membership.namespace_id
+         AND device.owner_id=membership.owner_id
+       WHERE membership.source_format=11 AND membership.participant_id=$2)
+    SELECT typed.id, member.typed_manifest_id AS manifest_id, device.device_id, chunk.record_count,
+           allocation.first_source_row_id,
+           (row_number() OVER (ORDER BY allocation.first_source_row_id,chunk.id) - 1) / ${CHUNKS_PER_BATCH} AS batch
+      FROM selected
+      JOIN ${t(s,"telemetry_v11_chunks")} chunk ON chunk.manifest_id=selected.manifest_id
+      LEFT JOIN ${t(s,"typed_v11_chunk_allocations")} allocation ON allocation.chunk_id=chunk.id
+      LEFT JOIN ${t(s,"typed_v11_manifest_memberships")} member ON member.manifest_id=chunk.manifest_id
+      LEFT JOIN ${t(s,"typed_telemetry_chunks")} typed ON typed.namespace_id=allocation.namespace_id
+       AND typed.format=11 AND typed.original_id=allocation.chunk_original
+       AND typed.manifest_id=member.typed_manifest_id AND allocation.record_count=chunk.record_count
+      LEFT JOIN devices device ON device.id=typed.device_id AND device.device_id=selected.device_id
+       AND chunk.device_id=device.device_id AND chunk.participant_id=$2
+     WHERE member.manifest_id IS NOT NULL OR allocation.chunk_id IS NOT NULL`;
+}
+
+/** Page the same proof -> chunk -> allocation -> membership relationship as
+ * typed_v11_record_admissions. Use the chunk index before looking up payload
+ * columns. The record foreign keys tie its owner and device to this chunk. */
+function v11BatchSql(s: string): string {
   return `SELECT record.id,record.stream,record.occurrence_id,record.observed_at_ms,record.observed_day,
-      record.canonical_digest,record.provider_id,usage.model_id,session.value AS session_id,$3::text AS source_device_id
-    FROM ${t(s,"typed_telemetry_records")} record
-    JOIN ${t(s,"typed_v11_record_admissions")} admission ON admission.typed_record_id=record.id
-    JOIN candidate_days day ON day.manifest_id=admission.manifest_id
-    JOIN ${t(s,"telemetry_v11_day_manifests")} manifest ON manifest.id=admission.manifest_id
-    LEFT JOIN ${t(s,"typed_telemetry_usage")} usage ON usage.record_id=record.id
-    LEFT JOIN ${t(s,"typed_telemetry_identifiers")} session ON session.id=usage.session_id
-    WHERE record.format=11 AND manifest.participant_id=$2 AND manifest.device_id=$3 AND manifest.state='ready'
-      AND manifest.chunk_day=day.day`;
+      record.canonical_digest,record.provider_id,usage.model_id,session.value AS session_id,chunk.device_id AS source_device_id
+    FROM ${work("v11_chunks")} chunk
+    JOIN LATERAL (
+      SELECT typed_record_id,manifest_key FROM ${t(s,"typed_v11_record_proofs")}
+      WHERE chunk_key=chunk.id OFFSET 0
+    ) proof ON proof.manifest_key=chunk.manifest_id
+    JOIN LATERAL (
+      SELECT id,stream,occurrence_id,observed_at_ms,observed_day,canonical_digest,provider_id
+        FROM ${t(s,"typed_telemetry_records")}
+       WHERE id=proof.typed_record_id AND format=11 AND chunk_id=chunk.id AND manifest_id=chunk.manifest_id
+         AND source_row_id>=chunk.first_source_row_id AND source_row_id<chunk.first_source_row_id+chunk.record_count OFFSET 0
+    ) record ON true
+    LEFT JOIN LATERAL (
+      SELECT model_id,session_id FROM ${t(s,"typed_telemetry_usage")} WHERE record.stream=1 AND record_id=record.id OFFSET 0
+    ) usage ON true
+    LEFT JOIN LATERAL (
+      SELECT value FROM ${t(s,"typed_telemetry_identifiers")} WHERE id=usage.session_id OFFSET 0
+    ) session ON true
+    WHERE chunk.batch=$1::bigint AND chunk.device_id IS NOT NULL`;
 }
 
 /** Resolve the two v1.2 scopes once, before paging. Each typed record is
@@ -218,27 +271,10 @@ function v12BatchSql(s: string): string {
     WHERE chunk.batch=$1::bigint`;
 }
 
-/** Every device's retained legacy history; a caller restricts it by source_device_id. */
-function oldSql(s: string, format: 10 | 11): string {
-  const parent=format===11
-    ? `JOIN ${t(s,"typed_v11_record_admissions")} admission ON admission.typed_record_id=record.id
-       JOIN ${t(s,"telemetry_v11_day_manifests")} retained_manifest ON retained_manifest.id=admission.manifest_id AND retained_manifest.state='ready'
-       AND retained_manifest.participant_id=$2
-`
-    : `JOIN ${t(s,"typed_v1_record_admissions")} admission ON admission.typed_record_id=record.id
-       JOIN ${t(s,"telemetry_v1_chunks")} retained_chunk ON retained_chunk.id=admission.chunk_id AND retained_chunk.participant_id=$2
-       AND retained_chunk.superseded_at IS NULL AND retained_chunk.accepted_record_count=retained_chunk.record_count`;
-  // Acceptance depends only on (manifest, device), so it is decided once per
-  // accepted pair rather than per record, and each device id is decoded once
-  // (2026-10-11 production: 2.1M per-record probes, 64 s of a 163 s statement).
-  const accepted=format===11?`AND EXISTS (SELECT 1 FROM accepted_v11_sources accepted
-       WHERE accepted.manifest_id=admission.manifest_id AND accepted.device_id=device.source_device_id)`:"";
-  const acceptedCte=format===11?`,accepted_v11_sources AS MATERIALIZED (SELECT DISTINCT retained_day.manifest_id,receipt.device_id
-      FROM ${t(s,"telemetry_v11_domain_days")} retained_day
-      JOIN ${t(s,"storage_v11_event_sources")} receipt ON receipt.generation_id=retained_day.generation_id
-       AND receipt.participant_id=$2)`:"";
+/** All accepted v1 chunks across the participant's devices. */
+function v1SourceSql(s: string): string {
   return `WITH decoded_devices AS MATERIALIZED (SELECT id,${t(s,"typed_legacy_admission_decode_id")}(original_id) AS source_device_id
-      FROM ${t(s,"typed_telemetry_devices")})${acceptedCte}
+      FROM ${t(s,"typed_telemetry_devices")})
     SELECT record.id,record.stream,record.occurrence_id,record.observed_at_ms,record.observed_day,
       record.canonical_digest,record.provider_id,usage.model_id,session.value AS session_id,device.source_device_id
     FROM ${t(s,"typed_telemetry_records")} record
@@ -246,8 +282,12 @@ function oldSql(s: string, format: 10 | 11): string {
       AND membership.owner_id=record.owner_id AND membership.source_format=record.format AND membership.participant_id=$2
     JOIN decoded_devices device ON device.id=record.device_id
     LEFT JOIN ${t(s,"typed_telemetry_usage")} usage ON usage.record_id=record.id
-    LEFT JOIN ${t(s,"typed_telemetry_identifiers")} session ON session.id=usage.session_id ${parent}
-    WHERE record.format=${format} ${accepted}`;
+    LEFT JOIN ${t(s,"typed_telemetry_identifiers")} session ON session.id=usage.session_id
+    JOIN ${t(s,"typed_v1_record_admissions")} admission ON admission.typed_record_id=record.id
+    JOIN ${t(s,"telemetry_v1_chunks")} retained_chunk ON retained_chunk.id=admission.chunk_id
+      AND retained_chunk.participant_id=$2 AND retained_chunk.superseded_at IS NULL
+      AND retained_chunk.accepted_record_count=retained_chunk.record_count
+    WHERE record.format=10`;
 }
 
 function vector(input: PostgresClassificationActivation): string {
@@ -264,7 +304,7 @@ function predecessorCte():string{
  * Session-private: dropped once the proof passes, and discarded with the
  * caller's rollback on any refusal or error (ON COMMIT DROP otherwise). */
 type RecordSet = "candidate" | "deferred" | `source_${PostgresClassificationFormat}`;
-type WorkSet = RecordSet | "v12_chunks" | "rekey_twins" | "rekey_accepted"
+type WorkSet = RecordSet | "v11_chunks" | "v12_chunks" | "rekey_twins" | "rekey_accepted"
   | `${"foreign" | "exact"}_${PostgresClassificationFormat}`;
 function work(name: WorkSet): string { return `pg_temp.${quotePostgresIdentifier(`classification_${name}`)}`; }
 const WORK_SETS: readonly WorkSet[] = ["candidate", "deferred", "rekey_twins", "rekey_accepted", "source_10", "source_11", "source_12",
@@ -277,7 +317,7 @@ const WORK_SETS: readonly WorkSet[] = ["candidate", "deferred", "rekey_twins", "
 // typed_v11_record_admissions.legacy_occurrence_id (assertTypedV1Transition).
 const V1_STABLE_STREAMS = "1,3";
 // Every set statement binds the same three values; the unused scope CTE only
-// types them, so oldSql(10|11) may leave $3 unreferenced.
+// types them, so v1SourceSql may leave $3 unreferenced.
 function workPrelude(): string {
   return `WITH candidate_days AS MATERIALIZED (SELECT day::date,manifest_id
     FROM jsonb_to_recordset($1::jsonb->'candidate') AS input(day text,manifest_id text)),${predecessorCte()},
@@ -289,25 +329,30 @@ class ClassificationWork {
   private sessionIndexed = false;
   constructor(private readonly client: PostgresClient, private readonly s: string,
     private readonly input: PostgresClassificationActivation, private readonly stages: FailureStageContext) {}
-  private async v12Records(name: "candidate" | "deferred" | "source_12", values: unknown[]): Promise<number> {
-    const chunks = work("v12_chunks");
+  private v12Selection(name: RecordSet): string {
     // Ordinary activation keeps the legacy-only storage contract. Scoped
     // history recovery needs complete typed evidence. Include even a chunk
     // without its first typed row so the count check below refuses it.
     const join = this.input.deferredDays ? "LEFT JOIN" : "JOIN";
-    const selected = await this.client.query(`CREATE TEMP TABLE ${chunks} ON COMMIT DROP AS ${workPrelude()}
-      SELECT chunk.*, (row_number() OVER (ORDER BY first_record.id) - 1) / ${V12_CHUNKS_PER_BATCH} AS batch
+    return `SELECT chunk.*, (row_number() OVER (ORDER BY first_record.id) - 1) / ${CHUNKS_PER_BATCH} AS batch
       FROM (${v12ChunkScope(this.s, name !== "source_12")}) chunk
       ${join} LATERAL (
         SELECT id FROM ${t(this.s,"telemetry_v12_typed_records")}
         WHERE chunk_id=chunk.id ORDER BY record_index LIMIT 1
-      ) first_record ON true`, values);
+      ) first_record ON true`;
+  }
+  private async chunkRecords(name: Exclude<RecordSet, "source_10">, values: unknown[]): Promise<number> {
+    const v11 = name === "source_11" || (name === "candidate" && this.input.format === 11);
+    const chunks = work(v11 ? "v11_chunks" : "v12_chunks");
+    const selection = v11 ? v11ChunkScope(this.s, name === "candidate") : this.v12Selection(name);
+    const selected = await this.client.query(`CREATE TEMP TABLE ${chunks} ON COMMIT DROP AS ${workPrelude()}
+      SELECT * FROM (${selection}) eligible`, values);
     if (selected.rowCount === null) fail();
     const chunksSelected = number(selected.rowCount);
     // Even an empty set needs a relation for later joins and closure checks.
-    const batches = Math.max(1, Math.ceil(chunksSelected / V12_CHUNKS_PER_BATCH));
+    const batches = Math.max(1, Math.ceil(chunksSelected / CHUNKS_PER_BATCH));
     if (batches > 1) await this.client.query(`CREATE INDEX ON ${chunks}(batch)`);
-    const sql = v12BatchSql(this.s);
+    const sql = v11 ? v11BatchSql(this.s) : v12BatchSql(this.s);
     let copied = 0;
     for (let batch = 0; batch < batches; batch++) {
       const action = batch === 0 ? `CREATE TEMP TABLE ${work(name)} ON COMMIT DROP AS` : `INSERT INTO ${work(name)}`;
@@ -333,10 +378,8 @@ class ClassificationWork {
     const scope = operation === "deferred" ? { ...this.input, days: this.input.deferredDays ?? [] } : this.input;
     const values = [vector(scope), this.input.participantId, this.input.deviceId];
     const count = await this.stages.run(ctasStage, async () => {
-      if (operation === "source_12" || operation === "deferred" || (operation === "candidate" && this.input.format === 12)) {
-        return this.v12Records(operation, values);
-      }
-      const sql = operation === "candidate" ? v11CandidateSql(this.s) : oldSql(this.s, operation === "source_10" ? 10 : 11);
+      if (operation !== "source_10") return this.chunkRecords(operation, values);
+      const sql = v1SourceSql(this.s);
       const created = await this.client.query(`CREATE TEMP TABLE ${work(operation)} ON COMMIT DROP AS ${workPrelude()}
         SELECT * FROM (${sql}) records`, values);
       return number(created.rowCount);

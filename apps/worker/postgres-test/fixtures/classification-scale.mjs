@@ -195,16 +195,17 @@ export async function grantScaleV11(modules, pool, participant, principal, optio
     telemetryV11RequiredConsent(), Date.now(), options);
 }
 
-export function makeScaleV11Day(day, records, parserVersion = "synthetic-scale-v11") {
+export function makeScaleV11Day(day, records, parserVersion = "synthetic-scale-v11", recordsPerChunk = 200) {
+  if (!Number.isInteger(recordsPerChunk) || recordsPerChunk < 1 || recordsPerChunk > 200) throw new RangeError("recordsPerChunk");
   const consent = telemetryV11RequiredConsent();
   const byStream = { quota: [], session: [], usage: [] };
   for (const record of records) byStream[recordStream(record)].push(record);
   const chunks = [];
   for (const stream of ["quota", "session", "usage"]) {
-    for (let offset = 0; offset < byStream[stream].length; offset += 200) {
-      const slice = byStream[stream].slice(offset, offset + 200);
+    for (let offset = 0; offset < byStream[stream].length; offset += recordsPerChunk) {
+      const slice = byStream[stream].slice(offset, offset + recordsPerChunk);
       chunks.push({ schemaVersion: "telemetry-contribution-v1.1", manifestDigest: "0".repeat(64),
-        chunkId: `${stream}:${day}:${offset / 200}`, chunkRevision: 1,
+        chunkId: `${stream}:${day}:${offset / recordsPerChunk}`, chunkRevision: 1,
         chunkDigest: sha256Hex(canonicalTelemetryV11Json(slice)), parserVersion, consent, records: slice });
     }
   }
@@ -238,8 +239,9 @@ async function persistScaleV11Chunk(modules, pool, schema, principal, chunk, opt
   }, Date.now(), options);
 }
 
-export async function stageScaleV11Day(modules, pool, schema, options, principal, day, records) {
-  const prepared = makeScaleV11Day(day, records);
+export async function stageScaleV11Day(modules, pool, schema, options, principal, day, records,
+  { parserVersion = "synthetic-scale-v11", recordsPerChunk = 200 } = {}) {
+  const prepared = makeScaleV11Day(day, records, parserVersion, recordsPerChunk);
   await modules.live.registerPostgresTelemetryV11DayManifest(pool, principal, prepared.manifest, Date.now(), options);
   for (const chunk of prepared.chunks) await persistScaleV11Chunk(modules, pool, schema, principal, chunk, options);
   const ready = await modules.live.registerPostgresTelemetryV11DayManifest(pool, principal, prepared.manifest, Date.now(), options);
@@ -291,7 +293,7 @@ export function statementTimer(pool) {
 export function statementFamily(text) {
   const rules = [
     [/^CREATE TEMP TABLE pg_temp\."classification_rekey_twins"/u, () => "proof:rekeyed"],
-    [/^INSERT INTO (pg_temp\."classification_(?:candidate|source_12)") /u, (m) => `temp:${m[1]}`],
+    [/^INSERT INTO (pg_temp\."classification_(?:candidate|source_11|source_12)") /u, (m) => `temp:${m[1]}`],
     [/^CREATE TEMP TABLE\s+(\S+)/u, (m) => `temp:${m[1]}`],
     [/^CREATE INDEX\s+ON\s+(\S+)/u, (m) => `temp_index:${m[1]}`],
     [/^ANALYZE\s+(\S+)/u, (m) => `temp_analyze:${m[1]}`],

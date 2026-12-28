@@ -4631,3 +4631,119 @@ test("device plans retain an intervening session link even after re-registering 
     assert.deepEqual(await usageCounts(context, participant, old, recent, "session"), { [recent]: 1 });
   });
 });
+
+// The v1.1 source has 513 one-record chunks. The last one must participate
+// in both re-key detection and classification, and a missing second batch
+// must fail before any proof or publication can use the partial work set.
+test("v1.1 retained source batches preserve the last record and fail atomically", {
+  skip: !PG_TEST_SOCKET, timeout: 600_000,
+}, async () => withSchema(async context => {
+  const days = scaleDays(3, new Date(Date.now() - 2 * DAY_MS).toISOString().slice(0, 10));
+  const participant = await seedParticipant(context, "source11-batch");
+  const principal = await seedDevice(context, participant, "source11-batch", { v12: false });
+  const options = { ...context.options, sourceNamespace: SOURCE_NAMESPACE };
+  await initializeScaleV11(modules, pool, context.schema, options);
+  await grantScaleV11(modules, pool, participant, principal, options);
+  const legacyDomain = modules.live.createPostgresTelemetryV11Domain(pool, options);
+  const legacy = [Array.from({ length: 511 }, (_, index) => v11At(days[0], index, KNOWN)),
+    [v11At(days[1], 0, KNOWN)], [v11At(days[2], 0)]];
+  // Three generations reuse the first manifest. Each generation must
+  // see exactly 511, 512 or 513 chunks, including the repeated days once.
+  const old = [];
+  for (const [index, day] of days.entries()) {
+    old.push(await stageScaleV11Day(modules, pool, context.schema, options, principal, day, legacy[index],
+      { recordsPerChunk: 1 }));
+    const now = Date.parse(`${day}T23:59:00.000Z`);
+    const proposal = scaleV11DomainManifest(await legacyDomain.createPredecessor(principal, now), old);
+    statementCapture = [];
+    let issued;
+    try {
+      assert.equal((await legacyDomain.activate(principal, proposal, now)).replay, false);
+    } finally { issued = statementCapture; statementCapture = null; }
+    assert.deepEqual(issued.filter(entry => entry.text.startsWith('INSERT INTO pg_temp."classification_candidate"'))
+      .map(entry => entry.values), index === 2 ? [[1]] : [], "only chunk 513 needs a second candidate batch");
+  }
+  const oldIds = old.map(item => item.manifestId);
+  const sourceShape = (await pool.query(`SELECT count(*)::integer AS records,
+      count(DISTINCT admission.chunk_id)::integer AS chunks
+    FROM ${context.table("typed_v11_record_admissions")} admission
+    JOIN ${context.table("typed_telemetry_records")} record ON record.id=admission.typed_record_id
+    WHERE admission.manifest_id=ANY($1::text[])`, [oldIds])).rows[0];
+  assert.deepEqual(sourceShape, { records: 513, chunks: 513 });
+  const lastSource = (await pool.query(`SELECT record.occurrence_id
+    FROM ${context.table("typed_v11_record_admissions")} admission
+    JOIN ${context.table("typed_telemetry_records")} record ON record.id=admission.typed_record_id
+    WHERE admission.manifest_id=ANY($1::text[]) ORDER BY record.source_row_id DESC LIMIT 1`, [oldIds])).rows[0];
+  assert.deepEqual(lastSource.occurrence_id, Buffer.from(modules.codec.encodeTypedTelemetryId(legacy[2][0].eventId)),
+    "the changed record lies in the second source batch");
+  await enableV12(context, principal);
+
+  // The final source record has the only classification change. Stage the
+  // correct version first so the ordinary earliest-READY closure is stable.
+  const stageMany = (index, records) => stageScaleV12Day(modules, pool, context.schema, options, principal, days[index], records);
+  const prefix = [];
+  for (const index of [0, 1]) prefix.push(await stageMany(index, legacy[index].map(record => asV12(record))));
+  const good = await stageMany(2, [asV12(legacy[2][0], KNOWN)]);
+  const bad = await stageMany(2, [asV12(legacy[2][0], { eventId: rekeyedId("source11-last") })]);
+  await refused(context, principal, await prepared(context, principal, [...prefix, bad]), "rekey");
+
+  const manifest = await prepared(context, principal, [...prefix, good]);
+  const before = await snapshot(context);
+  const held = await syncHold(context, principal);
+  assert.equal(held.length, 1);
+  const missing = {
+    allocation: `DELETE FROM ${context.table("typed_v11_chunk_allocations")} WHERE chunk_id IN
+      (SELECT id FROM ${context.table("telemetry_v11_chunks")} WHERE manifest_id=$1)`,
+    membership: `DELETE FROM ${context.table("typed_v11_manifest_memberships")} WHERE manifest_id=$1`,
+  };
+  for (const mode of ["timeout", "short", "allocation", "membership"]) {
+    let removed = 0;
+    let secondBatches = 0;
+    let reachedRekey = false;
+    const failing = modules.createPostgresTypedV12Domain({
+      async connect() {
+        const db = await pool.connect();
+        return {
+          async query(sql, values) {
+            if (missing[mode] && sql.startsWith('CREATE TEMP TABLE pg_temp."classification_v11_chunks"')) {
+              // Simulate incomplete lineage inside this activation's rollback boundary.
+              removed += (await db.query(missing[mode], [oldIds[2]])).rowCount;
+            }
+            if (sql.startsWith('CREATE TEMP TABLE pg_temp."classification_rekey_twins"')) reachedRekey = true;
+            if (sql.startsWith('INSERT INTO pg_temp."classification_source_11"')) {
+              secondBatches++;
+              assert.deepEqual(values, [1]);
+              if (mode === "timeout") throw Object.assign(new Error("synthetic cancellation"), { code: "57014" });
+              if (mode === "short") return db.query(sql, [2]);
+            }
+            return db.query(sql, values);
+          },
+          release(discard) { db.release(discard); },
+        };
+      },
+    }, context.options);
+    const events = [];
+    const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
+    await assert.rejects(observe("v1.2", () => failing.activate(principal, manifest)),
+      mode === "timeout" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
+    assert.equal(removed, missing[mode] ? 1 : 0);
+    assert.equal(secondBatches, 1, "each retained manifest is selected once and a partial mapping is counted");
+    assert.equal(reachedRekey, false, "a partial source never reaches duplicate or classification proof");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].failureStage, mode === "timeout" ? "source_11_ctas" : null);
+    assert.deepEqual(await snapshot(context), before, "no links, head, journal or predecessor consumption");
+    assert.deepEqual(await syncHold(context, principal), held, "retain the last proven conflict");
+  }
+
+  const activated = await context.domain.activate(principal, manifest);
+  assert.equal(activated.replay, false);
+  const corrections = await links(context);
+  assert.equal(corrections.length, 1);
+  assert.equal(corrections[0].kind, "usage-model-provider");
+  assert.equal(JSON.parse(corrections[0].after_record_json).eventId, legacy[2][0].eventId);
+  assert.deepEqual(await usageCounts(context, participant, days[0], days[2]),
+    { [days[0]]: 511, [days[1]]: 1, [days[2]]: 1 });
+  const committed = await snapshot(context);
+  assert.deepEqual(await context.domain.activate(principal, manifest), { ...activated, replay: true });
+  assert.deepEqual(await snapshot(context), committed, "replay cannot duplicate the final correction");
+}));

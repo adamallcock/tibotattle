@@ -555,13 +555,20 @@ origin role needs PostgreSQL’s `TEMPORARY` privilege. The transaction uses
 afterwards. The v1.1 closure checks still use set joins and decide acceptance
 once per manifest and device.
 
-Large v1.2 histories can exceed the 60-second statement limit while copying
-records for the candidate or retained history. For each set, the proof
-selects the eligible typed chunks once. It copies at most 512 chunks per
-statement, up to 102,400 records even if all the records are from one day.
-The original chunk and usage indexes keep each pass local to that batch.
-The total must match the selected chunks’ declared record counts before
-comparison. Legacy-only storage contributes no typed rows.
+Large v1.1 and v1.2 histories can exceed the 60-second statement limit while
+copying records for the candidate or retained history. For each set, the
+proof selects the eligible typed chunks once. For v1.1, a candidate uses
+the submitting device’s READY days. Historical checks include every
+receipt-backed generation on all of the participant’s devices. A manifest
+shared between generations on the same device is counted once.
+
+Each copy statement reads at most 512 chunks, up to 102,400 records even
+for a single day. Indexed lookups keep each pass local to that batch. The
+proof refuses a partial typed mapping or a mismatch with the selected
+chunks’ declared record counts before comparing records. A cancelled copy
+rolls back the activation. Legacy-only storage contributes no typed rows.
+The statement limit applies separately to each query. The complete proof
+can outlast the HTTP response window.
 
 On the next append, a v1.2 correction can still need proof against the
 earliest READY original. Each page checks up to 200 pairs. Independent
