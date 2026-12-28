@@ -162,8 +162,9 @@ function failureStageContext(client: PostgresClient,
  * device's READY days. Historical comparisons include every receipt-backed
  * generation on every device, even if several generations reuse a day.
  * A typed day needs both its manifest membership and an allocation per
- * chunk (0033/0060). Keep partial mappings in the count so a short copy
- * fails. Legacy-only days have neither. */
+ * chunk (0033/0060). Once the typed runtime is qualified, every chunk
+ * must be counted even if both mappings are missing. Before qualification
+ * either mapping still requires the full proof. */
 function v11ChunkScope(s: string, candidate: boolean): string {
   const scope = candidate
     ? `SELECT day.manifest_id, $3::text AS device_id FROM candidate_days day
@@ -195,7 +196,9 @@ function v11ChunkScope(s: string, candidate: boolean): string {
        AND typed.manifest_id=member.typed_manifest_id AND allocation.record_count=chunk.record_count
       LEFT JOIN devices device ON device.id=typed.device_id AND device.device_id=selected.device_id
        AND chunk.device_id=device.device_id AND chunk.participant_id=$2
-     WHERE member.manifest_id IS NOT NULL OR allocation.chunk_id IS NOT NULL`;
+     WHERE member.manifest_id IS NOT NULL OR allocation.chunk_id IS NOT NULL
+        OR EXISTS (SELECT 1 FROM ${t(s,"typed_v11_admission_state")} state
+                    WHERE state.id=1 AND state.runtime_contract_version=1)`;
 }
 
 /** Page the same proof -> chunk -> allocation -> membership relationship as

@@ -565,8 +565,11 @@ shared between generations on the same device is counted once.
 Each copy statement reads at most 512 chunks, up to 102,400 records even
 for a single day. Indexed lookups keep each pass local to that batch. The
 proof refuses a partial typed mapping or a mismatch with the selected
-chunks’ declared record counts before comparing records. A cancelled copy
-rolls back the activation. Legacy-only storage contributes no typed rows.
+chunks’ declared record counts before comparing records. Once typed v1.1
+admission is qualified, every selected v1.1 chunk needs both its manifest
+membership and its allocation. Losing both cannot turn a typed chunk into
+a legacy-only one. Empty days require no chunks. A cancelled copy rolls
+back the activation. Legacy-only storage contributes no typed rows.
 The statement limit applies separately to each query. The complete proof
 can outlast the HTTP response window.
 

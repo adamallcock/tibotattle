@@ -4699,7 +4699,8 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
     membership: `DELETE FROM ${context.table("typed_v11_manifest_memberships")} WHERE manifest_id=$1`,
   };
   const recordLookups = [];
-  for (const mode of ["timeout", "short", "allocation", "membership"]) {
+  for (const mode of ["timeout", "short", "allocation", "membership", "both"]) {
+    const deletions = mode === "both" ? Object.values(missing) : missing[mode] ? [missing[mode]] : [];
     let removed = 0;
     let secondBatches = 0;
     let reachedRekey = false;
@@ -4714,9 +4715,9 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
                 .rows[0]["QUERY PLAN"][0].Plan;
               recordLookups.push(...[...planNodes(plan)].filter(node => node["Relation Name"] === "typed_telemetry_records"));
             }
-            if (missing[mode] && sql.startsWith('CREATE TEMP TABLE pg_temp."classification_v11_chunks"')) {
-              // Simulate incomplete lineage inside this activation's rollback boundary.
-              removed += (await db.query(missing[mode], [oldIds[2]])).rowCount;
+            if (deletions.length && sql.startsWith('CREATE TEMP TABLE pg_temp."classification_v11_chunks"')) {
+              // The final chunk still has typed records and proofs even when both mappings are gone.
+              for (const deletion of deletions) removed += (await db.query(deletion, [oldIds[2]])).rowCount;
             }
             if (sql.startsWith('CREATE TEMP TABLE pg_temp."classification_rekey_twins"')) reachedRekey = true;
             if (sql.startsWith('INSERT INTO pg_temp."classification_source_11"')) {
@@ -4735,7 +4736,7 @@ test("v1.1 retained source batches preserve the last record and fail atomically"
     const observe = modules.observation.createTelemetryActivationObserver(event => events.push(event));
     await assert.rejects(observe("v1.2", () => failing.activate(principal, manifest)),
       mode === "timeout" ? { status: 503, code: "BACKEND_STORAGE_UNAVAILABLE" } : CONFLICT);
-    assert.equal(removed, missing[mode] ? 1 : 0);
+    assert.equal(removed, deletions.length);
     assert.equal(secondBatches, 1, "each retained manifest is selected once and a partial mapping is counted");
     assert.equal(reachedRekey, false, "a partial source never reaches duplicate or classification proof");
     assert.equal(events.length, 1);
