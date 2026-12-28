@@ -37,7 +37,11 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
-[0.1.35 candidate notes](./release-notes/0.1.35.md)
+## [0.1.35](./release-notes/0.1.35.md) - 2026-12-28
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.35) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.35) ·
+[changes since 0.1.34](https://github.com/adamallcock/tibotattle/compare/v0.1.34...v0.1.35)
 
 - Give detailed refreshes of large local histories time to finish, show
   discovery progress and resume verified work after an interruption.
