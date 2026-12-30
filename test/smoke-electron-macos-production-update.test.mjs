@@ -108,6 +108,15 @@ const published034 = { version: '0.1.34', sourceRevision: '9ca2c1f9dece0bdf13311
 const successorFixture = target => ({ ...fixture(target),
   schemaVersion: 'tibotattle-production-electron-update-intake-v11', version: '0.1.36',
   buildNumber: '2026122801', bundleVersion: '1044', predecessorAsarSha256: published034Asars[target] });
+const published036Asars = {
+  'darwin-arm64': '773de794d11286ab07b3ae5510fbadff1f93f568b021432d56cf74fdba9291b8',
+  'darwin-x64': 'fdbf7e80795c84e0a426236d80569e3c4e0707cff9504455d1ff5200cef8df01',
+};
+const published036 = { version: '0.1.36', sourceRevision: '35de035ecf32eb98ed72db00599efc9c599d5e16',
+  buildNumber: '2026122801', bundleVersion: '1044' };
+const currentSuccessorFixture = target => ({ ...fixture(target),
+  schemaVersion: 'tibotattle-production-electron-update-intake-v12', version: '0.1.37',
+  buildNumber: '2026123001', bundleVersion: '1045', predecessorAsarSha256: published036Asars[target] });
 for (const [predecessor, asars, manifestHash, makeIntake, previousIntake] of [
   [published030, published030Asars, '55e976ef04b8193530d6a33580b16ae0cf1f35ac12bb643054dfbbe9965d6cfe',
     durableHistoryFixture, modelSupportFixture],
@@ -121,6 +130,8 @@ for (const [predecessor, asars, manifestHash, makeIntake, previousIntake] of [
     retainedFixture, catalogFixture],
   [published034, published034Asars, '2b68322b113719c8a1cd36d7a9f53c0cceecc36990939a75fd04220d8380b96b',
     successorFixture, catalogFixture],
+  [published036, published036Asars, '653ddd3716923fdbbbafd7aa4cfb3f4fec09aaa7f08cfb7c898256a5a13458cd',
+    currentSuccessorFixture, successorFixture],
 ]) test(`${makeIntake('darwin-arm64').schemaVersion} pins both immutable ${predecessor.version} DMGs and signed ASARs`, async () => {
   const bytes = await readFile(new URL(`./fixtures/releases/v${predecessor.version}/release-manifest.json`, import.meta.url));
   assert.equal(hash(bytes), manifestHash);
@@ -335,7 +346,8 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
   [recoveryFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8, Object.values(published032)],
   [catalogFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V9, Object.values(published033)],
   [retainedFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V10, Object.values(published034)],
-  [successorFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V11, Object.values(published034)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
+  [successorFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V11, Object.values(published034)],
+  [currentSuccessorFixture, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V12, Object.values(published036)]]) test(`${schema} plan retains unqualified native and credential assertions`, async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'production-update-plan-v2-')));
   try {
     for (const target of ['darwin-arm64', 'darwin-x64']) {
@@ -353,6 +365,7 @@ for (const [make, schema, published] of [[currentFixture, runner.ELECTRON_PRODUC
           runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V6, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V7,
           runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V9,
           runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V10, runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V11,
+          runner.ELECTRON_PRODUCTION_UPDATE_SCHEMA_V12,
         ].includes(schema);
         assert.equal(result[key], checksPostRestart ? false : undefined);
       }
@@ -706,7 +719,7 @@ for (const schemaVersion of ['tibotattle-production-electron-update-intake-v3', 
   'tibotattle-production-electron-update-intake-v5', 'tibotattle-production-electron-update-intake-v6',
   'tibotattle-production-electron-update-intake-v7', 'tibotattle-production-electron-update-intake-v8',
   'tibotattle-production-electron-update-intake-v9', 'tibotattle-production-electron-update-intake-v10',
-  'tibotattle-production-electron-update-intake-v11'])
+  'tibotattle-production-electron-update-intake-v11', 'tibotattle-production-electron-update-intake-v12'])
   test(`${schemaVersion} loads and requires the verified predecessor public ingestion API`, async t => {
   const valid = await predecessorArchiveFixture(t);
   const result = await runner.withProductionUpdatePredecessorIndex({ ...valid.input,

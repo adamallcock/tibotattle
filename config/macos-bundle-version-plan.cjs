@@ -64,6 +64,8 @@ const SIGNED_MACOS_BUNDLE_VERSION_PLAN = Object.freeze({
   "0.1.35": Object.freeze({ stable: "1043" }),
   // Skip the unshipped 1043 candidate. Provenance build 2026122801.
   "0.1.36": Object.freeze({ stable: "1044" }),
+  // Resumable contribution checks. Provenance build 2026123001.
+  "0.1.37": Object.freeze({ stable: "1045" }),
 });
 
 module.exports = { SIGNED_MACOS_BUNDLE_VERSION_PLAN };

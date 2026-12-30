@@ -41,7 +41,7 @@ for (const [version, bundleVersion, buildNumber] of [['0.1.27', '1035', '2026100
   ['0.1.30', '1038', '2026112101'], ['0.1.31', '1039', '2026112701'],
   ['0.1.32', '1040', '2026121101'], ['0.1.33', '1041', '2026122001'],
   ['0.1.34', '1042', '2026122101'], ['0.1.35', '1043', '2026122701'],
-  ['0.1.36', '1044', '2026122801']]) test(`${version} admission binds reviewed allocation and independent provenance on both Mac architectures`, () => {
+  ['0.1.36', '1044', '2026122801'], ['0.1.37', '1045', '2026123001']]) test(`${version} admission binds reviewed allocation and independent provenance on both Mac architectures`, () => {
   for (const target of ['darwin-arm64', 'darwin-x64']) {
     const selected = { ...identity, target, version, bundleVersion, buildNumber };
     const selectedContext = { ...context(selected), packageVersion: version, sourceVersion: version,
@@ -175,6 +175,7 @@ for (const [schemaVersion, version, bundleVersion, buildNumber] of [
   ['tibotattle-production-electron-update-intake-v9', '0.1.34', '1042', '2026122101'],
   ['tibotattle-production-electron-update-intake-v10', '0.1.35', '1043', '2026122701'],
   ['tibotattle-production-electron-update-intake-v11', '0.1.36', '1044', '2026122801'],
+  ['tibotattle-production-electron-update-intake-v12', '0.1.37', '1045', '2026123001'],
 ]) test(`both production-update workflow admissions bind the closed ${schemaVersion} route`, async t => {
   const fixture = await repository({ version, bundleVersion });
   t.after(() => rm(fixture.root, { recursive: true, force: true }));
@@ -208,9 +209,9 @@ for (const [schemaVersion, version, bundleVersion, buildNumber] of [
         'darwin-arm64': '16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de',
         'darwin-x64': 'cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c',
       },
-      '0.1.36': {
-        'darwin-arm64': '16c7c6fad5450dcb2d3fd88bf77c9d79eb5c7f9a4bf956e644092b70093a99de',
-        'darwin-x64': 'cfeb3a3b1d2bc652f16a09b1096f7a48dd28a39cff370c233d171f9545547e4c',
+      '0.1.37': {
+        'darwin-arm64': '773de794d11286ab07b3ae5510fbadff1f93f568b021432d56cf74fdba9291b8',
+        'darwin-x64': 'fdbf7e80795c84e0a426236d80569e3c4e0707cff9504455d1ff5200cef8df01',
       },
     }[version];
     const intake = { ...selected, schemaVersion,

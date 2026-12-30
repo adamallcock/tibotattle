@@ -181,3 +181,11 @@ The unshipped 0.1.35 source candidate retains bundle `1043`, build
 uses the direct 0.1.34 to 0.1.36 route. Signing, notarization, installed
 qualification, updater delivery and publication require separate evidence for
 the exact 0.1.36 bytes.
+
+## 2026-12-30 amendment for the 0.1.37 candidate
+
+Allocate bundle version `1045` to both macOS architectures for provenance
+build `2026123001`. The published predecessor is 0.1.36 with bundle `1044`
+and build `2026122801`. Verify each direct upgrade independently against
+its published installer, update archive and application digest. Signing,
+notarization and live delivery require separate evidence.

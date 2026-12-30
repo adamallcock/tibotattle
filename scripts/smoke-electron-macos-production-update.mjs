@@ -32,6 +32,7 @@ export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V8 = 'tibotattle-signed-macos-pro
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V9 = 'tibotattle-signed-macos-production-update-v9';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V10 = 'tibotattle-signed-macos-production-update-v10';
 export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V11 = 'tibotattle-signed-macos-production-update-v11';
+export const ELECTRON_PRODUCTION_UPDATE_SCHEMA_V12 = 'tibotattle-signed-macos-production-update-v12';
 const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v2': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V2 }),
   'tibotattle-production-electron-update-intake-v3': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V3, predecessorUserVersion: 11 }),
@@ -46,6 +47,8 @@ const PRODUCTION_UPDATE_ROUTES = Object.freeze({
   'tibotattle-production-electron-update-intake-v10': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V10,
     predecessorUserVersion: 14, checkPostRestartActivity: true }),
   'tibotattle-production-electron-update-intake-v11': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V11,
+    predecessorUserVersion: 14, checkPostRestartActivity: true }),
+  'tibotattle-production-electron-update-intake-v12': Object.freeze({ receiptSchema: ELECTRON_PRODUCTION_UPDATE_SCHEMA_V12,
     predecessorUserVersion: 14, checkPostRestartActivity: true }),
 });
 const retainedProductionUpdateRoute = input => PRODUCTION_UPDATE_ROUTES[input.schemaVersion]?.predecessorUserVersion !== undefined;
@@ -445,7 +448,7 @@ export async function waitForProductionUpdateSuccessor({ appPath, predecessorPid
 }
 // v3's verified 026 reader admits live v11 while the successor migrates a
 // staging clone. V4 through v8 use v12 and must refuse v14 with exact
-// compatibility metadata. V9 through v11 read v14 directly and check retained rows.
+// compatibility metadata. V9 through v12 read v14 directly and check retained rows.
 export async function readProductionUpdateSuccessorState(stateRoot, predecessorIndex, predecessorUserVersion = 11) {
   if (![11, 12, 14].includes(predecessorUserVersion)) fail('successor_state_schema');
   let database;

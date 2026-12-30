@@ -37,6 +37,13 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+[0.1.37 candidate notes](./release-notes/0.1.37.md)
+
+- Include local preparation in the community sync time limit so a large
+  history check can save its progress and resume sooner. Recheck earlier
+  days when the local index changes.
+- Update dependencies used to prepare installers and connect to Cloud SQL.
+
 ## [0.1.36](./release-notes/0.1.36.md) - 2026-12-28
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36) ·

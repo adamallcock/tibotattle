@@ -472,16 +472,16 @@ The protected GitHub finalizer needs the permissions above, pinned actions,
 protected environments, exact-tag checks, and draft-to-published verification
 before claiming hosted source/build provenance for the exact final bytes.
 
-For 0.1.36, the production update qualification selects
-`tibotattle-production-electron-update-intake-v11` for the published 0.1.34
-predecessor, build `2026122101`, bundle `1042`. The immutable
-[0.1.34 manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.34/release-manifest.json)
-has SHA-256 `2b68322b113719c8a1cd36d7a9f53c0cceecc36990939a75fd04220d8380b96b`.
+For 0.1.37, the production update qualification selects
+`tibotattle-production-electron-update-intake-v12` for the published 0.1.36
+predecessor, build `2026122801`, bundle `1044`. The immutable
+[0.1.36 manifest](https://github.com/adamallcock/tibotattle/releases/download/v0.1.36/release-manifest.json)
+has SHA-256 `653ddd3716923fdbbbafd7aa4cfb3f4fec09aaa7f08cfb7c898256a5a13458cd`.
 The [qualification identity](../../scripts/lib/electron-macos-qualification-identity.mjs)
 pins the two DMGs and their corresponding ASARs. Qualify successor build
-`2026122801` and bundle `1044` independently on both native architectures.
-The unshipped 0.1.35 source candidate retains build `2026122701`, bundle
-`1043` and its source tag. It is not the public predecessor. The source allocation
+`2026123001` and bundle `1045` independently on both native architectures.
+The [pinned manifest fixture](../../test/fixtures/releases/v0.1.36/release-manifest.json)
+retains the exact predecessor contract. The source allocation
 and intake do not establish signed installation or updater delivery. Earlier
 intakes retain their original pairs.
 
@@ -566,16 +566,17 @@ after those checks pass. Microsoft Store output is a separate subject.
 #### Final signed installer upgrade
 
 The signing workflow and the default frozen-installer qualification prove a
-fresh installed journey. For 0.1.36, also run the separate installer-upgrade
+fresh installed journey. For 0.1.37, also run the separate installer-upgrade
 mode of `electron-windows-installer-diagnostic.yml` against the exact final
 signing artifact. Select a reviewed runner ref and provide `qualify_installed`
 and `qualify_upgrade` as `true`, the exact `source_revision`, `signing_run_id`,
 `artifact_id`, `installer_sha256`, and a `predecessor_intake` JSON object matching
-`WINDOWS_FINAL_UPGRADE_PREDECESSOR_V8` in
+`WINDOWS_FINAL_UPGRADE_PREDECESSOR_V9` in
 `scripts/smoke-electron-windows-final-upgrade.mjs`. Omit the upgrade mode and
 predecessor intake for the retained diagnostic/fresh-install lanes. The
-0.1.36 route uses provenance build `2026122801` and emits a
-`tibotattle-windows-final-upgrade-v10` receipt. V9 retains the unshipped
+0.1.37 route uses provenance build `2026123001` and emits a
+`tibotattle-windows-final-upgrade-v11` receipt. V10 retains the 0.1.36 route.
+V9 retains the unshipped
 0.1.35 candidate route. V8 records 0.1.33 to 0.1.34
 with build `2026122101`. V7 records 0.1.32 to 0.1.33.
 V6 records 0.1.31 to 0.1.32
@@ -586,23 +587,23 @@ V1 and v2 use the pinned 0.1.26 predecessor for 0.1.27 and 0.1.28. Each
 route requires the allocated version and build, its pinned predecessor, and
 installed evidence for the exact bytes.
 
-The v10 upgrade uses the immutable
-[0.1.34 release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34).
+The v11 upgrade uses the immutable
+[0.1.36 release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36).
 The closed intake pins its source revision, manifest digest, installer digest,
 size, version and target. It rejects caller-selected URLs and stable-feed
-substitution. The 0.1.34 installer is 105986808 bytes with SHA-256
-`8d889f4a9fae17a037276dfa876a0a5d3b3b67f90efb775051910a1752b5f369`.
+substitution. The 0.1.36 installer is 106003400 bytes with SHA-256
+`1548364ab8c39f1a00dafca45f00b4a6b1c38693570f3754417b7ee5c2ce110f`.
 The wrapper verifies the immutable GitHub release and pinned
 public manifest before downloading its fixed Windows installer. Native
 Authenticode checks require the expected publisher and timestamp before either
 installer is extracted or executed. Extracted comparison stages are explicitly
 marked as such; they are not independent pre-signing evidence or rebuilt apps.
 
-The native Windows x64 lane installs 0.1.34 into a new owned NSIS directory and
+The native Windows x64 lane installs 0.1.36 into a new owned NSIS directory and
 creates one isolated synthetic profile. Its normal rendered journey ingests
 representative history/projects, sets a preference and verifies durable opt-out.
 The lane proves exit of the predecessor's observed main/companion process tree
-using retained process identities, then runs the exact signed 0.1.36 installer
+using retained process identities, then runs the exact signed 0.1.37 installer
 into the same owned installation without recreating or reseeding the profile.
 It requires profile byte equality across the installer operation. Afterward,
 normal runtime migration/cache updates are allowed: two successor launches
@@ -613,7 +614,7 @@ ASAR, executable, source metadata and native closure.
 The qualification reader selects the model-performance contract from those
 authenticated release identities. The pinned 0.1.26/0.1.28 predecessors and
 historical 0.1.27/0.1.28 successors require schema 5 without a time-zone field.
-The 0.1.29 through 0.1.34 predecessors and 0.1.29 through 0.1.36 successors
+The 0.1.29 through 0.1.36 predecessors and 0.1.29 through 0.1.37 successors
 require schema 6 with UTC. Every route
 requires measured speed and first-token latency, complete source coverage, and
 ready, non-stale evidence. The ordinary current-candidate lane remains strict
@@ -751,10 +752,10 @@ closed intake binds the reviewed runner revision, frozen application revision,
 unchanged `production-source-candidate.json`, successful production packaging
 run, package-receipt digest, final AppImage size/digest, and executable/ASAR
 digests. The application revision must be an ancestor of the runner, with the
-same package version. Use `tibotattle-linux-final-lifecycle-intake-v10` for
-0.1.36 with provenance build `2026122801` and the immutable published 0.1.34
-predecessor. V9 retains the unshipped 0.1.35 candidate route. V8 binds 0.1.34
-with build `2026122101` to 0.1.33.
+same package version. Use `tibotattle-linux-final-lifecycle-intake-v11` for
+0.1.37 with provenance build `2026123001` and the immutable published 0.1.36
+predecessor. V10 retains the 0.1.36 route, and v9 retains the unshipped
+0.1.35 candidate route. V8 binds 0.1.34 with build `2026122101` to 0.1.33.
 V7 binds 0.1.33 with build `2026122001` to 0.1.32.
 V6 binds 0.1.32 with build `2026121101` to 0.1.31. V5 binds 0.1.31 with build `2026112701` to 0.1.30. V4 binds
 0.1.30 with build `2026112101` to its published 0.1.29 predecessor. Historical
@@ -762,9 +763,9 @@ v1 retains 0.1.27 / `2026100301` and v2 retains 0.1.28 / `2026100901`, both
 with 0.1.26. V3 retains 0.1.29 / `2026102601` with 0.1.28. The exact per-route
 manifest and AppImage digests are pinned in
 `scripts/lib/linux-final-artifact-intake.mjs`. Retain separate owner acceptance
-for the new bytes. The [0.1.34 AppImage](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34)
-is 133203692 bytes with SHA-256
-`42eafd1e95ae22e801c83b1bf55e5b84fbfa56ddd139c5bb3a1435399b5d10f1`.
+for the new bytes. The [0.1.36 AppImage](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36)
+is 133211946 bytes with SHA-256
+`0dffaf6b1188f449e9170249cc81353cba6e8b3df14c8c100ae7e6f510310525`.
 
 Dispatch `mode=plan` first with the reviewed intake. Both modes install the
 locked verifier dependencies; plan stops before artifact downloads or application
@@ -809,9 +810,9 @@ Retain the original pair, `apparmor-comparison.json`, `installed-lifecycle.json`
 and `host-lifecycle.json` with the package receipts and successful workflow/run
 and ZIP provenance. The host receipt binds all three original JSON digests and
 the exact candidate-profile identity. The replacement uses
-`tibotattle-linux-final-installed-lifecycle-v10` with
-`publicPredecessorUpdate: exact_published_0.1.34_to_final_0.1.36`.
-Earlier v1 through v9 routes identify their original upgrade pairs.
+`tibotattle-linux-final-installed-lifecycle-v11` with
+`publicPredecessorUpdate: exact_published_0.1.36_to_final_0.1.37`.
+Earlier v1 through v10 routes identify their original upgrade pairs.
 All require the same lifecycle assertions.
 Acceptance must require the host's passed status,
 comparison/lifecycle success, no interruption and both container/profile cleanup
