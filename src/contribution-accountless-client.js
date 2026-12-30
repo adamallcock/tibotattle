@@ -926,6 +926,7 @@ function configuredAccountlessSync(options) {
     activationTimeoutMilliseconds = undefined,
     maximumChunks = 500,
     maximumDurationMilliseconds = 60_000,
+    syncDeadlineMonotonicMs = undefined,
     now = Date.now,
     setTimeoutImpl = globalThis.setTimeout,
     clearTimeoutImpl = globalThis.clearTimeout,
@@ -954,6 +955,8 @@ function configuredAccountlessSync(options) {
       || !Number.isSafeInteger(maximumChunks) || maximumChunks < 1 || maximumChunks > 2_000
       || !Number.isSafeInteger(maximumDurationMilliseconds)
       || maximumDurationMilliseconds < 1 || maximumDurationMilliseconds > 300_000
+      || (syncDeadlineMonotonicMs !== undefined
+        && (!Number.isFinite(syncDeadlineMonotonicMs) || syncDeadlineMonotonicMs < 0))
       || (signal !== undefined && !(signal instanceof AbortSignal))) {
     fail("invalid_configuration");
   }
@@ -981,6 +984,7 @@ function configuredAccountlessSync(options) {
     activationTimeoutMilliseconds,
     maximumChunks,
     maximumDurationMilliseconds,
+    syncDeadlineMonotonicMs,
     now,
     setTimeoutImpl,
     clearTimeoutImpl,
@@ -1060,6 +1064,7 @@ export async function runAccountlessContributionSyncOnce(options = {}) {
     activationTimeoutMilliseconds,
     maximumChunks,
     maximumDurationMilliseconds,
+    syncDeadlineMonotonicMs,
     now,
     setTimeoutImpl,
     clearTimeoutImpl,
@@ -1158,6 +1163,7 @@ export async function runAccountlessContributionSyncOnce(options = {}) {
       requestTimeoutMilliseconds,
       maximumDurationMilliseconds: successor && options.maximumDurationMilliseconds === undefined
         ? V12_PASS_DURATION_MILLISECONDS : maximumDurationMilliseconds,
+      ...(successor && syncDeadlineMonotonicMs !== undefined ? { syncDeadlineMonotonicMs } : {}),
       ...(successor && (activationTimeoutMilliseconds !== undefined || options.requestTimeoutMilliseconds === undefined)
         ? { activationTimeoutMilliseconds: activationTimeoutMilliseconds ?? V12_ACTIVATION_TIMEOUT_MILLISECONDS } : {}),
       now,

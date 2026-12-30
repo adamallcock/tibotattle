@@ -2,6 +2,7 @@ const POLICY = "accountless-opt-out-v1";
 const INTERVAL = 4 * 60 * 60 * 1000;
 const RETRY = 60 * 1000;
 const MAX_PASS = 5 * 60 * 1000;
+const FINISH_RESERVE_MS = 30_000;
 const MAX_RETRY_AFTER = 7 * 24 * 60 * 60 * 1000;
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const utcDay = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value)
@@ -102,6 +103,11 @@ export function createAccountlessContributionScheduler({
     const epoch = generation;
     const controller = new AbortController();
     abort = controller;
+    // The five-minute watchdog includes preference, device and index setup.
+    // Leave room for a day already in progress and the final preference read.
+    // This deadline stays in this process, never in the resumable journal.
+    const reserve = Math.min(FINISH_RESERVE_MS, Math.floor(maximumPassMilliseconds / 10));
+    const syncDeadlineMonotonicMs = performance.now() + maximumPassMilliseconds - reserve;
     const deadline = setTimer(() => controller.abort(), maximumPassMilliseconds);
     deadline?.unref?.();
     pending = Promise.resolve().then(async () => {
@@ -126,7 +132,7 @@ export function createAccountlessContributionScheduler({
         }
         lastAttemptAt = new Date(now()).toISOString();
         publish("uploading");
-        const result = await untilAborted(runner({ signal: controller.signal }), controller.signal);
+        const result = await untilAborted(runner({ signal: controller.signal, syncDeadlineMonotonicMs }), controller.signal);
         if (stopped || epoch !== generation) return status;
         if (!["complete", "partial", "failed"].includes(result?.status)
             || (result.chunksUploaded !== undefined && (!Number.isSafeInteger(result.chunksUploaded)
