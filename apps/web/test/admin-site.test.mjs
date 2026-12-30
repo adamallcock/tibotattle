@@ -2159,6 +2159,7 @@ test("full-refresh panels render real recorded evidence without incremental grap
     assert.match(allText(stages.children[0]), /Ingestion journal .*12 Latest recorded change sequence/u);
     assert.match(allText(stages.children[1]), /Delivery into analytics .*2 journal changes after the refresh cursor/u);
     assert.match(allText(stages.children[2]), /2 publication rebuilds queued/u);
+    assert.match(allText(stages.children[2]), /2026-10-09 – 2026-10-10 UTC/u);
     assert.equal(documentRef.byId.get("admin-reconstruction-status").textContent, "Last recorded refresh complete");
     const text = reconstructionText(documentRef);
     assert.match(text, /Refresh kernel 16/u);
@@ -2169,6 +2170,54 @@ test("full-refresh panels render real recorded evidence without incremental grap
     assert.match(text, /Incremental graph \/ history counters Unavailable/u);
     assert.doesNotMatch(text, /Up to date|0 of 0|results remaining|Updating/u);
     assert.doesNotMatch(allText(documentRef.byId.get("operator-attention")), /Graph reconstruction progress: unavailable/u);
+  });
+});
+
+test("full-refresh daily publication distinguishes evidence days from snapshot times", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  progress.generatedAt = "2026-11-24T11:16:00.000Z";
+  Object.assign(progress.work.lastRun, {
+    startedAt: "2026-11-24T03:00:00.000Z", finishedAt: "2026-11-24T11:09:00.000Z",
+  });
+  progress.work.nextScheduledAt = "2026-11-25T03:00:00.000Z";
+  Object.assign(progress.publication, { publishedDays: 37, latestEvidenceDay: "2026-11-24" });
+  Object.assign(progress.pipeline.daily, { queuedDays: 1, oldestQueuedDay: "2026-11-24", newestQueuedDay: "2026-11-24",
+    lastReleasedAt: "2026-11-24T03:00:35.000Z", releasedLastHour: 0 });
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress) : healthyAdminRead(path, overview), async documentRef => {
+    const stages = documentRef.byId.get("pipeline-stages");
+    await waitFor(() => stages.children.length === 3);
+    const daily = allText(stages.children[2]);
+    assert.ok(daily.includes("1 publication rebuild queued 2026-11-24 UTC Latest published day 2026-11-24 UTC"));
+    assert.ok(daily.includes(`Latest snapshot ${formatReportingTime(progress.pipeline.daily.lastReleasedAt)}`));
+    assert.ok(daily.includes("0 daily results with a snapshot in the last hour"));
+    assert.ok(daily.includes(`Refresh finished ${formatReportingTime(progress.work.lastRun.finishedAt)}`));
+    assert.doesNotMatch(daily, /Last published|released in the last hour/u);
+    assert.ok(reconstructionText(documentRef).includes(`Refresh finished ${formatReportingTime(progress.work.lastRun.finishedAt)}`));
+  });
+});
+
+test("full-refresh daily publication shows missing snapshots and singular counts truthfully", async () => {
+  const overview = await fixture("admin-overview-valid.json");
+  const progress = await fixture("admin-reconstruction-full-refresh-valid.json");
+  Object.assign(progress.publication, { publishedDays: 0, latestEvidenceDay: null });
+  Object.assign(progress.pipeline.daily, { lastReleasedAt: null, releasedLastHour: 0 });
+  let current = progress;
+  await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(current) : healthyAdminRead(path, overview), async documentRef => {
+    const stages = documentRef.byId.get("pipeline-stages");
+    await waitFor(() => stages.children.length === 3);
+    const daily = () => allText(stages.children[2]);
+    assert.match(daily(), /No published day recorded/u);
+    assert.match(daily(), /No snapshot recorded/u);
+    assert.match(daily(), /0 daily results with a snapshot in the last hour/u);
+    assert.doesNotMatch(daily(), /Last published|released in the last hour/u);
+    current = structuredClone(progress);
+    Object.assign(current.publication, { publishedDays: 1, latestEvidenceDay: "2026-10-10" });
+    Object.assign(current.pipeline.daily, { lastReleasedAt: "2026-10-11T07:00:00.000Z", releasedLastHour: 1 });
+    await documentRef.byId.get("refresh").listeners.get("click")();
+    await waitFor(() => daily().includes("1 daily result with a snapshot in the last hour"));
+    assert.match(daily(), /Latest published day 2026-10-10/u);
+    assert.ok(daily().includes(`Latest snapshot ${formatReportingTime(current.pipeline.daily.lastReleasedAt)}`));
   });
 });
 
@@ -2238,6 +2287,7 @@ test("full-refresh unknown cursor, missing runs and failed reads never become ze
     assert.match(allText(stages.children[1]), /Delivery into analytics .*Unavailable/u);
     assert.match(allText(stages.children[2]), /Daily publication .*Unavailable/u);
     assert.equal(documentRef.byId.get("admin-reconstruction-status").textContent, "No refresh recorded");
+    assert.match(allText(stages.children[2]), /No refresh recorded/u);
     assert.doesNotMatch(reconstructionText(documentRef), /Up to date|0 \/ 0|Updating/u);
     const before = allText(stages);
     fail = true;
@@ -2255,6 +2305,9 @@ test("a failed recorded full refresh is visible in its panel and operator attent
   await withAdminPage(async path => path === ADMIN_READ_PATHS[3] ? response(progress) : healthyAdminRead(path, overview), async documentRef => {
     await waitFor(() => documentRef.byId.get("admin-reconstruction-status").textContent === "Last recorded refresh failed");
     assert.match(allText(documentRef.byId.get("operator-attention")), /Last recorded analytics refresh failed/u);
+    const daily = allText(documentRef.byId.get("pipeline-stages").children[2]);
+    assert.ok(daily.includes(`Refresh failed ${formatReportingTime(progress.work.lastRun.finishedAt)}`));
+    assert.doesNotMatch(daily, /Refresh finished/u);
     assert.match(reconstructionText(documentRef), /Graph preview Recorded/u);
   });
 });
