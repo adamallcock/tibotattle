@@ -1,10 +1,10 @@
 ---
 title: Current product and release status
-date: 2026-12-28
+date: 2026-12-30
 type: status
 status: current
 source_commit: 35de035ecf32eb98ed72db00599efc9c599d5e16
-observation_date: 2026-12-28
+observation_date: 2026-12-30
 ---
 
 # Current product and release status
@@ -42,6 +42,20 @@ matched the pre-deployment comparison. The signed catalog stayed at v3.
 At 21:37 UTC on December 28 the service had completed 134 of 456 dates
 in the historical catalog replay. Earlier verified prices remain labelled.
 [Hosted verification](./receipts/2026-12-28-v0-1-36-release-publication.md#hosted-service)
+
+### Community data on December 30, 2026
+
+At 11:14 UTC the [public daily series](https://tibotattle.com/api/v1/community/daily?from=2026-12-01&to=2026-12-30)
+reached December 30. The scheduled refresh added December 19–30 and
+revised 75 earlier days. All 456 previously published dates remained
+available. The full series had 468 dates and 7,720,652 usage events.
+May 23, 2026 was still missing.
+
+December 30 was a partial day. Public allowance estimates for the combined,
+plan and model views ran through December 29, the last complete UTC day.
+Of 76,967 events on the 12 new dates, 76,439 were fully priced and 528
+remained unpriced. The public counts do not give a reason per event.
+Earlier verified prices remain labelled while historical replay continues.
 
 ### Where to start after this release
 
