@@ -3577,7 +3577,10 @@ const FAST_MODE_MULTIPLIERS = Object.freeze({
   "gpt-6-sol": 2,
   "gpt-6-luna": 2,
   "gpt-6.1-sol": 2,
-  "gpt-6.1-terra": 2
+  "gpt-6.1-terra": 2,
+  "gpt-6.2-astra": 2,
+  "gpt-6.2-sol": 2,
+  "gpt-6.3-astra": 2,
 });
 const FAST_MODE_FAMILY_KEYS = Object.freeze([
   ...Object.keys(FAST_MODE_MULTIPLIERS), "unsupported"
