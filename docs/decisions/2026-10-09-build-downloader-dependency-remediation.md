@@ -81,9 +81,10 @@ loopback header test exercise the actual applied patch.
 
 The existing builder, Electron Universal and glob overrides now select
 [minimatch 11.0.25](https://github.com/advisories/GHSA-p9q2-3w37-w9wr).
-The builder and node-gyp use tar **8.2.1**, which covers the fixes for
-[extraction](https://github.com/advisories/GHSA-4fq2-59rh-c7cw) and
-[Windows paths](https://github.com/advisories/GHSA-q375-c72j-q2hj).
+The builder and node-gyp use [tar 8.2.3](https://github.com/isaacs/node-tar/releases/tag/v8.2.3).
+It includes the fixes for [extraction](https://github.com/advisories/GHSA-4fq2-59rh-c7cw),
+[Windows paths](https://github.com/advisories/GHSA-q375-c72j-q2hj) and the
+[follow-up affecting 8.2.0 and 8.2.1](https://github.com/advisories/GHSA-h4px-73qx-fmc4).
 Keep the header checksum adapter and test it after a fresh frozen install.
 
 The Cloud Run and database test packages have their own npm locks. Each
