@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import { DESKTOP_DEFAULT_CODEX_ROOT_ID } from "../apps/electron/desktop-codex-roots.js";
 import {
@@ -13,6 +14,7 @@ import {
   capturedMacSmokeDescendantPidsGone,
   capturedMacSmokeDescendantPidsValid,
   classifyMacTraySettingsEvidence,
+  closeMacSettingsWindow,
   MACOS_SMOKE_RELAUNCH_FAILURE_STAGES,
   MACOS_SMOKE_TRAY_EVIDENCE_KEYS,
   macSmokeProcessAlive,
@@ -92,6 +94,70 @@ test("native Settings observation refuses malformed replies and unavailable chil
   exiting.send = () => queueMicrotask(() => exiting.emit("disconnect"));
   await assert.rejects(readMacSmokeWindowState(exiting));
   assert.equal(exiting.listenerCount("disconnect"), 0);
+});
+
+function syntheticSettingsChild(isVisible) {
+  const child = new EventEmitter();
+  child.connected = true;
+  child.send = () => queueMicrotask(() => child.emit("message", {
+    type: "tibotattle-macos-smoke-state-v1",
+    windowVisible: true,
+    settingsWindowVisible: isVisible(),
+  }));
+  return child;
+}
+
+test("Settings close acknowledges the request before detachment and verifies native closure", async (t) => {
+  const origin = "http://127.0.0.1:49299";
+  const target = {
+    type: "page",
+    url: `${origin}/electron-settings.html#tray`,
+    webSocketDebuggerUrl: "ws://127.0.0.1:43123/devtools/page/settings",
+  };
+  let targets;
+  t.mock.method(globalThis, "fetch", async () => Response.json(targets));
+
+  for (const state of ["destroyed", "hidden"]) {
+    targets = state === "destroyed" ? [] : [target];
+    const events = [];
+    // The debugger can lose the target before the native window disappears.
+    const observations = [true, true, false];
+    const child = syntheticSettingsChild(() => {
+      const visible = observations.shift();
+      events.push(visible ? "visible" : "closed");
+      return visible;
+    });
+    const cdp = {
+      async evaluate(expression) {
+        let scheduled;
+        const reply = runInNewContext(expression, {
+          window: {
+            setTimeout(callback) { scheduled = callback; },
+            close() { events.push("close"); },
+          },
+        });
+        if (events.includes("close")) throw new Error("renderer detached before reply");
+        events.push("ack");
+        scheduled();
+        return reply;
+      },
+    };
+    assert.equal(await closeMacSettingsWindow(cdp, 43123, origin, child), state);
+    assert.deepEqual(events, ["visible", "ack", "close", "visible", "closed"]);
+  }
+});
+
+test("Settings close refuses an already hidden window or a missing acknowledgement", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json([]));
+  for (const visible of [false, true]) {
+    const child = syntheticSettingsChild(() => visible);
+    const evaluate = t.mock.fn(async () => { throw new Error("detached"); });
+    await assert.rejects(closeMacSettingsWindow({ evaluate }, 43123, "http://127.0.0.1:49299", child), {
+      code: "ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID",
+    });
+    assert.equal(evaluate.mock.callCount(), visible ? 1 : 0);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("tray capture binds the transient page to its owned debugging endpoint", () => {

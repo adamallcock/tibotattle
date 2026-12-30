@@ -2168,22 +2168,23 @@ export async function readMacSmokeWindowState(child) {
  * create a fresh BrowserWindow. A still-visible target is never accepted as
  * evidence of close/reopen.
  */
-async function closeMacSettingsWindow(settingsCdp, port, dashboardOrigin, child) {
+export async function closeMacSettingsWindow(settingsCdp, port, dashboardOrigin, child) {
+  const before = await readMacSmokeWindowState(child);
+  if (!before.settingsWindowVisible) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
+
+  // Closing can detach the renderer before Runtime.evaluate replies. Acknowledge
+  // scheduling in this task, then require the native transition independently.
   const requested = await settingsCdp.evaluate(`(() => {
-    try {
-      window.close();
-      return true;
-    } catch {
-      return false;
-    }
+    window.setTimeout(() => window.close(), 0);
+    return true;
   })()`).catch(() => false);
   if (requested !== true) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
   try {
     return await waitFor(async () => {
       const target = await findSettingsTarget(port, dashboardOrigin);
-      if (target === undefined) return "destroyed";
       const native = await readMacSmokeWindowState(child);
-      return native.settingsWindowVisible === false ? "hidden" : null;
+      if (native.settingsWindowVisible) return null;
+      return target === undefined ? "destroyed" : "hidden";
     }, MAX_OPERATION_MS, "Electron Settings close");
   } catch {
     fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
