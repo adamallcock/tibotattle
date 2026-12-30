@@ -120,42 +120,60 @@ test("Settings close acknowledges the request before detachment and verifies nat
   for (const state of ["destroyed", "hidden"]) {
     targets = state === "destroyed" ? [] : [target];
     const events = [];
-    // The debugger can lose the target before the native window disappears.
-    const observations = [true, true, false];
+    const channels = new Set();
+    class TestChannel extends BroadcastChannel {
+      constructor(name) {
+        super(name);
+        channels.add(this);
+      }
+      close() {
+        channels.delete(this);
+        super.close();
+      }
+    }
+    t.after(() => { for (const channel of channels) channel.close(); });
+    let observationsAfterClose = 0;
     const child = syntheticSettingsChild(() => {
-      const visible = observations.shift();
-      events.push(visible ? "visible" : "closed");
-      return visible;
+      // A vanished debugger target alone does not establish native closure.
+      if (!events.includes("close")) return true;
+      observationsAfterClose += 1;
+      return observationsAfterClose === 1;
     });
-    const cdp = {
+    const settings = {
       async evaluate(expression) {
-        let scheduled;
         const reply = runInNewContext(expression, {
-          window: {
-            setTimeout(callback) { scheduled = callback; },
-            close() { events.push("close"); },
-          },
+          BroadcastChannel: TestChannel,
+          window: { setTimeout, clearTimeout, close: () => events.push("close") },
         });
         if (events.includes("close")) throw new Error("renderer detached before reply");
-        events.push("ack");
-        scheduled();
+        events.push("armed");
         return reply;
       },
     };
-    assert.equal(await closeMacSettingsWindow(cdp, 43123, origin, child), state);
-    assert.deepEqual(events, ["visible", "ack", "close", "visible", "closed"]);
+    const dashboard = {
+      async evaluate(expression) {
+        events.push("dispatch");
+        return runInNewContext(expression, { BroadcastChannel: TestChannel });
+      },
+    };
+    assert.equal(await closeMacSettingsWindow(settings, dashboard, 43123, origin, child), state);
+    assert.deepEqual(events, ["armed", "dispatch", "close"]);
+    assert.equal(observationsAfterClose, 2);
+    assert.equal(channels.size, 0);
   }
 });
 
 test("Settings close refuses an already hidden window or a missing acknowledgement", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json([]));
-  for (const visible of [false, true]) {
-    const child = syntheticSettingsChild(() => visible);
-    const evaluate = t.mock.fn(async () => { throw new Error("detached"); });
-    await assert.rejects(closeMacSettingsWindow({ evaluate }, 43123, "http://127.0.0.1:49299", child), {
+  for (const failure of ["hidden", "arm", "dispatch"]) {
+    const child = syntheticSettingsChild(() => failure !== "hidden");
+    const settings = { evaluate: t.mock.fn(async () => failure !== "arm") };
+    const dashboard = { evaluate: t.mock.fn(async () => { throw new Error("detached"); }) };
+    await assert.rejects(closeMacSettingsWindow(settings, dashboard, 43123, "http://127.0.0.1:49299", child), {
       code: "ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID",
     });
-    assert.equal(evaluate.mock.callCount(), visible ? 1 : 0);
+    assert.equal(settings.evaluate.mock.callCount(), failure === "hidden" ? 0 : 1);
+    assert.equal(dashboard.evaluate.mock.callCount(), failure === "dispatch" ? 1 : 0);
   }
   assert.equal(fetch.mock.callCount(), 0);
 });

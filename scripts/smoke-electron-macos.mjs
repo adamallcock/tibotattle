@@ -17,7 +17,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   chmod,
@@ -2168,15 +2168,33 @@ export async function readMacSmokeWindowState(child) {
  * create a fresh BrowserWindow. A still-visible target is never accepted as
  * evidence of close/reopen.
  */
-export async function closeMacSettingsWindow(settingsCdp, port, dashboardOrigin, child) {
+export async function closeMacSettingsWindow(settingsCdp, dashboardCdp, port, dashboardOrigin, child) {
   const before = await readMacSmokeWindowState(child);
   if (!before.settingsWindowVisible) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
 
-  // Closing can detach the renderer before Runtime.evaluate replies. Acknowledge
-  // scheduling in this task, then require the native transition independently.
-  const requested = await settingsCdp.evaluate(`(() => {
-    window.setTimeout(() => window.close(), 0);
+  // A closing renderer can lose even an asynchronously scheduled CDP reply.
+  // Arm only this Settings window, then dispatch from the surviving dashboard.
+  const channel = JSON.stringify(randomUUID());
+  const armed = await settingsCdp.evaluate(`(() => {
+    const receiver = new BroadcastChannel(${channel});
+    const expiry = window.setTimeout(() => receiver.close(), ${MAX_OPERATION_MS});
+    receiver.onmessage = ({ data }) => {
+      if (data !== "close") return;
+      window.clearTimeout(expiry);
+      receiver.close();
+      window.close();
+    };
     return true;
+  })()`).catch(() => false);
+  if (armed !== true) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
+  const requested = await dashboardCdp.evaluate(`(() => {
+    const sender = new BroadcastChannel(${channel});
+    try {
+      sender.postMessage("close");
+      return true;
+    } finally {
+      sender.close();
+    }
   })()`).catch(() => false);
   if (requested !== true) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
   try {
@@ -2540,7 +2558,7 @@ async function assertSettingsFlow(cdp, port, dashboardOrigin, settingsPath, chil
 
     const trayCustomization = await exerciseTraySettings(settingsCdp, settingsPath);
     if (!Object.values(trayCustomization.evidence).every(Boolean)) fail("ELECTRON_MACOS_SMOKE_SETTINGS_FLOW_INVALID", "settings");
-    const closeObserved = await closeMacSettingsWindow(settingsCdp, port, dashboardOrigin, child);
+    const closeObserved = await closeMacSettingsWindow(settingsCdp, cdp, port, dashboardOrigin, child);
     settingsCdp.close();
     settingsCdp = null;
 
