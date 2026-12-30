@@ -1771,12 +1771,16 @@ function allText(node) {
   return descendantNodes(node).map(item => item.textContent).filter(Boolean).join(" ");
 }
 
+// Finish fixture I/O before a view starts polling for its responses.
+// Each simulated request still gets an independent copy of the payload.
+const healthyProgressFixture = await fixture("admin-reconstruction-progress-valid.json");
+
 async function healthyAdminRead(path, overview) {
   if (path === ADMIN_READ_PATHS[0]) return response(overview);
   if (path === ADMIN_READ_PATHS[1]) return response(createAdminAllowancePreviewPayload());
   if (path === ADMIN_READ_PATHS[2]) return response(metricsHistoryPayload());
   assert.equal(path, ADMIN_READ_PATHS[3]);
-  return response(await fixture("admin-reconstruction-progress-valid.json"));
+  return response(structuredClone(healthyProgressFixture));
 }
 
 test("attention cannot give all-clear until independent sources recover", async () => {
