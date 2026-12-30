@@ -54,9 +54,9 @@ an unsupported custom Got option.
 
 ## December 11 build dependency updates
 
-The root lock selects cross-spawn **7.1.2**, minimatch **11.0.12** on the
+The December 11 lock selected cross-spawn **7.1.2**, minimatch **11.0.12** on the
 existing builder and universal overrides, glob **14.0.9**, and tar **8.1.7**.
-The lock retains builder **26.15.7** and its transport patch. The published
+It retained builder **26.15.7** and its transport patch. The published
 advisory ranges for glob and tar require newer major versions of those
 packages. [Glob advisory](https://osv.dev/vulnerability/GHSA-c6wh-w8c3-cv3g)
 and [tar advisory](https://osv.dev/vulnerability/GHSA-7c32-79xj-j3jp).
@@ -76,6 +76,21 @@ Qualify these patches from a fresh checkout-local `node_modules`. An
 incremental pnpm install over the earlier tree resolved the patched node-gyp
 snapshot but retained its previous source file. The fresh frozen install and
 loopback header test exercise the actual applied patch.
+
+## December 30 dependency refresh
+
+The existing builder, Electron Universal and glob overrides now select
+[minimatch 11.0.25](https://github.com/advisories/GHSA-p9q2-3w37-w9wr).
+The builder and node-gyp use tar **8.2.1**, which covers the fixes for
+[extraction](https://github.com/advisories/GHSA-4fq2-59rh-c7cw) and
+[Windows paths](https://github.com/advisories/GHSA-q375-c72j-q2hj).
+Keep the header checksum adapter and test it after a fresh frozen install.
+
+The Cloud Run and database test packages have their own npm locks. Each
+uses the same scoped glob override and resolves
+[@grpc/grpc-js 1.14.7](https://github.com/advisories/GHSA-f596-whhp-79r4)
+within the existing connector and Google API client ranges. Recheck both
+with clean npm installs when changing these versions.
 
 ## Permanent validation boundary
 
