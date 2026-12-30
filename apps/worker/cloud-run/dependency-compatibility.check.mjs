@@ -33,7 +33,7 @@ async function fixture(work) {
 
 test("GCP parent resolves fixed glob and minimatch with both named deletion APIs", () => {
   assert.equal(rimrafRequire("glob/package.json").version, "14.0.9");
-  assert.equal(globRequire("minimatch/package.json").version, "11.0.12");
+  assert.equal(globRequire("minimatch/package.json").version, "11.0.25");
   for (const fn of [rimraf, rimrafSync, glob, globSync, globStream, Minimatch]) {
     assert.equal(typeof fn, "function");
   }
