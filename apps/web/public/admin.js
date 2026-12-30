@@ -3782,6 +3782,9 @@ function renderPipeline(progress, { stale = false } = {}) {
 
 function renderFullRefreshPipeline(progress, stages, badge, stale) {
   const { ingestion, delivery, daily } = progress.pipeline;
+  // Daily releases are stamped with the run's snapshot. A later refresh
+  // can finish without publishing a day, so show the two clocks separately.
+  const run = progress.work.lastRun;
   const number = value => value === null ? "Unavailable" : formatNumber(value);
   state.pipelineObservation = null;
   stages.replaceChildren(
@@ -3803,12 +3806,17 @@ function renderFullRefreshPipeline(progress, stages, badge, stale) {
     pipelineCard("Daily publication", number(daily.queuedDays), [
       daily.queuedDays === null ? "Queued days unavailable: cursor unknown or read bound reached"
         : `${countWith(daily.queuedDays, "publication rebuild")} queued`,
-      daily.oldestQueuedDay === null ? null : `${pipelineDay(daily.oldestQueuedDay)} – ${pipelineDay(daily.newestQueuedDay)}`,
-      daily.lastReleasedAt === null ? "No publication recorded" : `Last published ${formatReportingTime(daily.lastReleasedAt)}`,
-      `${countWith(daily.releasedLastHour, "published head")} released in the last hour`,
-      "Journaled days are rebuilt by the full analytics refresh.",
+      daily.oldestQueuedDay === null ? null : daily.oldestQueuedDay === daily.newestQueuedDay
+        ? `${daily.oldestQueuedDay} UTC`
+        : `${daily.oldestQueuedDay} – ${daily.newestQueuedDay} UTC`,
+      progress.publication.latestEvidenceDay === null ? "No published day recorded"
+        : `Latest published day ${progress.publication.latestEvidenceDay} UTC`,
+      daily.lastReleasedAt === null ? "No snapshot recorded" : `Latest snapshot ${formatReportingTime(daily.lastReleasedAt)}`,
+      `${countWith(daily.releasedLastHour, "daily result")} with a snapshot in the last hour`,
+      run === null ? "No refresh recorded"
+        : `${run.state === "complete" ? "Refresh finished" : "Refresh failed"} ${formatReportingTime(run.finishedAt)}`,
     ], daily.queuedDays === null ? "waiting" : daily.queuedDays === 0 ? "clear" : "busy",
-    "Distinct days named by journal changes after the refresh cursor, including replaced source days. They are rebuilt by a full refresh. An unknown cursor or exceeded read bound leaves the count unavailable."),
+    "A full refresh rebuilds distinct days from journal changes, including replacements. The snapshot time marks the data used for a result. The refresh can finish hours later. The queue count is unavailable if the cursor is unknown or the read limit is exceeded."),
   );
   badge.textContent = stale ? "Stale · the latest read failed"
     : delivery.appliedSequence === null ? "Snapshot available · cursor unavailable" : "Snapshot available";
