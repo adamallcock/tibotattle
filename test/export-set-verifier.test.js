@@ -90,21 +90,32 @@ function usage(input, output) {
   };
 }
 
-async function localSet() {
+async function localSet({ usageCount = 2, withQuota = false, maximumRecordsPerChunk = 1 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "usage-monitor-set-verifier-"));
   const home = join(root, "codex-home");
   const workspace = join(root, "workspace");
   const output = join(root, "output");
   await mkdir(join(home, "sessions"), { recursive: true });
   await mkdir(join(home, "archived_sessions"), { recursive: true });
-  const first = usage(100, 20);
-  const second = usage(150, 30);
   const lines = [
     JSON.stringify({ timestamp: "2026-07-24T12:00:00.000Z", type: "session_meta", payload: { id: "PRIVATE_SESSION" } }),
     JSON.stringify({ timestamp: "2026-07-24T12:00:00.001Z", type: "turn_context", payload: { model: "gpt-5.6-sol" } }),
-    JSON.stringify({ timestamp: "2026-07-24T12:02:00.000Z", type: "event_msg", payload: { type: "token_count", info: { total_token_usage: first, last_token_usage: first }, rate_limits: null } }),
-    JSON.stringify({ timestamp: "2026-07-24T12:04:00.000Z", type: "event_msg", payload: { type: "token_count", info: { total_token_usage: second, last_token_usage: usage(50, 10) }, rate_limits: null } }),
   ];
+  for (let index = 0; index < usageCount; index += 1) {
+    const total = usage(100 + 50 * index, 20 + 10 * index);
+    lines.push(JSON.stringify({
+      timestamp: new Date(Date.parse("2026-07-24T12:02:00.000Z") + 120_000 * index).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: { total_token_usage: total, last_token_usage: index === 0 ? total : usage(50, 10) },
+        rate_limits: withQuota && index === 0 ? {
+          limit_id: "codex", plan_type: "pro",
+          primary: { used_percent: 12, window_minutes: 300, resets_at: 1784912400 },
+        } : null,
+      },
+    }));
+  }
   await writeFile(join(home, "sessions", "rollout-2026-07-24T12-00-00-verifier.jsonl"), `${lines.join("\n")}\n`);
   await createLocalExportWorkspace({
     directory: workspace,
@@ -118,7 +129,7 @@ async function localSet() {
     workspaceDirectory: workspace,
     outputDirectory: output,
     secret: SECRET,
-    maximumRecordsPerChunk: 1,
+    maximumRecordsPerChunk,
   });
   return { root, home, workspace, output, ...materialized };
 }
@@ -506,6 +517,125 @@ test("set verifier rejects a non-maximal intermediate chunk", async () => {
     await rm(value.root, { recursive: true, force: true });
   }
 });
+
+async function readSetBundle(value, manifest, index) {
+  const entry = manifest.chunks[index];
+  const names = exportSetChunkBasenames(index, manifest.schemaVersion);
+  const artifact = await readFile(join(value.output, names.bundle));
+  const bytes = manifest.schemaVersion === EXPORT_SET_MANIFEST_VERSION_V0_1
+    ? artifact
+    : decompressExportBytes(artifact, {
+      maximumEncodedBytes: entry.artifactBytes,
+      maximumDecodedBytes: entry.bundleBytes,
+    });
+  return JSON.parse(bytes.toString("utf8"));
+}
+
+async function setManifestVersion(value, version) {
+  if (version === EXPORT_SET_MANIFEST_VERSION_V0_1) {
+    await convertToPlainV01(value);
+  } else if (version === EXPORT_SET_MANIFEST_VERSION_V0_2) {
+    await rewriteManifest(value, (manifest) => {
+      manifest.schemaVersion = version;
+      manifest.manifestContract.version = EXPORT_SET_CONTRACT_VERSION_V0_2;
+      manifest.manifestContract.schemaSha256 = EXPORT_SET_MANIFEST_SCHEMA_SHA256_V0_2;
+    });
+  }
+  return JSON.parse(await readFile(join(value.output, EXPORT_SET_MANIFEST_BASENAME), "utf8"));
+}
+
+for (const version of [
+  EXPORT_SET_MANIFEST_VERSION_V0_1,
+  EXPORT_SET_MANIFEST_VERSION_V0_2,
+  EXPORT_SET_MANIFEST_VERSION_V0_3,
+]) {
+  for (const scenario of [
+    { name: "nonempty family", usageCount: 2, perChunk: 1, family: "usageEvents", count: 1 },
+    { name: "new family", usageCount: 2, perChunk: 2, withQuota: true, family: "quotaSnapshots", count: 0 },
+    { name: "count digit change", usageCount: 10, perChunk: 9, family: "usageEvents", count: 9 },
+  ]) {
+    test(`set verifier measures the exact append boundary for ${version}, ${scenario.name}`, async () => {
+      const value = await localSet({
+        usageCount: scenario.usageCount,
+        withQuota: scenario.withQuota,
+        maximumRecordsPerChunk: scenario.perChunk,
+      });
+      try {
+        const manifest = await setManifestVersion(value, version);
+        assert.equal(manifest.chunks.length, 2);
+        assert.equal((await verifyLocalExportSet({ directory: value.output })).verdict, "passed");
+        const first = await readSetBundle(value, manifest, 0);
+        const second = await readSetBundle(value, manifest, 1);
+        assert.equal(first.recordCounts[scenario.family], scenario.count);
+        assert.equal(second.records[scenario.family].length, 1);
+        const candidate = structuredClone(first);
+        candidate.records[scenario.family].push(second.records[scenario.family][0]);
+        candidate.recordCounts[scenario.family] += 1;
+        const candidateBytes = Buffer.byteLength(stableJson(candidate), "utf8");
+        assert.equal(Buffer.byteLength(stableJson(first), "utf8"), manifest.chunks[0].bundleBytes);
+        const setBoundary = (bytes) => rewriteManifest(value, (next) => {
+          next.chunking.maximumRecordsPerChunk = scenario.perChunk + 1;
+          next.chunking.maximumCanonicalBundleBytes = bytes;
+        });
+        await setBoundary(candidateBytes - 1);
+        assert.equal((await verifyLocalExportSet({ directory: value.output })).verdict, "passed");
+        await setBoundary(candidateBytes);
+        await assert.rejects(verifyLocalExportSet({ directory: value.output }), {
+          code: "export_set_verify_chunk_nonmaximal",
+        });
+      } finally {
+        await rm(value.root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+for (const version of [
+  EXPORT_SET_MANIFEST_VERSION_V0_1,
+  EXPORT_SET_MANIFEST_VERSION_V0_2,
+  EXPORT_SET_MANIFEST_VERSION_V0_3,
+]) {
+  test(`set verifier rejects spoofed or detached verified byte lengths for ${version}`, async () => {
+    const value = await localSet();
+    try {
+      await setManifestVersion(value, version);
+      for (const field of ["bundleBytes", "receiptBytes"]) {
+        for (const mutation of ["short", "detached", "proxy", "different-kind"]) {
+          const corrupt = (verified) => {
+            const expectedLength = verified[field].byteLength;
+            let bytes = new Uint8Array(mutation === "short" ? 1 : expectedLength);
+            if (mutation === "detached") {
+              structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+            } else if (mutation === "proxy") {
+              bytes = new Proxy(bytes, {});
+            } else if (mutation === "different-kind") {
+              bytes = new Uint8ClampedArray(expectedLength);
+              Object.setPrototypeOf(bytes, Uint8Array.prototype);
+              assert.ok(bytes instanceof Uint8Array);
+            }
+            Object.defineProperty(bytes, "byteLength", { value: expectedLength });
+            return { ...verified, [field]: bytes };
+          };
+          const verify = verifierWith({
+            bundleVerification: {
+              async loadVerifiedLocalMetadataBundleBytes(input) {
+                return corrupt(await loadVerifiedLocalMetadataBundleBytes(input));
+              },
+              async loadVerifiedLocalMetadataBundleFiles(input) {
+                return corrupt(await loadVerifiedLocalMetadataBundleFiles(input));
+              },
+            },
+          });
+          await assert.rejects(verify({ directory: value.output }), {
+            code: "export_set_verify_chunk_metadata",
+          });
+        }
+      }
+    } finally {
+      await rm(value.root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("set verifier rejects a cross-chunk duplicate occurrence ID", async () => {
   const value = await localSet();
