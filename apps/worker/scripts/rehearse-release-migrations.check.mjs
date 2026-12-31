@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync, rmSync } from "node:fs";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { chmod, cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -198,12 +198,35 @@ test("CLI containment runs actual exact-node worker and returns only bound compl
 });
 
 test("outer watchdog terminates an actually stuck subprocess group, even when SIGTERM is ignored", async () => {
-  const signals = [];
-  await assert.rejects(runMigrationRehearsalProcess({ prefix: await prefix(), accounts: 2, events: 20, timeoutMs: 100,
-    signal: (pid, name) => { signals.push(name); process.kill(-pid, name); },
-    spawn: (_node, _args, options) => spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000);"], options),
-  }), /REHEARSAL_PROCESS_TIMEOUT/);
-  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  // Node startup can exceed the entire watchdog interval on a busy machine.
+  // Arm the real detached fixture before exposing it to the 100 ms timer.
+  const child = spawn(process.execPath, ["-e", `
+    process.on("SIGTERM", () => {});
+    process.on("disconnect", () => process.exit(1));
+    setInterval(() => {}, 1000);
+    process.send("ready");
+  `], {
+    cwd: workerRoot, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"],
+    env: { PATH: process.env.PATH, TMPDIR: tmpdir(), NODE_NO_WARNINGS: "1" },
+  });
+  const closed = new Promise(resolveClose => child.once("close", (_code, signal) => resolveClose(signal)));
+  try {
+    const [ready] = await once(child, "message", { signal: AbortSignal.timeout(5000) });
+    assert.equal(ready, "ready");
+    const signals = [];
+    await assert.rejects(runMigrationRehearsalProcess({ prefix: await prefix(), accounts: 2, events: 20, timeoutMs: 100,
+      signal: (pid, name) => { signals.push(name); process.kill(-pid, name); },
+      spawn: (_node, _args, options) => {
+        assert.equal(options.detached, true);
+        return child;
+      },
+    }), /REHEARSAL_PROCESS_TIMEOUT/);
+    assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(await closed, "SIGKILL");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  }
 });
 
 test("watchdog rejects malformed worker output and never propagates raw stderr", async () => {
