@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { constants, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises, {
-  lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile,
+  link, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -935,28 +935,42 @@ test("migration rejects a malformed nonempty lease without retiring legacy evide
   }
 });
 
-test("migration rejects a symlink lease without touching its target or legacy evidence", {
-  skip: process.platform === "win32",
-}, async () => {
-  const value = await fixture();
-  const lease = `${value.stateFile}.migration.lock`;
-  const target = join(value.root, "lease-target");
-  const collector = join(value.stateDirectory, "collector-events.jsonl");
-  const source = `${JSON.stringify(record("one"))}\n`;
-  const contents = JSON.stringify({ pid: process.pid, startedAt: "2026-08-03T00:00:00.000Z" });
-  try {
-    await writeFile(collector, source, { mode: 0o600 });
-    await writeFile(target, contents, { mode: 0o600 });
-    await symlink(target, lease);
-    await assert.rejects(
-      () => prepareLocalCollectorState({ stateFile: value.stateFile }),
-      { code: "local_collector_state_migration_lease_unavailable" },
-    );
-    assert.equal((await lstat(lease)).isSymbolicLink(), true);
-    assert.equal(await readlink(lease), target);
-    assert.equal(await readFile(target, "utf8"), contents);
-    assert.equal(await readFile(collector, "utf8"), source);
-  } finally {
-    await rm(value.root, { recursive: true, force: true });
-  }
-});
+for (const kind of ["hard link", "symbolic link"]) {
+  test(`migration refuses a ${kind} lease without touching its target or legacy evidence`, async () => {
+    const value = await fixture();
+    const lease = `${value.stateFile}.migration.lock`;
+    const target = join(value.root, "lease-target");
+    const collector = join(value.stateDirectory, "collector-events.jsonl");
+    const source = `${JSON.stringify(record("one"))}\n`;
+    const contents = JSON.stringify({ pid: process.pid, startedAt: "2026-08-03T00:00:00.000Z" });
+    // Windows junctions exercise reparse points without symbolic-link privileges.
+    const junction = kind === "symbolic link" && process.platform === "win32";
+    const evidence = junction ? join(target, "owner.json") : target;
+    try {
+      await writeFile(collector, source, { mode: 0o600 });
+      if (junction) await mkdir(target, { mode: 0o700 });
+      await writeFile(evidence, contents, { mode: 0o600 });
+      if (kind === "hard link") {
+        await link(target, lease);
+      } else {
+        await symlink(target, lease, junction ? "junction" : "file");
+      }
+      await assert.rejects(
+        () => prepareLocalCollectorState({ stateFile: value.stateFile }),
+        { code: "local_collector_state_migration_lease_unavailable" },
+      );
+      const metadata = await lstat(lease);
+      if (kind === "hard link") {
+        assert.equal(metadata.nlink, 2);
+        assert.equal((await stat(target)).nlink, 2);
+      } else {
+        assert.equal(metadata.isSymbolicLink(), true);
+        assert.equal(await realpath(lease), await realpath(target));
+      }
+      assert.equal(await readFile(evidence, "utf8"), contents);
+      assert.equal(await readFile(collector, "utf8"), source);
+    } finally {
+      await rm(value.root, { recursive: true, force: true });
+    }
+  });
+}
