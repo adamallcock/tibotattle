@@ -1,7 +1,7 @@
 name: Verify 0.1.37 website Worker
 
-# Isolated release qualification only. Check out the reviewed website commit
-# itself. Neither this workflow nor the PR merge commit is a deployment input.
+# Compare the original publication test and a test-only port from main.
+# Pin each tree. Neither the workflow nor this PR is a deployment input.
 on:
   pull_request:
     branches:
@@ -14,14 +14,14 @@ permissions:
   contents: read
 
 jobs:
-  worker:
-    name: Synthetic Worker tests on the website revision
+  existing-publication:
+    name: Existing publication tests on the unchanged website source
     if: >-
       github.repository == 'adamallcock/tibotattle' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/verify-edge-worker-037' &&
       github.event.pull_request.base.sha == 'f981520345e43cfbc8b0824e06d86928de1bb140'
-    runs-on: ubuntu-24.04
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       WRANGLER_SEND_METRICS: "false"
@@ -45,6 +45,55 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = f981520345e43cfbc8b0824e06d86928de1bb140
           test "$(git rev-parse 'HEAD^{tree}')" = f81b0418af8883d4d6c1195d9966066fd72c1413
+          git show --no-patch --format='%H %T'
+          test "$(node --version)" = "v26.2.0"
+          npm install --global corepack@0.34.0 --force --ignore-scripts
+          corepack enable
+          corepack prepare pnpm@11.9.0 --activate
+          test "$(pnpm --version)" = "11.9.0"
+          pnpm install --frozen-lockfile --ignore-scripts
+          npm --prefix apps/worker ci --no-audit --no-fund
+          git diff --exit-code HEAD --
+
+      - name: Run every publication check on the original source
+        run: |
+          set -euo pipefail
+          npm --prefix apps/worker test -- test/storage-community-graph-publication.spec.ts
+          git diff --exit-code HEAD --
+
+  candidate:
+    name: Complete Worker suite with the reviewed main fixture
+    if: >-
+      github.repository == 'adamallcock/tibotattle' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/verify-edge-worker-037' &&
+      github.event.pull_request.base.sha == 'f981520345e43cfbc8b0824e06d86928de1bb140'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Read the exact fixture revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d8b865778895fa4ba459a60bf3296b02865ee35f
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned runtime
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 26.2.0
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Check source and install frozen dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d8b865778895fa4ba459a60bf3296b02865ee35f
+          test "$(git rev-parse 'HEAD^{tree}')" = d40be6798f1561c80f9e80d73da4f169f3e80a46
+          test "$(git rev-parse HEAD^)" = f981520345e43cfbc8b0824e06d86928de1bb140
+          test "$(git diff --name-only HEAD^ HEAD)" = apps/worker/test/storage-community-graph-publication.spec.ts
           git show --no-patch --format='%H %T'
           test "$(node --version)" = "v26.2.0"
           npm install --global corepack@0.34.0 --force --ignore-scripts
