@@ -154,7 +154,7 @@ export const ELECTRON_UPDATER_RUNTIME_PACKAGE_PINS = Object.freeze({
   "graceful-fs": Object.freeze({ version: "4.2.11", treeDigest: "50be26497cde8fa218ef0972211226e0875a2d92215503f359bbf1f5f74f7029" }),
   jsonfile: Object.freeze({ version: "6.2.1", treeDigest: "f1539bed75ece7992551b1a0455407ebf20c0db7c789c2fde48d240582bbe3bc" }),
   universalify: Object.freeze({ version: "2.0.1", treeDigest: "4a7ddf63a214114d9464731e81bc668a74ee6bf7aceb8727fe7fe40b7d96e770" }),
-  "js-yaml": Object.freeze({ version: "4.3.2", treeDigest: "5f599dde104457d922f7a9f6407171ce24c7571a673821a147c3e080e0ea00ed" }),
+  "js-yaml": Object.freeze({ version: "4.3.3", treeDigest: "d680f70e597c9f9dafd662b59da8dc46bfae57b41c763cabfba7208f2dc93a7f" }),
   argparse: Object.freeze({ version: "2.0.1", treeDigest: "1444dc2abbede4a7da787c6bc5f76f5b1dee7da6bf4c439d65a9c7b1ca8b26e9" }),
   "lazy-val": Object.freeze({ version: "1.0.5", treeDigest: "c04e8c581f2ebe64f03e2285387903e9e262f6272c5c3b0a277bd130d59acb5c" }),
   "lodash.escaperegexp": Object.freeze({ version: "4.1.2", treeDigest: "fab738661a8b04c7d9031603b620d2ca44721f330c0a9034a450691dde772508" }),
