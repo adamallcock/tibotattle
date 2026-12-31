@@ -482,7 +482,7 @@
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
     "workloadCodeFileCount": 457,
-    "workloadCodeSha256": "7a93292e9384db13b91497817723a2b6d5687be3cd385289f0cb8612c12ed2e1"
+    "workloadCodeSha256": "ab868e04f3639358cdffee901f11edc229cecc19aeec0514b1a789481ca47734"
   },
   "determinism": {
     "comparisons": {
@@ -500,8 +500,8 @@
     "projectionVersion": "g1-r7-release-deterministic-projection-v0.1",
     "runCount": 2,
     "runProjectionSha256es": [
-      "b1161b1e7239b2edec54e8ff689333ed2276bb9c5ce59b52e14dd8d63c6ecba3",
-      "b1161b1e7239b2edec54e8ff689333ed2276bb9c5ce59b52e14dd8d63c6ecba3"
+      "56076e2ccf7dfd01951db7147329ae34a6a4d92f2df938b84462279a859fad56",
+      "56076e2ccf7dfd01951db7147329ae34a6a4d92f2df938b84462279a859fad56"
     ],
     "status": "partial"
   },
@@ -822,16 +822,16 @@
       "decodedBytes": 0,
       "durablePeakRssBytes": 0,
       "encodedBytes": 0,
-      "externalPeakRssBytes": 389808128,
-      "externalRssSampleCount": 104,
+      "externalPeakRssBytes": 391266304,
+      "externalRssSampleCount": 106,
       "externalRssSampleFailureCount": 0,
       "filesystem": {
         "afterBytes": 0,
         "beforeBytes": 0,
-        "sampledHighWaterBytes": 30820031
+        "sampledHighWaterBytes": 30820038
       },
       "outputRecords": 0,
-      "parentElapsedMs": 5426,
+      "parentElapsedMs": 5301,
       "runCount": 2,
       "sourceBytes": 0,
       "sourceFiles": 0,
@@ -894,7 +894,7 @@
     }
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "2c2693855708400fc866d8597ece7e149a1e7022026b672902a2535761f40661",
+  "receiptSha256": "365cb0d2cf75a86b3532b8859614328f2a8367424bc249d58ed1a6d1ededa303",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",
