@@ -83,7 +83,7 @@ function makePlan(f,expiresAt=new Date(Date.now()+30_000).toISOString()){
     controlsSha256:identityDigest(controls),projectedPreflightSha256:identityDigest({ok:true}),
     backup:{...backupValue,receiptSha256:identityDigest(backupValue)},targets};
 }
-function fakeRuntime(plan,{lost='none',delay=0,acquireUnknown=false}={}){
+function fakeRuntime(plan,{lost='none',duringInspection,acquireUnknown=false}={}){
   const state={schema:plan.targets.map(x=>x.beforeSchemaSha256),
     ledger:plan.targets.map(x=>structuredClone(x.beforeLedger)),calls:[],owner:null,inspections:0};
   const lock=()=>({status:async()=>state.owner,createOwner:async()=>('f'.repeat(40)),
@@ -93,7 +93,7 @@ function fakeRuntime(plan,{lost='none',delay=0,acquireUnknown=false}={}){
   const adapter=()=>({wranglerSha256:plan.wranglerSha256,workerPins:async()=>plan.workerPins,
     controls:async()=>controls,verifyBackup:async()=>{},
     inspect:async target=>{
-      if(delay&&state.inspections++===0)await new Promise(done=>setTimeout(done,delay));
+      if(state.inspections++===0)duringInspection?.();
       const i=plan.targets.findIndex(x=>x.role===target.role);
       return {schemaSha256:state.schema[i],ledger:structuredClone(state.ledger[i]),
         controlInvariantSha256:target.controlInvariantSha256};},
@@ -250,24 +250,40 @@ test('not-applied refuses blind retry, and unknown lock acquisition sends no DDL
   await assert.rejects(run(f,plan,op2,unknown,{resume:true}),{code:'EXISTING_ROLE_FORWARD_LOCK_ACQUIRE_UNCERTAIN'});
   assert.deepEqual(unknown.state.calls,[]);rmSync(op2,{recursive:true,force:true});
 });
-test('expiry during inspection prevents DDL',async()=>{
-  const f=await fixture(),plan=makePlan(f,new Date(Date.now()+1200).toISOString());
-  const op=await mkdtemp(join('/private/tmp','existing-role-op-')),runtime=fakeRuntime(plan,{delay:1500});
+test('expiry during inspection prevents DDL',async t=>{
+  // Local schema and Git checks can outlast this short approval on a busy host.
+  // Move only the test clock, at the provider boundary under test.
+  const f=await fixture();
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const plan=makePlan(f,new Date(Date.now()+1200).toISOString());
+  const op=await mkdtemp(join('/private/tmp','existing-role-op-'));
+  t.after(()=>rmSync(op,{recursive:true,force:true}));
+  const runtime=fakeRuntime(plan,{duringInspection:()=>{
+    assert.ok(Date.now()<Date.parse(plan.expiresAt));
+    t.mock.timers.tick(1500);
+    assert.ok(Date.now()>Date.parse(plan.expiresAt));
+  }});
   await assert.rejects(run(f,plan,op,runtime),{code:'EXISTING_ROLE_FORWARD_APPROVAL_EXPIRED'});
   assert.ok(runtime.state.inspections>=1);assert.deepEqual(runtime.state.calls,[]);
-  rmSync(op,{recursive:true,force:true});
+  assert.ok(Date.now()>Date.parse(plan.expiresAt));
 });
-test('expired uncertain plan still reconciles read-only and cannot resume DDL',async()=>{
-  const f=await fixture(),plan=makePlan(f,new Date(Date.now()+1800).toISOString());
+test('expired uncertain plan still reconciles read-only and cannot resume DDL',async t=>{
+  const f=await fixture();
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const plan=makePlan(f,new Date(Date.now()+1800).toISOString());
   const op=await mkdtemp(join('/private/tmp','existing-role-op-')),runtime=fakeRuntime(plan,{lost:'after'});
+  t.after(()=>rmSync(op,{recursive:true,force:true}));
   await assert.rejects(run(f,plan,op,runtime),{code:'EXISTING_ROLE_FORWARD_PROVIDER_RESULT_UNCERTAIN'});
-  await new Promise(done=>setTimeout(done,1900));
+  assert.deepEqual(runtime.state.calls,['primary']);
+  assert.ok(Date.now()<Date.parse(plan.expiresAt));
+  t.mock.timers.tick(1900);
+  assert.ok(Date.now()>Date.parse(plan.expiresAt));
   const proof=await run(f,plan,op,runtime,{resume:true,reconcileOnly:true,execute:false});
   assert.equal(proof.status,'reconciled-applied');
   await assert.rejects(run(f,plan,op,runtime,{resume:true,
     approvedReconciliationSha256:proof.reconciliationSha256}),
     {code:'EXISTING_ROLE_FORWARD_APPROVAL_EXPIRED'});
-  assert.deepEqual(runtime.state.calls,['primary']);rmSync(op,{recursive:true,force:true});
+  assert.deepEqual(runtime.state.calls,['primary']);
 });
 test('concrete transport uses a fresh private SQL namespace on resumed invocation',async()=>{
   const f=await fixture(),op=await mkdtemp(join('/private/tmp','existing-role-transport-'));
