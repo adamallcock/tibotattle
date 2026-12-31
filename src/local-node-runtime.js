@@ -103,7 +103,7 @@ function createLocalExportResourceGuard(options = {}) {
       clock: () => Date.now(),
     }),
     ...(Object.hasOwn(options, "rss") ? {} : {
-      rss: () => process.memoryUsage().rss,
+      rss: () => process.memoryUsage.rss(),
     }),
   });
 }
@@ -153,7 +153,7 @@ export const localMetadataExport = createLocalMetadataExportContext({
   platformName: localPlatformName,
   randomBundleId,
   resolvePath: resolve,
-  rss: () => process.memoryUsage().rss,
+  rss: () => process.memoryUsage.rss(),
   sha256Hex,
   writeOwnerOnlyPairNoClobber:
     exportArtifactStorage.writeOwnerOnlyPairNoClobber,
@@ -176,7 +176,7 @@ export const localMetadataBundleVerification =
 const exportResource = createLocalExportResourceContext({
   readBoundedJsonLines,
   clock: () => Date.now(),
-  rss: () => process.memoryUsage().rss,
+  rss: () => process.memoryUsage.rss(),
 });
 
 export const localExportSetMaterialization =

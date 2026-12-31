@@ -15,6 +15,40 @@ import {
   normalizeExportResourceLimits,
   readBoundedDirectoryEntries,
 } from "../src/export-resource-policy.js";
+import {
+  createExportSetVerificationStorageContext,
+  createLocalExportSourcePorts,
+} from "../src/platform/index.js";
+
+test("export RSS adapters sample native bytes at every guard check and honor injected readers", (t) => {
+  let calls = 0;
+  let bytes = 100;
+  t.mock.method(process.memoryUsage, "rss", () => { calls += 1; return bytes; });
+
+  const source = createLocalExportSourcePorts({ environment: {}, homeDirectory: "/synthetic" });
+  const verification = createExportSetVerificationStorageContext({ temporaryRoot: "/synthetic" });
+  assert.equal(source.rss(), 100);
+  assert.equal(verification.rss(), 100);
+  assert.equal(calls, 2);
+
+  const guard = createExportResourceGuard({ clock: () => 0, limits: { maximumRssBytes: 200 } });
+  const before = calls;
+  guard.observeLine(1);
+  guard.observeOutputRecord(1);
+  bytes = 200;
+  guard.checkRuntime();
+  assert.equal(calls, before + 3);
+  bytes = 201;
+  assert.throws(() => guard.checkRuntime(), (error) => error.code === "export_resource_rss");
+  assert.equal(calls, before + 4);
+
+  let injectedCalls = 0;
+  const injected = createExportResourceGuard({ clock: () => 0, limits: { maximumRssBytes: 200 },
+    rss: () => { injectedCalls += 1; return 201; } });
+  assert.throws(() => injected.checkRuntime(), (error) => error.code === "export_resource_rss");
+  assert.equal(injectedCalls, 1);
+  assert.equal(calls, before + 4);
+});
 
 test("resource policy rejects unknown or invalid limits", () => {
   assert.throws(() => normalizeExportResourceLimits({ surprise: 1 }), /Unknown export resource limit/);

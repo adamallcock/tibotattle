@@ -30,9 +30,11 @@ function isCompressedSource(source) {
   return typeof source?.path === "string" && source.path.endsWith(".jsonl.zst");
 }
 
-async function inspectCompressedSource(handle, resourceGuard) {
+async function inspectCompressedSource(handle, resourceGuard, exportSource = null) {
   try {
     return await inspectCompressedRollout(compressedRolloutHandle(handle), {
+      maximumPrefixBytes: 1,
+      exportSource,
       resourceGuard,
       createLimitError: (code) => new ExportResourceLimitError(code),
     });
@@ -320,7 +322,7 @@ async function openVerifiedCodexExportSource(source, { resourceGuard = null } = 
   const { handle, stats } = await openSource(source.path, source);
   try {
     await verifyCodexExportSourceHandle(source, handle, { resourceGuard, stats });
-    return isCompressedSource(source) ? compressedRolloutHandle(handle) : handle;
+    return isCompressedSource(source) ? compressedRolloutHandle(handle, source) : handle;
   } catch (error) {
     await handle.close().catch(() => {});
     throw error;
@@ -336,7 +338,7 @@ async function verifyCodexExportSourceHandle(source, handle, {
   assertSafeSourceStats(stats);
   if (isCompressedSource(source)) {
     if (!sameIdentity(stats, source)) fail("source_changed");
-    const inspected = await inspectCompressedSource(handle, resourceGuard);
+    const inspected = await inspectCompressedSource(handle, resourceGuard, source);
     if (inspected.size !== source.prefixBytes || inspected.sha256 !== source.prefixSha256
         || (inspected.size > 0 && inspected.lastByte !== 0x0a)) fail("source_changed");
     return;

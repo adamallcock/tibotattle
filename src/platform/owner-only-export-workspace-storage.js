@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, realpath, stat } from "node:fs/promises";
+import { constants, statSync } from "node:fs";
+import { chmod, lstat, mkdir, open, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isProxy } from "node:util/types";
-import { readCompressedRolloutBytes } from "./bounded-rollout-bytes.js";
+import { isCompressedRolloutLineBoundary } from "./bounded-rollout-bytes.js";
 
 function configurationFailure() {
   throw new TypeError("Owner-only export workspace storage configuration is invalid");
@@ -274,7 +274,7 @@ async function inspectExistingDatabase(path) {
   }
 }
 
-async function assertCompleteLineBoundary(path, byteOffset, prefixBytes) {
+async function assertCompleteLineBoundary(path, byteOffset, prefixBytes, exportSource) {
   if (!safeCount(byteOffset) || byteOffset > prefixBytes) fail("schema");
   if (byteOffset === 0) return;
   let handle;
@@ -283,13 +283,8 @@ async function assertCompleteLineBoundary(path, byteOffset, prefixBytes) {
       // Checkpoint offsets refer to decoded JSONL, not the physical frame.
       // The source-plan reader validates the complete frozen decoded hash;
       // this check independently confirms only the pending commit's boundary.
-      for await (const byte of readCompressedRolloutBytes(path, {
-        start: byteOffset - 1, end: byteOffset,
-      })) {
-        if (byte.length !== 1 || byte[0] !== 0x0a) fail("checkpoint_mismatch");
-        return;
-      }
-      fail("checkpoint_mismatch");
+      if (!await isCompressedRolloutLineBoundary(path, byteOffset, exportSource)) fail("checkpoint_mismatch");
+      return;
     }
     handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const byte = Buffer.allocUnsafe(1);
@@ -320,6 +315,10 @@ function configureDatabase(database) {
   database.exec("PRAGMA foreign_keys=ON");
   database.exec("PRAGMA trusted_schema=OFF");
   database.exec("PRAGMA temp_store=FILE");
+  // Keep a bounded working set of the record and occurrence indexes hot
+  // across batches. This connection-local hint is in KiB and allocates on
+  // demand. The journal and synchronization rules still apply at each commit.
+  database.exec("PRAGMA cache_size=-32768");
   database.enableDefensive?.(true);
 }
 
@@ -550,14 +549,13 @@ function transaction(database, callback) {
   }
 }
 
-async function workspaceBytes(directory) {
+function workspaceBytes(directory) {
   let total = 0;
+  // Check all four possible database files beside the synchronous SQLite
+  // transaction. Missing sidecars are normal. Other stat errors still fail.
   for (const name of [DATABASE_NAME, `${DATABASE_NAME}-journal`, `${DATABASE_NAME}-wal`, `${DATABASE_NAME}-shm`]) {
-    try {
-      total += (await stat(join(directory, name))).size;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+    const stats = statSync(join(directory, name), { throwIfNoEntry: false });
+    if (stats) total += stats.size;
   }
   return total;
 }
@@ -641,7 +639,16 @@ function normalizeIndexRows(value, kindSet, keyName, { withLineOrdinal = false }
 
 function buildWorkspaceApi(database, directory, {
   maximumWorkspaceBytes = DEFAULT_EXPORT_WORKSPACE_MAXIMUM_BYTES,
+  sourcePlan,
 } = {}) {
+  const compressedSources = new Map();
+  function bindCompressedSources(plan) {
+    compressedSources.clear();
+    for (const source of plan?.sources ?? []) {
+      if (source.path.endsWith(".jsonl.zst")) compressedSources.set(source.sourceKey, source);
+    }
+  }
+  bindCompressedSources(sourcePlan);
   if (!Number.isSafeInteger(maximumWorkspaceBytes) || maximumWorkspaceBytes < 1) fail("disk");
   const pageSize = Number(database.prepare("PRAGMA page_size").get().page_size);
   const pageCount = Number(database.prepare("PRAGMA page_count").get().page_count);
@@ -675,6 +682,57 @@ function buildWorkspaceApi(database, directory, {
     FROM supplemental_source_checkpoints c
     JOIN supplemental_source_plan p USING(source_key)
     WHERE c.source_key = ?
+  `);
+  const selectNextCheckpoint = database.prepare(`
+    SELECT c.source_key, c.phase, c.byte_offset, c.line_ordinal, c.checkpoint_seq,
+           c.parser_version, c.state_json, c.last_batch_sha256,
+           p.source_path, p.prefix_bytes, p.parent_source_key, p.is_fork, p.parent_missing
+    FROM source_checkpoints c JOIN source_plan p USING(source_key)
+    LEFT JOIN source_checkpoints parent ON parent.source_key = p.parent_source_key
+    WHERE p.scan_status = 'pending' AND c.phase != 'complete'
+      AND (p.parent_source_key IS NULL OR parent.phase = 'complete')
+    ORDER BY p.ordinal LIMIT 1
+  `);
+  const selectNextSupplementalCheckpoint = database.prepare(`
+    SELECT c.source_key, c.status, c.cursor_json, c.checkpoint_seq, c.last_batch_sha256,
+           c.parser_version AS checkpoint_parser_version,
+           p.ordinal, p.kind, p.binding_kind, p.device, p.inode, p.birthtime_ms,
+           p.prefix_bytes, p.prefix_sha256, p.inventory_entries, p.inventory_bytes,
+           p.inventory_sha256, p.parser_version
+    FROM supplemental_source_checkpoints c
+    JOIN supplemental_source_plan p USING(source_key)
+    WHERE p.scan_status = 'pending' AND c.status = 'pending'
+    ORDER BY p.ordinal LIMIT 1
+  `);
+  const selectSeenOccurrence = database.prepare(`
+    SELECT 1 FROM seen_occurrences WHERE kind = ? AND occurrence_key = ? LIMIT 1
+  `);
+  const selectInheritedSnapshot = database.prepare(`
+    WITH RECURSIVE ancestors(source_key) AS (
+      SELECT parent_source_key FROM source_plan
+      WHERE source_key = ? AND parent_source_key IS NOT NULL
+      UNION ALL
+      SELECT p.parent_source_key FROM source_plan p JOIN ancestors a ON p.source_key = a.source_key
+      WHERE p.parent_source_key IS NOT NULL
+    )
+    SELECT 1 FROM source_snapshots s JOIN ancestors a USING(source_key)
+    WHERE s.kind = ? AND s.snapshot_key = ? LIMIT 1
+  `);
+  const selectLocalSnapshot = database.prepare(`
+    SELECT 1 FROM source_snapshots WHERE source_key = ? AND kind = ? AND snapshot_key = ? LIMIT 1
+  `);
+  const selectSourceTierAt = database.prepare(`
+    SELECT tier_index, event_time_ms, line_ordinal, tier_state_json
+    FROM source_tier_events
+    WHERE source_key = ? AND event_time_ms <= ?
+    ORDER BY event_time_ms DESC, line_ordinal DESC LIMIT 1
+  `);
+  const selectSourceTierEvents = database.prepare(`
+    SELECT tier_index, event_time_ms, line_ordinal, tier_state_json
+    FROM source_tier_events WHERE source_key = ? ORDER BY tier_index
+  `);
+  const selectSourceOpenTaskKeys = database.prepare(`
+    SELECT task_key FROM source_open_tasks WHERE source_key = ? ORDER BY task_key LIMIT ?
   `);
 
   function insertSafeRecordEnvelope(envelope) {
@@ -772,7 +830,7 @@ function buildWorkspaceApi(database, directory, {
   }
 
   async function assertDiskBudget() {
-    const bytes = await workspaceBytes(directory);
+    const bytes = workspaceBytes(directory);
     if (!Number.isSafeInteger(maximumWorkspaceBytes) || maximumWorkspaceBytes < 1 || bytes > maximumWorkspaceBytes) fail("disk");
     return bytes;
   }
@@ -878,30 +936,11 @@ function buildWorkspaceApi(database, directory, {
       return supplementalCheckpointFromRow(row);
     },
     loadNextSourceCheckpoint() {
-      const row = database.prepare(`
-        SELECT c.source_key, c.phase, c.byte_offset, c.line_ordinal, c.checkpoint_seq,
-               c.parser_version, c.state_json, c.last_batch_sha256,
-               p.source_path, p.prefix_bytes, p.parent_source_key, p.is_fork, p.parent_missing
-        FROM source_checkpoints c JOIN source_plan p USING(source_key)
-        LEFT JOIN source_checkpoints parent ON parent.source_key = p.parent_source_key
-        WHERE p.scan_status = 'pending' AND c.phase != 'complete'
-          AND (p.parent_source_key IS NULL OR parent.phase = 'complete')
-        ORDER BY p.ordinal LIMIT 1
-      `).get();
+      const row = selectNextCheckpoint.get();
       return row ? checkpointFromRow(row) : null;
     },
     loadNextSupplementalSourceCheckpoint() {
-      const row = database.prepare(`
-        SELECT c.source_key, c.status, c.cursor_json, c.checkpoint_seq, c.last_batch_sha256,
-               c.parser_version AS checkpoint_parser_version,
-               p.ordinal, p.kind, p.binding_kind, p.device, p.inode, p.birthtime_ms,
-               p.prefix_bytes, p.prefix_sha256, p.inventory_entries, p.inventory_bytes,
-               p.inventory_sha256, p.parser_version
-        FROM supplemental_source_checkpoints c
-        JOIN supplemental_source_plan p USING(source_key)
-        WHERE p.scan_status = 'pending' AND c.status = 'pending'
-        ORDER BY p.ordinal LIMIT 1
-      `).get();
+      const row = selectNextSupplementalCheckpoint.get();
       return row ? supplementalCheckpointFromRow(row) : null;
     },
     hasPendingSupplementalSources() {
@@ -913,38 +952,19 @@ function buildWorkspaceApi(database, directory, {
     },
     hasSeenOccurrence(kind, occurrenceKey) {
       if (!OCCURRENCE_KINDS.has(kind) || !validPrivateKey(occurrenceKey)) fail("schema");
-      return Boolean(database.prepare(`
-        SELECT 1 FROM seen_occurrences WHERE kind = ? AND occurrence_key = ? LIMIT 1
-      `).get(kind, occurrenceKey));
+      return Boolean(selectSeenOccurrence.get(kind, occurrenceKey));
     },
     hasInheritedSnapshot(sourceKey, kind, snapshotKey) {
       if (!validSha256(sourceKey) || !SNAPSHOT_KINDS.has(kind) || !validPrivateKey(snapshotKey)) fail("schema");
-      return Boolean(database.prepare(`
-        WITH RECURSIVE ancestors(source_key) AS (
-          SELECT parent_source_key FROM source_plan
-          WHERE source_key = ? AND parent_source_key IS NOT NULL
-          UNION ALL
-          SELECT p.parent_source_key FROM source_plan p JOIN ancestors a ON p.source_key = a.source_key
-          WHERE p.parent_source_key IS NOT NULL
-        )
-        SELECT 1 FROM source_snapshots s JOIN ancestors a USING(source_key)
-        WHERE s.kind = ? AND s.snapshot_key = ? LIMIT 1
-      `).get(sourceKey, kind, snapshotKey));
+      return Boolean(selectInheritedSnapshot.get(sourceKey, kind, snapshotKey));
     },
     hasLocalSnapshot(sourceKey, kind, snapshotKey) {
       if (!validSha256(sourceKey) || !SNAPSHOT_KINDS.has(kind) || !validPrivateKey(snapshotKey)) fail("schema");
-      return Boolean(database.prepare(`
-        SELECT 1 FROM source_snapshots WHERE source_key = ? AND kind = ? AND snapshot_key = ? LIMIT 1
-      `).get(sourceKey, kind, snapshotKey));
+      return Boolean(selectLocalSnapshot.get(sourceKey, kind, snapshotKey));
     },
     sourceTierAt(sourceKey, timestampMs) {
       if (!validSha256(sourceKey) || !Number.isSafeInteger(timestampMs)) fail("schema");
-      const row = database.prepare(`
-        SELECT tier_index, event_time_ms, line_ordinal, tier_state_json
-        FROM source_tier_events
-        WHERE source_key = ? AND event_time_ms <= ?
-        ORDER BY event_time_ms DESC, line_ordinal DESC LIMIT 1
-      `).get(sourceKey, timestampMs);
+      const row = selectSourceTierAt.get(sourceKey, timestampMs);
       return row ? {
         tierIndex: Number(row.tier_index),
         eventTimeMs: Number(row.event_time_ms),
@@ -954,10 +974,7 @@ function buildWorkspaceApi(database, directory, {
     },
     sourceTierEvents(sourceKey) {
       if (!validSha256(sourceKey)) fail("schema");
-      return [...database.prepare(`
-        SELECT tier_index, event_time_ms, line_ordinal, tier_state_json
-        FROM source_tier_events WHERE source_key = ? ORDER BY tier_index
-      `).iterate(sourceKey)].map((row) => ({
+      return [...selectSourceTierEvents.iterate(sourceKey)].map((row) => ({
         tierIndex: Number(row.tier_index),
         eventTimeMs: Number(row.event_time_ms),
         lineOrdinal: Number(row.line_ordinal),
@@ -966,9 +983,7 @@ function buildWorkspaceApi(database, directory, {
     },
     sourceOpenTaskKeys(sourceKey) {
       if (!validSha256(sourceKey)) fail("schema");
-      const keys = [...database.prepare(`
-        SELECT task_key FROM source_open_tasks WHERE source_key = ? ORDER BY task_key LIMIT ?
-      `).iterate(sourceKey, MAX_CHECKPOINT_OPEN_TASKS + 1)].map((row) => row.task_key);
+      const keys = [...selectSourceOpenTaskKeys.iterate(sourceKey, MAX_CHECKPOINT_OPEN_TASKS + 1)].map((row) => row.task_key);
       if (keys.length > MAX_CHECKPOINT_OPEN_TASKS) fail("schema");
       return keys;
     },
@@ -986,6 +1001,7 @@ function buildWorkspaceApi(database, directory, {
           update.run(source.path, source.sourceKey);
         }
       });
+      bindCompressedSources(sourcePlan);
     },
     resourceUsage() {
       const row = database.prepare("SELECT * FROM resource_usage WHERE singleton = 1").get();
@@ -1073,7 +1089,7 @@ function buildWorkspaceApi(database, directory, {
     },
     async insertRecordBatch(envelopes) {
       if (!Array.isArray(envelopes) || envelopes.length > DEFAULT_EXPORT_WORKSPACE_BATCH_RECORDS) fail("schema");
-      const bytesBeforeCommit = await workspaceBytes(directory);
+      const bytesBeforeCommit = workspaceBytes(directory);
       const batchBytes = Buffer.byteLength(stableJson(envelopes), "utf8");
       const reservedWorkspaceBytes = bytesBeforeCommit + (8 * batchBytes) + (1024 * 1024);
       if (!Number.isSafeInteger(reservedWorkspaceBytes) || reservedWorkspaceBytes > maximumWorkspaceBytes) fail("disk");
@@ -1149,8 +1165,9 @@ function buildWorkspaceApi(database, directory, {
       const before = selectCheckpoint.get(batch.sourceKey);
       if (!before) fail("schema");
       const boundaryOffset = completedPhaseCursor?.byteOffset ?? batch.next.byteOffset;
-      await assertCompleteLineBoundary(before.source_path, boundaryOffset, Number(before.prefix_bytes));
-      const bytesBeforeCommit = await workspaceBytes(directory);
+      await assertCompleteLineBoundary(before.source_path, boundaryOffset, Number(before.prefix_bytes),
+        compressedSources.get(batch.sourceKey));
+      const bytesBeforeCommit = workspaceBytes(directory);
       const batchBytes = Buffer.byteLength(stableJson(batch), "utf8");
       const reservedWorkspaceBytes = bytesBeforeCommit + (8 * batchBytes) + (1024 * 1024);
       if (!Number.isSafeInteger(reservedWorkspaceBytes) || reservedWorkspaceBytes > maximumWorkspaceBytes) fail("disk");
@@ -1316,7 +1333,7 @@ function buildWorkspaceApi(database, directory, {
       const resourceDeltas = normalizeResourceDeltas(batch.resourceDeltas);
       const before = selectSupplementalCheckpoint.get(batch.sourceKey);
       if (!before) fail("schema");
-      const bytesBeforeCommit = await workspaceBytes(directory);
+      const bytesBeforeCommit = workspaceBytes(directory);
       const batchBytes = Buffer.byteLength(stableJson(batch), "utf8");
       const reservedWorkspaceBytes = bytesBeforeCommit + (8 * batchBytes) + (1024 * 1024);
       if (!Number.isSafeInteger(reservedWorkspaceBytes) || reservedWorkspaceBytes > maximumWorkspaceBytes) fail("disk");
@@ -1721,6 +1738,7 @@ async function createExportWorkspace({
     });
     await chmod(databaseFile, 0o600);
     const api = buildWorkspaceApi(database, workspaceDirectory, {
+      sourcePlan,
       maximumWorkspaceBytes: descriptorWorkspaceCeiling(descriptor, maximumWorkspaceBytes),
     });
     await api.status();

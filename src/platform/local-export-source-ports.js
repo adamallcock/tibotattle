@@ -295,7 +295,7 @@ export function createLocalExportSourcePorts(configuration = {}) {
     revalidateClaudeStatusLedgerDirectoriesForExport,
     resolvePath: resolve,
     resolveRealpath: realpath,
-    rss: () => process.memoryUsage().rss,
+    rss: () => process.memoryUsage.rss(),
     DEFAULT_CLAUDE_STATUS_MAX_LEDGER_BYTES,
     DEFAULT_CLAUDE_STATUS_MAX_RECORDS,
     MAX_CLAUDE_STATUS_RECORD_BYTES,

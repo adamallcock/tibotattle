@@ -137,6 +137,18 @@ test("decompression rejects an additional empty member even when decoded bytes a
   );
 });
 
+test("gzip readback verifies an unsigned CRC even when the payload and length are intact", () => {
+  const data = Buffer.from("123456789");
+  const artifact = compressExportBytes(data, LIMITS);
+  assert.equal(artifact.readUInt32LE(artifact.length - 8), 0xcbf43926);
+  assert.deepEqual(decompressExportBytes(artifact, LIMITS), data);
+  artifact[artifact.length - 8] ^= 1;
+  assert.throws(
+    () => decompressExportBytes(artifact, LIMITS),
+    (error) => error.code === "export_compression_gzip",
+  );
+});
+
 test("corrupt and truncated gzip artifacts fail with content-free codes", () => {
   const artifact = compressExportBytes(Buffer.from("private source content"), LIMITS);
   const corrupt = Buffer.from(artifact);

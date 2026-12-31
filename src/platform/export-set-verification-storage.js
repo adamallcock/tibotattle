@@ -492,7 +492,7 @@ export function createExportSetVerificationStorageContext(contextOptions = {}) {
       return createHash("sha256").update(value).digest("hex");
     },
     clock: () => Date.now(),
-    rss: () => process.memoryUsage().rss,
+    rss: () => process.memoryUsage.rss(),
     defaultTemporaryRoot: temporaryRoot,
   });
 }
