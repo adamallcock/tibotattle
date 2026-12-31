@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, stat, writeFile, rm } from "node:fs/promises";
+import { mkdir, readFile, mkdtemp, stat, writeFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,26 @@ test("recursive committed and installed inventories exclude every retired depend
   assert.ok(result.installedPackages > 0);
   assert.deepEqual(result.removedPackages, ["got", "cacheable-request", "http-cache-semantics", "global-agent", "roarr", "sprintf-js"]);
   await checkLocal();
+});
+
+test("the ASAR crawler archives hidden and nested files in stable order", async (context) => {
+  const asar = appBuilderRequire("@electron/asar");
+  const root = await mkdtemp(join(tmpdir(), "tibotattle-asar-crawl-"));
+  const src = join(root, "app");
+  const archive = join(root, "app.asar");
+  context.after(async () => {
+    asar.uncache(archive);
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(join(src, "nested"), { recursive: true });
+  await writeFile(join(src, "z.txt"), "last");
+  await writeFile(join(src, "nested", "a[1].txt"), "inner");
+  await writeFile(join(src, ".notice"), "first");
+  await asar.createPackage(src, archive);
+  assert.deepEqual(asar.listPackage(archive).map((name) => name.replaceAll("\\", "/")), [
+    "/.notice", "/nested", "/nested/a[1].txt", "/z.txt",
+  ]);
+  assert.equal(asar.extractFile(archive, join("nested", "a[1].txt")).toString(), "inner");
 });
 
 test("Squirrel's tracked temporary directories clean up literal paths", async (context) => {

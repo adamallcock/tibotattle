@@ -93,6 +93,25 @@ uses the same scoped glob override and resolves
 within the existing connector and Google API client ranges. Recheck both
 with clean npm installs when changing these versions.
 
+## December 31 dependency refresh
+
+The ASAR crawler and the two Google Cloud package locks use glob **15.0.20**
+with minimatch **11.0.31**. Keep the existing ASAR adapter and its sorted
+output when testing the new major version. The update covers the upstream
+[child matching](https://github.com/advisories/GHSA-ph72-6qx5-m2gq) and
+[ignore handling](https://github.com/advisories/GHSA-w4g8-mp59-hhc3) fixes.
+
+The root lock selects [js-yaml **4.3.3**](https://github.com/advisories/GHSA-2xrw-5p2q-h55j).
+The packaged Electron updater includes this library. Verify the installed
+files against the registry archive and update the reviewed runtime digest
+together with the lock.
+
+The separate Worker development lock uses ws **8.23.4** for
+[frame parsing](https://github.com/advisories/GHSA-25qv-j4h4-x525),
+[decompression](https://github.com/advisories/GHSA-8862-65x6-997w),
+[buffer retention](https://github.com/advisories/GHSA-rx28-c24h-x234)
+and [frame parser exceptions](https://github.com/advisories/GHSA-w7p6-25gg-jppr).
+
 ## Permanent validation boundary
 
 `scripts/check-build-download-dependencies.mjs` checks the exact scoped pins,
