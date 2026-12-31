@@ -953,7 +953,9 @@ test("the reviewed workspace subpath ledger is exact and matches the live packag
         if (key === ".") continue;
         const target = typeof value === "string" ? value : value?.import ?? value?.default;
         assert.equal(typeof target, "string", `${container}/${entry.name} ${key} has a single target`);
-        declared.push(`${container}/${entry.name} ${key} ${join(container, entry.name, target.replace(/^\.\//u, ""))}`);
+        // Package exports and the ledger both use slash-separated module paths on every OS.
+        assert.ok(target.startsWith("./"), `${container}/${entry.name} ${key} is package-relative`);
+        declared.push(`${container}/${entry.name} ${key} ${container}/${entry.name}/${target.slice(2)}`);
       }
     }
   }
