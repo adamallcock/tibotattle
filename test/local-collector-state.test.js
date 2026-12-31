@@ -4,8 +4,11 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import fsPromises, {
+  lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -822,6 +825,137 @@ test("SQLite collector lock rejects a second live owner and releases cleanly", a
       processExists: () => true,
     });
     await releaseAgain();
+  } finally {
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
+function observeLease(t, lease, onRead) {
+  const originalOpen = fsPromises.open;
+  t.mock.method(fsPromises, "open", async function (path, flags, ...args) {
+    const open = () => originalOpen.call(this, path, flags, ...args);
+    if (path === lease && (flags & (constants.O_WRONLY | constants.O_CREAT)) === 0) {
+      return onRead(open);
+    }
+    return open();
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
+for (const phase of ["empty", "released before open", "released after open"]) {
+  test(`migration imports once when a competing lease is ${phase}`, async (t) => {
+    const value = await fixture();
+    const lease = `${value.stateFile}.migration.lock`;
+    const collector = join(value.stateDirectory, "collector-events.jsonl");
+    let reads = 0;
+    try {
+      await writeFile(collector, `${JSON.stringify(record("one"))}\n`, { mode: 0o600 });
+      const owner = { pid: process.pid, startedAt: "2026-08-03T00:00:00.000Z" };
+      await writeFile(lease, phase === "empty" ? "" : JSON.stringify(owner), { mode: 0o600 });
+      observeLease(t, lease, async (open) => {
+        reads += 1;
+        // Leave the empty lease in place for the first read. Only its owner
+        // releases it, simulated here once the waiter has tried again.
+        if (phase === "empty" && reads === 2) {
+          assert.equal(await readFile(lease, "utf8"), "");
+          await fsPromises.unlink(lease);
+        } else if (phase === "released before open") {
+          await fsPromises.unlink(lease);
+        }
+        const handle = await open();
+        if (phase === "released after open") {
+          try {
+            await fsPromises.unlink(lease);
+          } catch (error) {
+            await handle.close();
+            throw error;
+          }
+        }
+        return handle;
+      });
+      assert.equal((await prepareLocalCollectorState({ stateFile: value.stateFile })).status, "complete");
+      assert.equal(reads, phase === "empty" ? 2 : 1);
+      assert.deepEqual((await readLocalCollectorState({ stateFile: value.stateFile })).records, [record("one")]);
+      await assert.rejects(readFile(collector), { code: "ENOENT" });
+    } finally {
+      await rm(value.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("an abandoned empty migration lease times out without reclaiming it", async (t) => {
+  const value = await fixture();
+  const lease = `${value.stateFile}.migration.lock`;
+  const collector = join(value.stateDirectory, "collector-events.jsonl");
+  const source = `${JSON.stringify(record("one"))}\n`;
+  let now = Date.now();
+  let reads = 0;
+  t.mock.method(Date, "now", () => now);
+  try {
+    await writeFile(collector, source, { mode: 0o600 });
+    await writeFile(lease, "", { mode: 0o600 });
+    observeLease(t, lease, async (open) => {
+      reads += 1;
+      assert.ok(reads <= 2);
+      if (reads === 2) now += 31_000;
+      return open();
+    });
+    await assert.rejects(
+      () => prepareLocalCollectorState({ stateFile: value.stateFile }),
+      { code: "local_collector_state_migration_lease_invalid" },
+    );
+    assert.equal(reads, 2);
+    assert.equal(await readFile(lease, "utf8"), "");
+    assert.equal(await readFile(collector, "utf8"), source);
+  } finally {
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
+test("migration rejects a malformed nonempty lease without retiring legacy evidence", async () => {
+  const value = await fixture();
+  const lease = `${value.stateFile}.migration.lock`;
+  const collector = join(value.stateDirectory, "collector-events.jsonl");
+  const source = `${JSON.stringify(record("one"))}\n`;
+  try {
+    await writeFile(collector, source, { mode: 0o600 });
+    await writeFile(lease, "{invalid", { mode: 0o600 });
+    await assert.rejects(
+      () => prepareLocalCollectorState({ stateFile: value.stateFile }),
+      { code: "local_collector_state_migration_lease_invalid" },
+    );
+    assert.equal(await readFile(lease, "utf8"), "{invalid");
+    assert.equal(await readFile(collector, "utf8"), source);
+  } finally {
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
+test("migration rejects a symlink lease without touching its target or legacy evidence", {
+  skip: process.platform === "win32",
+}, async () => {
+  const value = await fixture();
+  const lease = `${value.stateFile}.migration.lock`;
+  const target = join(value.root, "lease-target");
+  const collector = join(value.stateDirectory, "collector-events.jsonl");
+  const source = `${JSON.stringify(record("one"))}\n`;
+  const contents = JSON.stringify({ pid: process.pid, startedAt: "2026-08-03T00:00:00.000Z" });
+  try {
+    await writeFile(collector, source, { mode: 0o600 });
+    await writeFile(target, contents, { mode: 0o600 });
+    await symlink(target, lease);
+    await assert.rejects(
+      () => prepareLocalCollectorState({ stateFile: value.stateFile }),
+      { code: "local_collector_state_migration_lease_unavailable" },
+    );
+    assert.equal((await lstat(lease)).isSymbolicLink(), true);
+    assert.equal(await readlink(lease), target);
+    assert.equal(await readFile(target, "utf8"), contents);
+    assert.equal(await readFile(collector, "utf8"), source);
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }
