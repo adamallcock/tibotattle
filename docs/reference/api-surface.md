@@ -108,9 +108,19 @@ predecessor discovery and planning, day registration, and activation. A fully
 staged sync can still require six calls including the initial capability check.
 An explicit HTTP 429 with `ATTEMPT_LIMIT_REACHED` and a positive `Retry-After`
 can defer one identical request on these routes. The desktop allows up to two
-waits of at most 60 seconds each within a 270-second default pass. Explicit
-deadlines, cancellation, authorization and predecessor expiry still apply.
+waits of at most 60 seconds each within a 270-second default pass. The
+accountless scheduler starts this budget before it checks the sharing
+preference. Device authorization and local index preparation use the same
+budget. The remaining time limits v1.2 sync, leaving 30 seconds before the
+five-minute watchdog. A shorter caller limit still applies. Cancellation,
+authorization and predecessor expiry are checked independently.
 The default activation timeout is 105 seconds. Ordinary requests use 15 seconds.
+
+When a pass yields during local revalidation, the next pass can resume after
+one minute. It must recheck the saved manifest digests from the beginning
+when the publication, range or predecessor changes. A pass that exhausts
+its budget during setup cannot start the sync protocol. It follows normal
+retry backoff. Neither outcome acknowledges any new evidence.
 
 A saved new manifest allows the next pass to continue after the server's
 minimum delay. Repeated refusals without progress back off. Saving a manifest

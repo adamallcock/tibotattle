@@ -41,6 +41,7 @@ const MAX_LEGACY_ACCOUNTING_BYTES = 64 * 1024 * 1024;
 const MAX_LEGACY_LOCK_BYTES = 16 * 1024;
 const MAX_MIGRATION_LEASE_BYTES = 16 * 1024;
 const MIGRATION_LEASE_WAIT_MS = 30_000;
+const MIGRATION_LEASE_WRITING = Symbol("migration lease being written");
 const MIGRATION_LEASE_RETRY_INITIAL_MS = 25;
 const MIGRATION_LEASE_RETRY_MAX_MS = 250;
 const MAX_EVENT_KEY_LENGTH = 512;
@@ -360,6 +361,7 @@ async function readMigrationLease(path) {
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
     );
     const opened = await handle.stat({ bigint: true });
+    if (opened.nlink === 0n && sameFileIdentity(initial, opened)) return null;
     if (!ownerOnlyRegularFile(opened)
         || metadataSizeExceeds(opened.size, MAX_MIGRATION_LEASE_BYTES)
         || !sameFileIdentity(initial, opened)) {
@@ -369,6 +371,9 @@ async function readMigrationLease(path) {
     if (size === null) {
       throw fixedError("local_collector_state_migration_lease_unavailable");
     }
+    // O_EXCL reserves the private name before the owner writes its PID.
+    // Wait for that writer without trusting or reclaiming an empty lease.
+    if (size === 0) return MIGRATION_LEASE_WRITING;
     const buffer = Buffer.alloc(size + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     const completed = await handle.stat({ bigint: true });
@@ -391,6 +396,7 @@ async function readMigrationLease(path) {
     }
     return { value, metadata: completed };
   } catch (error) {
+    if (!handle && error?.code === "ENOENT") return null;
     if (error?.code?.startsWith("local_collector_state_")) throw error;
     throw fixedError("local_collector_state_migration_lease_unavailable");
   } finally {
@@ -466,13 +472,15 @@ async function acquireLocalCollectorMigrationLease({
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       const existing = await readMigrationLease(path);
-      if (existing === null) continue;
-      if (!processExists(existing.value.pid)) {
+      if (existing !== null && existing !== MIGRATION_LEASE_WRITING
+          && !processExists(existing.value.pid)) {
         await unlinkMigrationLeaseIfUnchanged(path, existing.metadata);
         continue;
       }
       if (Date.now() - startedAt >= MIGRATION_LEASE_WAIT_MS) {
-        throw fixedError("local_collector_state_migration_busy");
+        throw fixedError(existing === MIGRATION_LEASE_WRITING
+          ? "local_collector_state_migration_lease_invalid"
+          : "local_collector_state_migration_busy");
       }
       await delay(retryMs);
       retryMs = Math.min(MIGRATION_LEASE_RETRY_MAX_MS, retryMs * 2);

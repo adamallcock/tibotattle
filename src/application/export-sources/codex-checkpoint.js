@@ -54,6 +54,11 @@ const RELEVANT_NEEDLES = Object.freeze([
   '"type":"code_interpreter_call"', '"type":"shell_call"', '"type":"computer_call"',
   '"type":"mcp_call"', '"type":"apply_patch_call"', '"type":"local_shell_call"',
 ]);
+// Search each bounded line once. Escape the same literals used by the
+// oversized-line reader so this fast path keeps exact substring semantics.
+const RELEVANT_RECORD_PATTERN = new RegExp(RELEVANT_NEEDLES
+  .map((needle) => needle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+  .join("|"));
 const ACCOUNTING_NEEDLES = Object.freeze([
   '"type":"session_meta"',
   '"type":"turn_context"',
@@ -134,7 +139,7 @@ function cloneState(state) {
 }
 
 function relevantRecordLine(line) {
-  return RELEVANT_NEEDLES.some((needle) => line.includes(needle));
+  return RELEVANT_RECORD_PATTERN.test(line);
 }
 
 function tierSemantics(tierEvent) {

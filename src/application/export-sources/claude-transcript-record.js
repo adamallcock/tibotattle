@@ -89,6 +89,9 @@ function parseJsonString(text, start, end) {
 export function parseClaudeTranscriptRecord(text) {
   if (typeof text !== "string") invalid();
   let offset = 0;
+  // Search ordinary string runs in the engine while still validating each
+  // escape and rejecting unescaped control characters below.
+  const stringSpecial = /["\\\x00-\x1f]/g;
 
   function skipWhitespace() {
     while (offset < text.length && whitespace(text.charCodeAt(offset))) offset += 1;
@@ -99,16 +102,16 @@ export function parseClaudeTranscriptRecord(text) {
     const start = offset;
     offset += 1;
     while (offset < text.length) {
+      stringSpecial.lastIndex = offset;
+      const match = stringSpecial.exec(text);
+      if (match === null) invalid();
+      offset = match.index;
       const code = text.charCodeAt(offset);
       if (code === 0x22) {
         offset += 1;
         return { start, end: offset };
       }
       if (code < 0x20) invalid();
-      if (code !== 0x5c) {
-        offset += 1;
-        continue;
-      }
       offset += 1;
       if (offset >= text.length) invalid();
       const escape = text.charCodeAt(offset);

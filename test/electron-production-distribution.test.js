@@ -371,6 +371,26 @@ test("036 advances both production Mac bundles with independent provenance", () 
   }
 });
 
+test("037 advances both production Mac bundles with independent provenance", () => {
+  assert.equal(resolveSignedMacOSBundleVersion("0.1.36", "stable"), "1044");
+  assert.equal(compareAppleMacOSBundleVersions("1044", "1045"), -1);
+  for (const target of ["darwin-arm64", "darwin-x64"]) {
+    const input = { target, version: "0.1.37", buildNumber: "2026123001" };
+    assert.equal(POLICY.productionElectronBuildVersionForTarget(input), "1045");
+    assert.deepEqual(POLICY.assertProductionElectronMacOSBundleMetadata({
+      ...input, bundleVersion: "1045", bundleShortVersion: "0.1.37",
+    }), { bundleVersion: "1045", bundleShortVersion: "0.1.37" });
+    for (const bundleVersion of [undefined, "1042", "1043", "1044", "1045.0", input.buildNumber]) {
+      assert.throws(() => POLICY.assertProductionElectronMacOSBundleMetadata({
+        ...input, bundleVersion, bundleShortVersion: "0.1.37",
+      }), /reviewed production allocation/u);
+    }
+    assert.throws(() => POLICY.assertProductionElectronMacOSBundleMetadata({
+      ...input, bundleVersion: "1045", bundleShortVersion: "0.1.36",
+    }), /reviewed production allocation/u);
+  }
+});
+
 test("historical Electron receipts keep their frozen bundle ordering without allocating future stable releases", () => {
   for (const version of ["0.1.19", "0.1.20", REHEARSAL_CURRENT_VERSION]) {
     assert.equal(POLICY.productionElectronBuildVersionForTarget({

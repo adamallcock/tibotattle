@@ -263,6 +263,61 @@ nativeTest("compressed reads enforce expansion, physical bytes, line limits, abo
   await assert.rejects(consume(value.path(B)), safeCode("codex_rollout_content_invalid"));
 });
 
+nativeTest("export inspections recheck every encoded byte and never reuse caller-supplied metadata", async (t) => {
+  const value = await fixture(t);
+  const path = value.path(A);
+  const original = "a".repeat(1_000_000) + "\n";
+  const changed = "b".repeat(1_000_000) + "\n";
+  await compressed(path, original);
+  const handle = await open(path, "r");
+  t.after(() => handle.close());
+  const source = compressedRolloutHandle(handle);
+  const originalStat = await handle.stat();
+  const exportSource = {};
+  const options = { exportSource };
+  const inspect = () => inspectCompressedRollout(source, options);
+  const first = await inspect();
+  assert.deepEqual(first, { size: original.length, lastByte: 10,
+    sha256: createHash("sha256").update(original).digest("hex") });
+  first.sha256 = "0".repeat(64);
+  const bytes = [];
+  const observed = await inspectCompressedRollout({ ...source, async read(...args) {
+    const read = await source.read(...args);
+    bytes.push([args[3], read.bytesRead]);
+    return read;
+  } }, options);
+  assert.deepEqual(bytes, [[0, originalStat.size]]);
+  assert.equal(observed.sha256, createHash("sha256").update(original).digest("hex"));
+  assert.deepEqual((await inspectCompressedRollout(source)).prefix, Buffer.from(original));
+  await assert.rejects(inspectCompressedRollout(source, {
+    ...options, limits: { ...COMPRESSED_ROLLOUT_LIMITS, maximumDecompressedBytes: 1 },
+  }), safeCode("export_resource_source_bytes"));
+  await assert.rejects(inspectCompressedRollout(source, {
+    ...options, signal: AbortSignal.abort(),
+  }), { name: "AbortError" });
+  let checks = 0;
+  await assert.rejects(inspectCompressedRollout(source, { ...options, resourceGuard: {
+    checkRuntime() {
+      if (++checks === 2) throw Object.assign(new Error("deadline"), { code: "export_resource_elapsed_time" });
+    },
+  } }), safeCode("export_resource_elapsed_time"));
+  await compressed(path, changed);
+  assert.equal((await handle.stat()).size, originalStat.size);
+  // Even a descriptor presenting the old physical metadata must expose new bytes.
+  const replacement = await inspectCompressedRollout({ ...source, stat: async () => originalStat }, options);
+  assert.equal(replacement.sha256, createHash("sha256").update(changed).digest("hex"));
+  const frame = await readFile(path);
+  await writeFile(path, frame.subarray(0, -1));
+  await assert.rejects(inspect(), safeCode("codex_rollout_content_invalid"));
+  await writeFile(path, frame);
+  let attempts = 0;
+  await assert.rejects(inspectCompressedRollout({ ...source, async stat() {
+    const current = await handle.stat();
+    if (++attempts === 2) current.ctimeMs += 100;
+    return current;
+  } }, options), safeCode("codex_rollout_source_changed"));
+});
+
 nativeTest("compressed immutable snapshots reject changes and checkpoint plans retain logical prefix identity", async (t) => {
   const value = await fixture(t);
   const text = jsonl([meta(A), context(), tokens(100)]);
@@ -280,6 +335,31 @@ nativeTest("compressed immutable snapshots reject changes and checkpoint plans r
     await compressed(value.path(A), jsonl([meta(A), context(), tokens(123)]));
   }), safeCode("codex_rollout_source_changed"));
   await assert.rejects(verifyCodexExportSourcePlan(plan), safeCode("export_source_source_changed"));
+});
+
+nativeTest("buffered Zstd reads include later frames even when the first ends on a valid newline", async (t) => {
+  const value = await fixture(t);
+  const path = value.path(A);
+  const first = jsonl([meta(A)]) + ('{"type":"other","text":"' + "x".repeat(80) + '"}\n').repeat(8_192);
+  const last = jsonl([context(), tokens(200)]);
+  const encode = (text) => zlib.zstdCompressSync(Buffer.from(text),
+    { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+  const frame = encode(first);
+  const tail = encode(last);
+  const skip = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+  await writeFile(path, Buffer.concat([frame, skip, tail]));
+  const expected = Buffer.from(first + last);
+  for (const highWaterMark of [undefined, frame.length, frame.length - 1, 7]) {
+    const bytes = await consume(path, { highWaterMark });
+    assert.equal(bytes.length, expected.length);
+    assert.ok(bytes.equals(expected));
+  }
+  const plan = await createCodexExportSourcePlan({ codexHome: value.root, startAt: START, endAt: END });
+  assert.equal(plan.sources[0].prefixBytes, expected.length);
+  const badTail = Buffer.from(tail);
+  badTail[badTail.length - 1] ^= 1;
+  await writeFile(path, Buffer.concat([frame, badTail]));
+  await assert.rejects(consume(path), safeCode("codex_rollout_content_invalid"));
 });
 
 nativeTest("frame validation rejects every truncated prefix and checks concatenated, raw, RLE, and checksummed frames", async (t) => {

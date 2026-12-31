@@ -23,6 +23,14 @@ import {
 
 const MAXIMUM_MANIFEST_RECEIPT_BYTES = 1024 * 1024;
 const UTF8_ENCODER = new TextEncoder();
+const TYPED_ARRAY_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "byteLength",
+).get;
+const TYPED_ARRAY_KIND = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+).get;
 const FAMILY = Object.freeze([
   ["usageEvents", "eventTime", "eventId"],
   ["quotaSnapshots", "observedTime", "snapshotId"],
@@ -364,18 +372,21 @@ function manifestSharedContract(manifest) {
   };
 }
 
-function firstRecordFitsPriorChunk(manifest, bundle, firstRow) {
-  bundle.records[firstRow.family].push(firstRow.record);
-  bundle.recordCounts[firstRow.family] += 1;
-  let candidateBytes;
-  try {
-    candidateBytes = utf8Bytes(stableJson(bundle));
-  } finally {
-    bundle.records[firstRow.family].pop();
-    bundle.recordCounts[firstRow.family] -= 1;
-  }
-  return candidateBytes.byteLength
-    <= manifest.chunking.maximumCanonicalBundleBytes;
+function firstRecordFitsPriorChunk(manifest, prior, { family, record }) {
+  // Only this array and its count grow. Use the real nesting depth so the
+  // serializer measures indentation, escaping and UTF-8 exactly. One placeholder
+  // preserves the comma for a nonempty array, even across a count digit change.
+  const count = prior.recordCounts[family];
+  const records = count === 0 ? [] : [null];
+  const sample = {
+    records: { [family]: records },
+    recordCounts: { [family]: count },
+  };
+  const before = utf8Bytes(stableJson(sample)).byteLength;
+  records.push(record);
+  sample.recordCounts[family] += 1;
+  const growth = utf8Bytes(stableJson(sample)).byteLength - before;
+  return prior.bytes + growth <= manifest.chunking.maximumCanonicalBundleBytes;
 }
 
 function assertManifestReceipt(receipt, manifestBytes, manifestVersion, hash) {
@@ -420,6 +431,19 @@ function snapshotCanonicalArtifact(value, code) {
   }
 }
 
+function verifiedByteLength(value, key) {
+  // Only the size crosses this boundary. Read the typed-array slots once
+  // without retaining the payload or trusting an overridden byteLength.
+  const bytes = requireByteSequence(
+    requireDataProperty(value, key, "chunk_metadata"),
+    "chunk_metadata",
+  );
+  if (Reflect.apply(TYPED_ARRAY_KIND, bytes, []) !== "Uint8Array") fail("chunk_metadata");
+  const length = Reflect.apply(TYPED_ARRAY_BYTE_LENGTH, bytes, []);
+  if (!Number.isSafeInteger(length) || length < 1) fail("chunk_metadata");
+  return length;
+}
+
 function snapshotVerifiedBundle(value) {
   try {
     const rawBundle = requireDataProperty(value, "bundle", "chunk_metadata");
@@ -448,14 +472,8 @@ function snapshotVerifiedBundle(value) {
       bundle,
       bundleSha256,
       receiptSha256,
-      bundleBytes: new Uint8Array(requireByteSequence(
-        requireDataProperty(value, "bundleBytes", "chunk_metadata"),
-        "chunk_metadata",
-      )),
-      receiptBytes: new Uint8Array(requireByteSequence(
-        requireDataProperty(value, "receiptBytes", "chunk_metadata"),
-        "chunk_metadata",
-      )),
+      bundleLength: verifiedByteLength(value, "bundleBytes"),
+      receiptLength: verifiedByteLength(value, "receiptBytes"),
     };
   } catch (error) {
     rethrowReviewedOrFail(error, "chunk_metadata");
@@ -910,8 +928,7 @@ export function createLocalExportSetVerifier(options = {}) {
     });
     logical.update("app-usagemonitor/export-set-logical-records/v1\0");
     let priorLast = null;
-    let priorBundle = null;
-    let priorCount = 0;
+    let prior = null;
     let diagnostics = null;
     let actualDecodedBytes = 0;
     let actualEncodedBytes = 0;
@@ -930,15 +947,15 @@ export function createLocalExportSetVerifier(options = {}) {
         if (
           bundle.bundleId !== entry.bundleId
           || verified.bundleSha256 !== entry.bundleSha256
-          || verified.bundleBytes.byteLength !== entry.bundleBytes
+          || verified.bundleLength !== entry.bundleBytes
           || verified.receiptSha256 !== entry.receiptSha256
-          || verified.receiptBytes.byteLength !== entry.receiptBytes
+          || verified.receiptLength !== entry.receiptBytes
           || stableJson(bundle.recordCounts) !== stableJson(entry.recordCounts)
         ) {
           fail("chunk_metadata");
         }
-        actualDecodedBytes += verified.bundleBytes.byteLength;
-        actualReceiptBytes += verified.receiptBytes.byteLength;
+        actualDecodedBytes += verified.bundleLength;
+        actualReceiptBytes += verified.receiptLength;
         if (isCompressedExportSetManifestVersion(manifest.schemaVersion)) {
           actualEncodedBytes += entry.artifactBytes;
         }
@@ -957,12 +974,15 @@ export function createLocalExportSetVerifier(options = {}) {
           fail("chunk_diagnostics");
         }
 
+        for (const [family] of FAMILY) {
+          if (bundle.records[family].length !== bundle.recordCounts[family]) fail("chunk_metadata");
+        }
         const rows = chunkRecords(bundle);
         if (
-          priorBundle
+          prior
           && rows.length > 0
-          && priorCount < manifest.chunking.maximumRecordsPerChunk
-          && firstRecordFitsPriorChunk(manifest, priorBundle, rows[0])
+          && prior.total < manifest.chunking.maximumRecordsPerChunk
+          && firstRecordFitsPriorChunk(manifest, prior, rows[0])
         ) {
           fail("chunk_nonmaximal");
         }
@@ -992,8 +1012,8 @@ export function createLocalExportSetVerifier(options = {}) {
           frameDigest(logical, row.family, row.record);
           priorLast = key;
         }
-        priorBundle = bundle;
-        priorCount = rows.length;
+        // Keep only validated counts and size while reading the next chunk.
+        prior = { bytes: verified.bundleLength, total: rows.length, recordCounts: bundle.recordCounts };
       }
       if (logical.digest("hex") !== manifest.totals.logicalRecordsSha256) {
         fail("logical_digest");

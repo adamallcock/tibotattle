@@ -1,4 +1,4 @@
-import { constants, gzipSync, inflateRawSync } from "node:zlib";
+import { constants, crc32, gzipSync, inflateRawSync } from "node:zlib";
 
 export const EXPORT_GZIP_PROFILE = Object.freeze({
   contentEncoding: "gzip",
@@ -51,18 +51,6 @@ function normalizeGzipHeader(artifact) {
   artifact.fill(0, 4, 8);
   artifact[9] = 0xff;
   return artifact;
-}
-
-const CRC32_TABLE = Object.freeze(Array.from({ length: 256 }, (_, value) => {
-  let crc = value;
-  for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  return crc >>> 0;
-}));
-
-function crc32(bytes) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function assertNormalizedSingleMemberHeader(artifact) {

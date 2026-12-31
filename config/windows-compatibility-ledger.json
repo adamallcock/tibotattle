@@ -70,9 +70,9 @@
     },
     {
       "file": "test/local-collector-state.test.js",
-      "win32BranchCount": 2,
+      "win32BranchCount": 3,
       "classification": "windows-equivalent-needed",
-      "followUp": "Add a native Windows abrupt-process-termination SQLite recovery fixture."
+      "followUp": "Migration lock checks cover Windows junctions and hard links. Add a native Windows abrupt-process-termination SQLite recovery fixture."
     },
     {
       "file": "test/local-companion-data.test.js",

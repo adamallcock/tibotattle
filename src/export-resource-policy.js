@@ -25,7 +25,7 @@ export function createExportResourceGuard(options = {}) {
     ...(Object.hasOwn(options, "clock") ? {} : { clock: () => Date.now() }),
     ...(Object.hasOwn(options, "rss")
       ? {}
-      : { rss: () => process.memoryUsage().rss }),
+      : { rss: () => process.memoryUsage.rss() }),
   });
 }
 

@@ -147,7 +147,7 @@ async function completeLinePrefixBytes(handle, size, maximumLineBytes, resourceG
 
 async function hashPrefix(handle, bytes, resourceGuard) {
   const digest = createHash("sha256");
-  const buffer = allocUnsafe(256 * 1024);
+  const buffer = allocUnsafe(Math.min(bytes, 256 * 1024));
   for (let offset = 0; offset < bytes;) {
     resourceGuard.checkRuntime();
     const length = Math.min(buffer.length, bytes - offset);
@@ -853,21 +853,29 @@ function sliceClaudeTranscriptExportSourcePlans(plan, { secret } = {}) {
   }
 }
 
-function validateCursor(source, cursor) {
+function validateCursor(source, cursor, selections = null) {
   if (!cursor || cursor.schemaVersion !== CLAUDE_TRANSCRIPT_SOURCE_CURSOR_VERSION
       || cursor.sourceKey !== source.sourceKey || !safeCount(cursor.nextByte)
       || cursor.nextByte > source.prefixBytes || !Number.isSafeInteger(cursor.nextLineOrdinal)
       || cursor.nextLineOrdinal < 1 || !safeCount(cursor.nextCostOrdinal)) fail("cursor_invalid");
   if (cursor.nextCostOrdinal > 0) {
-    const selection = source.selections.find((item) => item.lineOrdinal === cursor.nextLineOrdinal);
+    const selection = selections
+      ? selections.get(cursor.nextLineOrdinal)
+      : source.selections.find((item) => item.lineOrdinal === cursor.nextLineOrdinal);
     if (!selection || cursor.nextCostOrdinal >= selection.costEventCount) fail("cursor_invalid");
   }
   return { ...cursor };
 }
 
+function sameCursor(left, right) {
+  return left.schemaVersion === right.schemaVersion && left.sourceKey === right.sourceKey
+    && left.nextByte === right.nextByte && left.nextLineOrdinal === right.nextLineOrdinal
+    && left.nextCostOrdinal === right.nextCostOrdinal;
+}
+
 async function countLinesTo(handle, bytes, resourceGuard) {
   let lines = 0;
-  const buffer = allocUnsafe(256 * 1024);
+  const buffer = allocUnsafe(Math.min(bytes, 256 * 1024));
   for (let offset = 0; offset < bytes;) {
     resourceGuard.checkRuntime();
     const length = Math.min(buffer.length, bytes - offset);
@@ -932,7 +940,7 @@ function classifyAssistantRecords(record, selection, secret) {
       // Tool calls describe the logical message, not each provider attempt.
       // Attach them once to the terminal attempt to preserve aggregate counts.
       toolClassCounts: ordinal === row.costEvents.length - 1
-        ? selection.toolClassCounts : emptyToolCounts(),
+        ? { ...selection.toolClassCounts } : emptyToolCounts(),
       sessionScopeId: deriveSessionScopeId(secret, row.sessionId),
       occurrenceMaterial: costOccurrenceMaterial(secret, selection.occurrenceMaterial, ordinal, cost.type),
     };
@@ -962,15 +970,28 @@ async function verifySource(source, handle, resourceGuard) {
   if (await hashPrefix(handle, source.prefixBytes, resourceGuard) !== source.prefixSha256) fail("source_changed");
 }
 
-async function verifyClaudeTranscriptExportSource(plan, sourceKeyValue, {
+function authorizeReadPlan(plan, key, prepared) {
+  if (!prepared) return assertPlan(plan, key);
+  const source = prepared.source;
+  if (sourceKey(key, source.path, {
+    dev: source.device, ino: source.inode, birthtimeMs: source.birthtimeMs,
+  }) !== source.sourceKey) fail("plan_invalid");
+  return plan;
+}
+
+async function verifyClaudeTranscriptExportSource(plan, sourceKeyValue, options) {
+  return verifyClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, options);
+}
+
+async function verifyClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, {
   secret, cursor = null, resourceGuard,
-} = {}) {
+} = {}, prepared = null) {
   if (!resourceGuard?.limits) fail("configuration");
   const key = normalizeSecret(secret);
   try {
-    assertPlan(plan, key);
+    authorizeReadPlan(plan, key, prepared);
     await verifyRootDirectory(plan.rootDirectory);
-    const source = plan.sources.find((item) => item.sourceKey === sourceKeyValue);
+    const source = prepared?.source ?? plan.sources.find((item) => item.sourceKey === sourceKeyValue);
     if (!source) fail("plan_invalid");
     const { handle } = await openSafeFile(source.path, source);
     try {
@@ -1002,25 +1023,37 @@ async function verifyClaudeTranscriptExportSource(plan, sourceKeyValue, {
   }
 }
 
-async function scanClaudeTranscriptExportSource(plan, sourceKeyValue, {
+async function scanClaudeTranscriptExportSource(plan, sourceKeyValue, options) {
+  return scanClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, options);
+}
+
+async function scanClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, {
   secret, cursor = null, maximumCandidateRecords = 500, resourceGuard, verifyWholePrefix = true,
-} = {}) {
+} = {}, prepared = null) {
   if (!resourceGuard?.limits || !Number.isSafeInteger(maximumCandidateRecords)
       || maximumCandidateRecords < 1 || maximumCandidateRecords > 1_000
       || typeof verifyWholePrefix !== "boolean") fail("configuration");
   const key = normalizeSecret(secret);
   try {
-    assertPlan(plan, key);
+    authorizeReadPlan(plan, key, prepared);
     await verifyRootDirectory(plan.rootDirectory);
-    const source = plan.sources.find((item) => item.sourceKey === sourceKeyValue);
+    const source = prepared?.source ?? plan.sources.find((item) => item.sourceKey === sourceKeyValue);
     if (!source) fail("plan_invalid");
-    const next = validateCursor(source, cursor ?? createClaudeTranscriptExportCursor(plan, sourceKeyValue, { secret: key }));
-    const selections = new Map(source.selections.map((selection) => [selection.lineOrdinal, selection]));
+    const next = validateCursor(source,
+      cursor ?? createClaudeTranscriptExportCursor(plan, sourceKeyValue, { secret: key }), prepared?.selections);
+    const selections = prepared?.selections
+      ?? new Map(source.selections.map((selection) => [selection.lineOrdinal, selection]));
+    if (prepared?.expectedCursor && !sameCursor(next, prepared.expectedCursor)) fail("cursor_invalid");
     resourceGuard.assertCoveredInterval(Date.parse(plan.startAt), Date.parse(plan.endAt));
     const { handle } = await openSafeFile(source.path, source);
     try {
       await verifySourceBoundary(source, handle);
       await verifyCursorBoundary(handle, next);
+      if (prepared && !prepared.expectedCursor) {
+        const lines = next.nextByte === source.prefixBytes && next.nextCostOrdinal === 0
+          ? source.prefixLineCount : await countLinesTo(handle, next.nextByte, resourceGuard);
+        if (lines !== next.nextLineOrdinal - 1) fail("cursor_invalid");
+      }
       if (verifyWholePrefix) {
         if (await hashPrefix(handle, source.prefixBytes, resourceGuard) !== source.prefixSha256) fail("source_changed");
         const cursorLineCount = next.nextByte === source.prefixBytes && next.nextCostOrdinal === 0
@@ -1093,6 +1126,56 @@ async function scanClaudeTranscriptExportSource(plan, sourceKeyValue, {
   }
 }
 
+function createPreparedClaudeTranscriptReader(plan, sourceKeyValue) {
+  const source = plan.sources[0];
+  const prepared = {
+    source,
+    selections: new Map(source.selections.map((selection) => [selection.lineOrdinal, selection])),
+    expectedCursor: null,
+  };
+  let scanning = false;
+  return Object.freeze({
+    selectedMessages: source.selectedMessages,
+    async scan({ secret, cursor, maximumCandidateRecords = 500, resourceGuard } = {}) {
+      if (scanning || !cursor) fail("cursor_invalid");
+      scanning = true;
+      try {
+        const result = await scanClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, {
+          secret, cursor, maximumCandidateRecords, resourceGuard, verifyWholePrefix: false,
+        }, prepared);
+        prepared.expectedCursor = { ...result.cursor };
+        return result;
+      } finally {
+        scanning = false;
+      }
+    },
+    verify({ secret, cursor = null, resourceGuard } = {}) {
+      return verifyClaudeTranscriptExportSourceInternal(plan, sourceKeyValue, {
+        secret, cursor, resourceGuard,
+      }, prepared);
+    },
+  });
+}
+
+// The workspace owns this reader for one file only. Its validated snapshot and
+// selection index never escape, and each call must supply the original secret.
+function prepareClaudeTranscriptWorkspaceReader(plan, sourceKeyValue, { secret } = {}) {
+  const key = normalizeSecret(secret);
+  try {
+    let owned;
+    try {
+      owned = structuredClone(plan);
+    } catch {
+      fail("plan_invalid");
+    }
+    assertPlan(owned, key);
+    if (owned.sourceCount !== 1 || owned.sources[0].sourceKey !== sourceKeyValue) fail("plan_invalid");
+    return createPreparedClaudeTranscriptReader(owned, sourceKeyValue);
+  } finally {
+    key.fill(0);
+  }
+}
+
 function summarizeClaudeTranscriptPlan(plan, { secret } = {}) {
   const key = normalizeSecret(secret);
   try {
@@ -1113,6 +1196,7 @@ return Object.freeze({
   createClaudeTranscriptExportSourcePlan,
   defaultClaudeProjectsDirectory,
   minimizeClaudeTranscriptCanonicalOccurrence,
+  prepareClaudeTranscriptWorkspaceReader,
   scanClaudeTranscriptExportSource,
   restoreClaudeTranscriptExportSourcePlan,
   sliceClaudeTranscriptExportSourcePlan,

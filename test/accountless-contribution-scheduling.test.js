@@ -103,6 +103,62 @@ test("partial uploads keep remaining work explicit until the next bounded pass",
   await scheduler.stop();
 });
 
+test("the foreground deadline starts before preference and renews on each bounded pass", async (t) => {
+  const clock = timers();
+  let elapsed = 123;
+  t.mock.method(performance, "now", () => elapsed);
+  const observed = [];
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock,
+    readPreference: async () => { elapsed += 41_000; return ready; },
+    runner: async ({ signal, syncDeadlineMonotonicMs }) => {
+      observed.push({ remaining: syncDeadlineMonotonicMs - performance.now(),
+        watchdog: [...clock.pending.values()].map(item => item.delay), aborted: signal.aborted });
+      elapsed += 229_000;
+      return { status: "partial", activationAccepted: false, chunksUploaded: 0 };
+    } });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  for (let pass = 0; pass < 3; pass++) {
+    await scheduler.runNow();
+    assert.deepEqual(observed[pass], { remaining: 229_000, watchdog: [300_000], aborted: false });
+    assert.deepEqual([...clock.pending.values()].map(item => item.delay), [60_000]);
+    assert.equal(scheduler.inspect().state, "pending");
+    assert.equal(scheduler.inspect().lastAcceptedAt, null);
+    assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+    elapsed += 60_000;
+  }
+});
+
+test("the hard watchdog still aborts a stalled runner and backs off without credit", async (t) => {
+  const clock = timers();
+  const runs = [];
+  const scheduler = createAccountlessContributionScheduler({ origin, ...clock,
+    readPreference: async () => ready, maximumPassMilliseconds: 50_000,
+    runner: (input) => new Promise((resolve) => runs.push({ ...input, resolve })),
+  });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  for (let pass = 0; pass < 2; pass++) {
+    const started = performance.now();
+    const result = scheduler.runNow();
+    await tick();
+    const run = runs[pass];
+    assert.ok(run.syncDeadlineMonotonicMs >= started + 45_000
+      && run.syncDeadlineMonotonicMs <= performance.now() + 45_000);
+    assert.deepEqual([...clock.pending.values()].map(timer => timer.delay), [50_000]);
+    [...clock.pending.values()][0].fn();
+    await result;
+    assert.equal(run.signal.aborted, true);
+    run.resolve({ status: "complete", chunksUploaded: 1 });
+    await tick();
+    assert.equal(scheduler.inspect().state, "retry_wait");
+    assert.equal(scheduler.inspectDiagnostics().lastFailureCode, "transient_failure");
+    assert.equal(scheduler.inspect().lastAcceptedAt, null);
+    assert.equal(scheduler.inspectDiagnostics().lastSuccessfulSyncAt, null);
+    assert.deepEqual([...clock.pending.values()].map(timer => timer.delay), [60_000 * 2 ** pass]);
+  }
+});
+
 test("a verified historical hold waits for the regular interval or a new publication", async () => {
   const clock = timers();
   let time = Date.parse("2026-09-22T12:00:00.000Z");

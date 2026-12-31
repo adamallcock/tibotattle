@@ -478,11 +478,11 @@
   ],
   "contractProvenance": {
     "receiptSchemaSha256": "4683a469ad0143721eedeccc026f07929f2506339aeab7c52e1312cad93f5701",
-    "resourcePolicySourceSha256": "d9748895468534062e9c8c436db75cbf5acf4ccf54f84319db37e88197627870",
+    "resourcePolicySourceSha256": "9720dc8ebbf7aa8f96a76c0e3acb0db212c1bd5e1818700332f99af32913faa8",
     "resourcePolicyValuesSha256": "3cbe7853c8f75e96912885f64ba4ad1aeb13aff8a22e4ffbd51806b27c73b418",
     "schemaModuleSha256": "9437252c19967d1baab279dd1b1dc7947bb33a1d12f42d3e4d30fff47ee3d456",
     "workloadCodeFileCount": 457,
-    "workloadCodeSha256": "f22454bd25cedf618f8214cad7040e1dbb0287f09750c287b607e43166e81ea8"
+    "workloadCodeSha256": "ab868e04f3639358cdffee901f11edc229cecc19aeec0514b1a789481ca47734"
   },
   "determinism": {
     "comparisons": {
@@ -500,8 +500,8 @@
     "projectionVersion": "g1-r7-release-deterministic-projection-v0.1",
     "runCount": 2,
     "runProjectionSha256es": [
-      "82c27fabd5aaf6f99bee9f0d99e276f8a5c49b31a9e91c9b3c12e34f5c6d1218",
-      "82c27fabd5aaf6f99bee9f0d99e276f8a5c49b31a9e91c9b3c12e34f5c6d1218"
+      "5cd228c07d5339d0c3fd9a750eeed1421cceb85fdf6f00c86f905ae2526c968b",
+      "5cd228c07d5339d0c3fd9a750eeed1421cceb85fdf6f00c86f905ae2526c968b"
     ],
     "status": "partial"
   },
@@ -822,16 +822,16 @@
       "decodedBytes": 0,
       "durablePeakRssBytes": 0,
       "encodedBytes": 0,
-      "externalPeakRssBytes": 392478720,
-      "externalRssSampleCount": 72,
+      "externalPeakRssBytes": 407846912,
+      "externalRssSampleCount": 130,
       "externalRssSampleFailureCount": 0,
       "filesystem": {
         "afterBytes": 0,
         "beforeBytes": 0,
-        "sampledHighWaterBytes": 30807742
+        "sampledHighWaterBytes": 30832731
       },
       "outputRecords": 0,
-      "parentElapsedMs": 3646,
+      "parentElapsedMs": 6563,
       "runCount": 2,
       "sourceBytes": 0,
       "sourceFiles": 0,
@@ -894,7 +894,7 @@
     }
   },
   "protocolVersion": "g1-r7-release-evidence-v0.1",
-  "receiptSha256": "705e50679093c2e2bf658262fc119e1e019123f0a9ae01af5b2b9e41565e887e",
+  "receiptSha256": "7d3bdfefc0ef13b925c1c18a367a4e434c2f107c8d3809deb35164795d25c152",
   "runtimeProvenance": {
     "architecture": "arm64",
     "elapsedClock": "parent_monotonic",

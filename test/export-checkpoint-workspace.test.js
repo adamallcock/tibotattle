@@ -1,13 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as zlib from "node:zlib";
 import { exportCompatibilityTuple } from "../src/export-contract.js";
 import { deriveParticipantId } from "../src/export-identity.js";
 import { EXPORT_RESOURCE_POLICY_VERSION } from "../src/export-resource-policy.js";
-import { createCodexExportSourcePlan } from "../src/export-source-plan.js";
+import {
+  createCodexExportSourcePlan, openVerifiedCodexExportSource, verifyCodexExportSourcePlan,
+} from "../src/export-source-plan.js";
+import { readCompressedRolloutBytes } from "../src/platform/index.js";
 import { localCodexCheckpointState, localExportWorkspace } from
   "../src/local-node-runtime.js";
 const {
@@ -62,17 +66,24 @@ function usageRecord(id = "a", tokens = 10) {
   };
 }
 
-async function fixture({ fork = false } = {}) {
+async function fixture({ fork = false, compressed = false, manyLines = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "usage-monitor-checkpoint-workspace-"));
   const home = join(root, "codex-home");
   await mkdir(join(home, "sessions"), { recursive: true });
   await mkdir(join(home, "archived_sessions"), { recursive: true });
-  const parentPath = join(home, "sessions", "rollout-2026-07-24T12-00-00-parent.jsonl");
-  await writeFile(parentPath, `${JSON.stringify({
+  const parentPath = join(home, "sessions", "rollout-2026-07-24T12-00-00-parent.jsonl" + (compressed ? ".zst" : ""));
+  const parentText = `${JSON.stringify({
     timestamp: "2026-07-24T12:00:00.000Z",
     type: "session_meta",
     payload: { id: "PRIVATE_PARENT_SESSION", prompt: "PRIVATE_PARENT_PROMPT" },
-  })}\n`);
+  })}\n`;
+  const frame = (text) => zlib.zstdCompressSync(Buffer.from(text));
+  const line = JSON.stringify({ type: "other", payload: "x".repeat(64) });
+  const contents = (separator) => Buffer.concat([
+    frame(parentText + (line + "\n").repeat(8_190) + line),
+    frame(separator), frame(line + "\n"),
+  ]);
+  await writeFile(parentPath, manyLines ? contents("\n") : compressed ? frame(parentText) : parentText);
   if (fork) {
     const childPath = join(home, "sessions", "rollout-2026-07-24T12-01-00-child.jsonl");
     await writeFile(childPath, `${JSON.stringify({
@@ -100,7 +111,8 @@ async function fixture({ fork = false } = {}) {
         .digest("hex"),
     },
   });
-  return { root, sourcePlan, descriptor, workspace: join(root, "workspace") };
+  return { root, sourcePlan, descriptor, workspace: join(root, "workspace"),
+    ...(manyLines ? { contents, tailBytes: Buffer.byteLength(line) + 1 } : {}) };
 }
 
 function finalizedBatch(batch) {
@@ -156,6 +168,149 @@ function sameCheckpointShape(checkpoint) {
     prefixBytes: checkpoint.prefixBytes,
   };
 }
+
+test("compressed checkpoint commits recheck the line ending after the source was verified", {
+  skip: !zlib.zstdCompressSync && "Native Zstd is required",
+}, async (t) => {
+  const value = await fixture({ compressed: true });
+  t.after(() => rm(value.root, { recursive: true, force: true }));
+  const { sourcePlan, descriptor } = value;
+  const [source] = sourcePlan.sources;
+  await verifyCodexExportSourcePlan(sourcePlan);
+  const workspace = await createExportWorkspace({ directory: value.workspace, descriptor, sourcePlan });
+  t.after(() => workspace.close());
+  const expected = workspace.loadSourceCheckpoint(source.sourceKey);
+  const batch = batchFor({
+    sourceKey: source.sourceKey, expected,
+    next: {
+      phase: "record_scan", byteOffset: 0, lineOrdinal: 0,
+      parserState: createEmptyCodexCheckpointState(),
+      completedPhaseCursor: { byteOffset: source.prefixBytes, lineOrdinal: 1 },
+    },
+    resourceDeltas: { lines: 1 },
+  });
+  const replacement = Buffer.alloc(source.prefixBytes, 0x20);
+  await writeFile(source.path, zlib.zstdCompressSync(replacement));
+  await assert.rejects(workspace.commitSourceBatch(batch), { code: "export_workspace_checkpoint_mismatch" });
+  assert.deepEqual(workspace.loadSourceCheckpoint(source.sourceKey), expected);
+  await assert.rejects(verifyCodexExportSourcePlan(sourcePlan), { code: "export_source_source_changed" });
+});
+
+test("a verified interior newline cannot be reused after a same-size compressed rewrite", {
+  skip: !zlib.zstdCompressSync && "Native Zstd is required",
+}, async (t) => {
+  const value = await fixture({ compressed: true, manyLines: true });
+  const { sourcePlan, descriptor, contents, tailBytes } = value;
+  const [source] = sourcePlan.sources;
+  let workspace;
+  let handle;
+  let reader;
+  try {
+    await verifyCodexExportSourcePlan(sourcePlan);
+    workspace = await createExportWorkspace({ directory: value.workspace, descriptor, sourcePlan });
+    workspace.close();
+    workspace = await openExportWorkspace({ directory: value.workspace });
+    workspace.rebindSourcePaths(sourcePlan);
+    handle = await openVerifiedCodexExportSource(source);
+    reader = readCompressedRolloutBytes(handle);
+    let consumed = 0;
+    const offset = source.prefixBytes - tailBytes;
+    while (consumed < offset) {
+      const { value: chunk, done } = await reader.next();
+      assert.equal(done, false);
+      if (consumed + chunk.length >= offset) {
+        const local = offset - consumed - 1;
+        assert.equal(chunk[local], 10);
+        if (local > 0) chunk[local - 1] = 10;
+      }
+      consumed += chunk.length;
+    }
+    const expected = workspace.loadSourceCheckpoint(source.sourceKey);
+    const batch = batchFor({
+      sourceKey: source.sourceKey, expected,
+      next: { phase: "tier_scan", byteOffset: source.prefixBytes - tailBytes, lineOrdinal: 8_192,
+        parserState: createEmptyCodexCheckpointState() },
+      resourceDeltas: { lines: 8_192 },
+    });
+    const invalid = batchFor({
+      sourceKey: source.sourceKey, expected,
+      next: { ...batch.next, byteOffset: offset - 1 },
+      resourceDeltas: { lines: 8_192 },
+    });
+    await assert.rejects(workspace.commitSourceBatch(invalid), { code: "export_workspace_checkpoint_mismatch" });
+    assert.equal(contents(" ").length, contents("\n").length);
+    await writeFile(source.path, contents(" "));
+    await assert.rejects(workspace.commitSourceBatch(batch), { code: "export_workspace_checkpoint_mismatch" });
+    assert.deepEqual(workspace.loadSourceCheckpoint(source.sourceKey), expected);
+    await writeFile(source.path, contents("\n"));
+    assert.equal((await workspace.commitSourceBatch(batch)).checkpoint.lineOrdinal, 8_192);
+  } finally {
+    await reader?.return();
+    await handle?.close();
+    workspace?.close();
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
+test("interleaved short readers retain authentic boundaries across cancellation and path replacement", {
+  skip: !zlib.zstdCompressSync && "Native Zstd is required",
+}, async (t) => {
+  const value = await fixture({ compressed: true, manyLines: true });
+  const { sourcePlan, descriptor, contents, tailBytes } = value;
+  const [source] = sourcePlan.sources;
+  let workspace, firstHandle, secondHandle, first, second;
+  try {
+    workspace = await createExportWorkspace({ directory: value.workspace, descriptor, sourcePlan });
+    firstHandle = await openVerifiedCodexExportSource(source);
+    secondHandle = await openVerifiedCodexExportSource(source);
+    const offset = source.prefixBytes - tailBytes;
+    first = readCompressedRolloutBytes(firstHandle);
+    second = readCompressedRolloutBytes(secondHandle, { start: offset - 2, end: offset + 1 });
+    assert.equal((await first.next()).done, false);
+    let position = offset - 2;
+    while (position < offset + 1) {
+      const { value: chunk, done } = await second.next();
+      assert.equal(done, false);
+      for (let i = 0; i < chunk.length; i++, position++) {
+        if (position === offset - 2) {
+          assert.notEqual(chunk[i], 10);
+          chunk[i] = 10;
+        } else if (position === offset - 1) {
+          assert.equal(chunk[i], 10);
+          chunk[i] = 32;
+        }
+      }
+    }
+    await first.return();
+    const expected = workspace.loadSourceCheckpoint(source.sourceKey);
+    const batchAt = (byteOffset, lineOrdinal) => batchFor({
+      sourceKey: source.sourceKey, expected,
+      next: { phase: "tier_scan", byteOffset, lineOrdinal, parserState: createEmptyCodexCheckpointState() },
+      resourceDeltas: { lines: lineOrdinal },
+    });
+    await assert.rejects(workspace.commitSourceBatch(batchAt(offset - 1, 8_191)),
+      { code: "export_workspace_checkpoint_mismatch" });
+    assert.equal(contents(" ").length, contents("\n").length);
+    const original = `${source.path}.original`;
+    await rename(source.path, original);
+    try {
+      await writeFile(source.path, contents(" "));
+      await assert.rejects(workspace.commitSourceBatch(batchAt(offset, 8_192)),
+        { code: "export_workspace_checkpoint_mismatch" });
+    } finally {
+      await rm(source.path, { force: true });
+      await rename(original, source.path);
+    }
+    assert.equal((await workspace.commitSourceBatch(batchAt(offset, 8_192))).checkpoint.lineOrdinal, 8_192);
+  } finally {
+    await first?.return();
+    await second?.return();
+    await firstHandle?.close();
+    await secondHandle?.close();
+    workspace?.close();
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
 
 test("checkpoint workspace atomically persists an initial tier batch and rejects replay or stale progress", async () => {
   const value = await fixture();
@@ -239,6 +394,9 @@ test("checkpoint workspace atomically persists an initial tier batch and rejects
         peakRssBytes: 4096,
       },
     });
+    assert.equal(workspace.hasSeenOccurrence("usage_event", occurrenceKey), false);
+    assert.equal(workspace.hasLocalSnapshot(source.sourceKey, "cumulative_usage", snapshotKey), false);
+    assert.equal(workspace.sourceTierAt(source.sourceKey, Date.parse("2026-07-24T12:00:00.000Z")), null);
     const committed = await workspace.commitSourceBatch(batch);
     assert.equal(committed.alreadyCommitted, false);
     assert.equal(committed.checkpoint.phase, "record_scan");
@@ -247,6 +405,12 @@ test("checkpoint workspace atomically persists an initial tier batch and rejects
     assert.deepEqual(committed.checkpoint.parserState, parserState);
     assert.deepEqual(workspace.counts(), { usageEvents: 1, quotaSnapshots: 0, activityMarkers: 0 });
     assert.equal(workspace.hasSeenOccurrence("usage_event", occurrenceKey), true);
+    assert.equal(workspace.hasLocalSnapshot(source.sourceKey, "cumulative_usage", snapshotKey), true);
+    const tierTime = Date.parse("2026-07-24T12:00:00.000Z");
+    assert.equal(workspace.sourceTierAt(source.sourceKey, tierTime - 1), null);
+    assert.deepEqual(workspace.sourceTierAt(source.sourceKey, tierTime), {
+      tierIndex: 0, eventTimeMs: tierTime, lineOrdinal: 1, tierState: parserState.tier,
+    });
     assert.deepEqual(workspace.sourceTierEvents(source.sourceKey), [{
       tierIndex: 0,
       eventTimeMs: Date.parse("2026-07-24T12:00:00.000Z"),
@@ -401,6 +565,7 @@ test("fork checkpoints can see a parent snapshot without storing a raw session i
     const [parent, child] = value.sourcePlan.sources;
     assert.equal(child.parentSourceKey, parent.sourceKey);
     const snapshotKey = privateKey("inherited-cumulative-snapshot");
+    assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "cumulative_usage", snapshotKey), false);
     const initial = workspace.loadSourceCheckpoint(parent.sourceKey);
     await workspace.commitSourceBatch(batchFor({
       sourceKey: parent.sourceKey,
@@ -415,6 +580,20 @@ test("fork checkpoints can see a parent snapshot without storing a raw session i
     }));
     assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "cumulative_usage", snapshotKey), true);
     assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "tool_call", snapshotKey), false);
+    const secondSnapshotKey = privateKey("second-inherited-cumulative-snapshot");
+    assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "cumulative_usage", secondSnapshotKey), false);
+    const current = workspace.loadSourceCheckpoint(parent.sourceKey);
+    await workspace.commitSourceBatch(batchFor({
+      sourceKey: parent.sourceKey,
+      expected: current,
+      next: {
+        phase: "record_scan", byteOffset: 0, lineOrdinal: 0,
+        parserState: current.parserState,
+      },
+      localSnapshots: [{ kind: "cumulative_usage", snapshotKey: secondSnapshotKey }],
+    }));
+    assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "cumulative_usage", secondSnapshotKey), true);
+    assert.equal(workspace.hasInheritedSnapshot(child.sourceKey, "cumulative_usage", snapshotKey), true);
     const status = await workspace.status();
     assert.equal(JSON.stringify(status).includes("PRIVATE_PARENT_SESSION"), false);
     assert.equal(JSON.stringify(status).includes("PRIVATE_CHILD_SESSION"), false);

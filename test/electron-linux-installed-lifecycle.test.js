@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { productionElectronCandidatePlan } from '../scripts/package-electron-production.mjs';
 import { LINUX_FINAL_SCHEMA, LINUX_FINAL_SCHEMA_V2, LINUX_FINAL_SCHEMA_V3, LINUX_FINAL_SCHEMA_V4, LINUX_FINAL_SCHEMA_V5,
-  LINUX_FINAL_SCHEMA_V6, LINUX_FINAL_SCHEMA_V7, LINUX_FINAL_SCHEMA_V8, LINUX_FINAL_SCHEMA_V9, LINUX_FINAL_SCHEMA_V10, LINUX_FINAL_PREDECESSOR, LINUX_FINAL_PREDECESSOR_V2, LINUX_FINAL_PREDECESSOR_V3,
-  LINUX_FINAL_PREDECESSOR_V4, LINUX_FINAL_PREDECESSOR_V5, LINUX_FINAL_PREDECESSOR_V6, LINUX_FINAL_PREDECESSOR_V7, LINUX_FINAL_PREDECESSOR_V8,
+  LINUX_FINAL_SCHEMA_V6, LINUX_FINAL_SCHEMA_V7, LINUX_FINAL_SCHEMA_V8, LINUX_FINAL_SCHEMA_V9, LINUX_FINAL_SCHEMA_V10, LINUX_FINAL_SCHEMA_V11, LINUX_FINAL_PREDECESSOR, LINUX_FINAL_PREDECESSOR_V2, LINUX_FINAL_PREDECESSOR_V3,
+  LINUX_FINAL_PREDECESSOR_V4, LINUX_FINAL_PREDECESSOR_V5, LINUX_FINAL_PREDECESSOR_V6, LINUX_FINAL_PREDECESSOR_V7, LINUX_FINAL_PREDECESSOR_V8, LINUX_FINAL_PREDECESSOR_V9,
   resolveLinuxFinalPredecessor, validateLinuxFinalIntake, parseLinuxFinalIntake, validateLinuxFinalPackageRun,
   validateLinuxFinalPackageReceipt, validateLinuxFinalPair, linuxFinalArtifactName } from '../scripts/lib/linux-final-artifact-intake.mjs';
 import { selectLinuxFinalFuseMount, linuxFinalSandboxStatus, linuxFinalFeedRequestPath, assertLinuxFinalProcessTreeGone, assertLinuxFinalChecksumRejection,
@@ -314,6 +314,40 @@ test('036 intake v10 binds the immutable 034 AppImage and rejects older package 
   assert.throws(() => validateLinuxFinalPair({ ...next.pair, predecessorManifestSha256: older.pair.predecessorManifestSha256 }, runner));
   assert.throws(() => validateLinuxFinalPair({ ...next.pair,
     images: { ...next.pair.images, current: older.pair.images.current } }, runner));
+  assert.throws(() => validateLinuxFinalPair({ ...next.pair,
+    images: { ...next.pair.images, next: prior.pair.images.next } }, runner));
+  assert.equal(resolveLinuxFinalPredecessor(prior.intake), LINUX_FINAL_PREDECESSOR_V8);
+  assert.equal(validateLinuxFinalPair(prior.pair, runner), prior.pair);
+});
+
+test('037 intake v11 binds the immutable 036 AppImage and rejects older package and predecessor data', async () => {
+  const manifestBytes = await readFile(new URL('./fixtures/releases/v0.1.36/release-manifest.json', import.meta.url));
+  const predecessor = LINUX_FINAL_PREDECESSOR_V9;
+  assert.equal(hash(manifestBytes), predecessor.manifestSha256);
+  const manifest = JSON.parse(manifestBytes);
+  const artifact = manifest.artifacts.find(row => row.platform === 'linux' && row.architecture === 'x64' && row.format === 'appimage');
+  assert.equal(manifest.version, predecessor.version);
+  assert.equal(manifest.tag, `v${predecessor.version}`);
+  assert.equal(manifest.commit, predecessor.sourceRevision);
+  assert.equal(artifact.source.commit, predecessor.sourceRevision);
+  assert.deepEqual([artifact.fileName, artifact.version, artifact.sha256, artifact.bytes],
+    [predecessor.file, predecessor.version, predecessor.sha256, predecessor.bytes]);
+
+  const next = fixture({ schemaVersion: LINUX_FINAL_SCHEMA_V11, version: '0.1.37', buildNumber: '2026123001' });
+  const prior = fixture({ schemaVersion: LINUX_FINAL_SCHEMA_V10, version: '0.1.36', buildNumber: '2026122801' });
+  assert.equal(validateLinuxFinalIntake(next.intake), next.intake);
+  assert.equal(resolveLinuxFinalPredecessor(next.intake), predecessor);
+  assert.equal(validateLinuxFinalPackageReceipt(next.receipt, next.intake, next.sourceBytes), next.receipt);
+  assert.equal(validateLinuxFinalPair(next.pair, runner), next.pair);
+  for (const patch of [{ schemaVersion: LINUX_FINAL_SCHEMA_V10 }, { version: '0.1.36' },
+    { buildNumber: '2026122801' }, { buildNumber: '2026123002' }, { buildNumber: 2026123001 },
+    { sourceCandidate: prior.intake.sourceCandidate }]) {
+    assert.throws(() => validateLinuxFinalIntake({ ...next.intake, ...patch }));
+  }
+  assert.throws(() => validateLinuxFinalPackageReceipt(prior.receipt, next.intake, prior.sourceBytes));
+  assert.throws(() => validateLinuxFinalPair({ ...next.pair, predecessorManifestSha256: prior.pair.predecessorManifestSha256 }, runner));
+  assert.throws(() => validateLinuxFinalPair({ ...next.pair,
+    images: { ...next.pair.images, current: prior.pair.images.current } }, runner));
   assert.throws(() => validateLinuxFinalPair({ ...next.pair,
     images: { ...next.pair.images, next: prior.pair.images.next } }, runner));
   assert.equal(resolveLinuxFinalPredecessor(prior.intake), LINUX_FINAL_PREDECESSOR_V8);

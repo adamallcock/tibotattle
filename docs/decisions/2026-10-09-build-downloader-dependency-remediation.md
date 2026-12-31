@@ -54,9 +54,9 @@ an unsupported custom Got option.
 
 ## December 11 build dependency updates
 
-The root lock selects cross-spawn **7.1.2**, minimatch **11.0.12** on the
+The December 11 lock selected cross-spawn **7.1.2**, minimatch **11.0.12** on the
 existing builder and universal overrides, glob **14.0.9**, and tar **8.1.7**.
-The lock retains builder **26.15.7** and its transport patch. The published
+It retained builder **26.15.7** and its transport patch. The published
 advisory ranges for glob and tar require newer major versions of those
 packages. [Glob advisory](https://osv.dev/vulnerability/GHSA-c6wh-w8c3-cv3g)
 and [tar advisory](https://osv.dev/vulnerability/GHSA-7c32-79xj-j3jp).
@@ -76,6 +76,41 @@ Qualify these patches from a fresh checkout-local `node_modules`. An
 incremental pnpm install over the earlier tree resolved the patched node-gyp
 snapshot but retained its previous source file. The fresh frozen install and
 loopback header test exercise the actual applied patch.
+
+## December 30 dependency refresh
+
+The existing builder, Electron Universal and glob overrides now select
+[minimatch 11.0.25](https://github.com/advisories/GHSA-p9q2-3w37-w9wr).
+The builder and node-gyp use [tar 8.2.3](https://github.com/isaacs/node-tar/releases/tag/v8.2.3).
+It includes the fixes for [extraction](https://github.com/advisories/GHSA-4fq2-59rh-c7cw),
+[Windows paths](https://github.com/advisories/GHSA-q375-c72j-q2hj) and the
+[follow-up affecting 8.2.0 and 8.2.1](https://github.com/advisories/GHSA-h4px-73qx-fmc4).
+Keep the header checksum adapter and test it after a fresh frozen install.
+
+The Cloud Run and database test packages have their own npm locks. Each
+uses the same scoped glob override and resolves
+[@grpc/grpc-js 1.14.7](https://github.com/advisories/GHSA-f596-whhp-79r4)
+within the existing connector and Google API client ranges. Recheck both
+with clean npm installs when changing these versions.
+
+## December 31 dependency refresh
+
+The ASAR crawler and the two Google Cloud package locks use glob **15.0.20**
+with minimatch **11.0.31**. Keep the existing ASAR adapter and its sorted
+output when testing the new major version. The update covers the upstream
+[child matching](https://github.com/advisories/GHSA-ph72-6qx5-m2gq) and
+[ignore handling](https://github.com/advisories/GHSA-w4g8-mp59-hhc3) fixes.
+
+The root lock selects [js-yaml **4.3.3**](https://github.com/advisories/GHSA-2xrw-5p2q-h55j).
+The packaged Electron updater includes this library. Verify the installed
+files against the registry archive and update the reviewed runtime digest
+together with the lock.
+
+The separate Worker development lock uses ws **8.23.4** for
+[frame parsing](https://github.com/advisories/GHSA-25qv-j4h4-x525),
+[decompression](https://github.com/advisories/GHSA-8862-65x6-997w),
+[buffer retention](https://github.com/advisories/GHSA-rx28-c24h-x234)
+and [frame parser exceptions](https://github.com/advisories/GHSA-w7p6-25gg-jppr).
 
 ## Permanent validation boundary
 

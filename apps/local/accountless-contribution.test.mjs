@@ -39,6 +39,7 @@ for (const mode of ["laboratory", "production", "rehearsal"]) test(`${mode} comp
   }
   let enabled = true;
   let calls = 0;
+  let deadline;
   const host = attachAccountlessParentChannel({ channel: parent, backend: {}, readPreference: async () => ({
     available: true, current: true, enabled, policyVersion: "accountless-opt-out-v1", destinationOrigin: origin,
   }) });
@@ -51,6 +52,7 @@ for (const mode of ["laboratory", "production", "rehearsal"]) test(`${mode} comp
     schedulerOptions: { setTimer: () => 1, clearTimer: () => {} },
     runner: async (options) => {
       calls++;
+      deadline = options.syncDeadlineMonotonicMs;
       assert.equal(options.laboratory, mode === "laboratory");
       assert.equal(options.production, mode === "production");
       assert.equal(options.rehearsal, mode === "rehearsal");
@@ -62,9 +64,11 @@ for (const mode of ["laboratory", "production", "rehearsal"]) test(`${mode} comp
       return { status: "complete", chunksUploaded: 1 };
     },
   });
+  const started = performance.now();
   selected.start();
   await selected.runNow();
   assert.equal(calls, 1);
+  assert.ok(deadline >= started + 270_000 && deadline <= performance.now() + 270_000);
   enabled = false;
   host.invalidate();
   await new Promise((resolve) => setImmediate(resolve));

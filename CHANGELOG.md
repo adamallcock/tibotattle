@@ -37,6 +37,18 @@ remains accountable for release wording, validation, signing, and publication.
 
 ## [Unreleased]
 
+## [0.1.37](./release-notes/0.1.37.md) - 2026-12-31
+
+**Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.37) ·
+[annotated source tag](https://github.com/adamallcock/tibotattle/tree/v0.1.37) ·
+[changes since 0.1.36](https://github.com/adamallcock/tibotattle/compare/v0.1.36...v0.1.37)
+
+- Include local preparation in the community sync time limit so a large
+  history check can save its progress and resume sooner. Recheck earlier
+  days when the local index changes.
+- Read all parts of a compressed Codex log when several Zstandard frames are joined together. Reduce repeated work when checking large local exports.
+- Fix a startup failure when two processes try to import the same older local history.\n- Update dependencies used to prepare installers and connect to Cloud SQL.
+
 ## [0.1.36](./release-notes/0.1.36.md) - 2026-12-28
 
 **Provenance:** [GitHub release](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36) ·

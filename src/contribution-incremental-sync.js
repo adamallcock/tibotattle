@@ -727,6 +727,7 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
     requestTimeoutMilliseconds = DEFAULT_REQUEST_TIMEOUT_MILLISECONDS,
     activationTimeoutMilliseconds = requestTimeoutMilliseconds,
     maximumDurationMilliseconds = 60_000, now = Date.now,
+    syncDeadlineMonotonicMs = undefined,
     createV11Envelope = createTelemetryV11Envelope,
     createV12Envelope = createTelemetryV12Envelope,
     runV11Sync = runTelemetryV11Sync,
@@ -759,6 +760,8 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
       || activationTimeoutMilliseconds > MAXIMUM_REQUEST_TIMEOUT_MILLISECONDS
       || !Number.isSafeInteger(maximumDurationMilliseconds) || maximumDurationMilliseconds < 1
       || maximumDurationMilliseconds > 300_000
+      || (syncDeadlineMonotonicMs !== undefined
+        && (!Number.isFinite(syncDeadlineMonotonicMs) || syncDeadlineMonotonicMs < 0))
       || (signal !== undefined && !(signal instanceof AbortSignal))) fail("invalid_configuration");
   let database = null;
   let preparation = null;
@@ -787,6 +790,13 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
       ...(stateFile === undefined ? {} : { stateFile }), expectedOrigin: selectedOrigin,
       operation: async (secret, device) => {
         try {
+          // Local preparation can consume much of a foreground pass. Start
+          // the protocol with the remaining time so it can checkpoint and
+          // yield normally before the outer watchdog aborts the runner.
+          const maxDurationMs = successor && syncDeadlineMonotonicMs !== undefined
+            ? Math.min(maximumDurationMilliseconds, Math.floor(syncDeadlineMonotonicMs - performance.now()))
+            : maximumDurationMilliseconds;
+          if (maxDurationMs < 1) interrupt("interrupted", { retryable: true });
           let envelopeKey = null;
           let envelopeKeyFailure = null;
           const result = await runSync({
@@ -798,7 +808,7 @@ export async function runIncrementalContributionSyncOnce(options = {}) {
             days: preparation.days, fetchImpl: fetch, signal, clock: now,
             preparePublication: preparation.preparePublication,
             progressStore: progress,
-            maxChunks: maximumChunks, maxDurationMs: maximumDurationMilliseconds,
+            maxChunks: maximumChunks, maxDurationMs,
             requestTimeoutMs: requestTimeoutMilliseconds,
             ...(successor ? { activationTimeoutMs: activationTimeoutMilliseconds } : {}),
             readDay: async (day, { binding, activationTime }) => {

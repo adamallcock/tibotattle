@@ -89,7 +89,7 @@ export async function* readBoundedUtf8LineEntries(path, {
   } : callerOwnedHandle ? {
     async *[Symbol.asyncIterator]() {
       let position = startByte;
-      const scratch = Buffer.allocUnsafe(highWaterMark);
+      const scratch = Buffer.allocUnsafe(Math.min(highWaterMark, maximumTotalBytes - position));
       while (position < maximumTotalBytes) {
         throwIfAborted(signal);
         const remaining = maximumTotalBytes === Number.POSITIVE_INFINITY

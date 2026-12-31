@@ -223,7 +223,8 @@ export function createLocalAccountlessContribution({
   scheduler = createAccountlessContributionScheduler({
     ...schedulerOptions, origin,
     readPreference: bridge.readPreference,
-    runner: ({ signal }) => runner({ laboratory, rehearsal, production, origin, indexFile,
+    runner: ({ signal, syncDeadlineMonotonicMs }) => runner({ laboratory, rehearsal, production, origin, indexFile,
+      syncDeadlineMonotonicMs,
       negotiateSuccessors: true,
       stateFile: join(stateRoot, "accountless-device-binding-v1.json"),
       progressFile: join(stateRoot, "private", "accountless-upload-progress-v1.json"),

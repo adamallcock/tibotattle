@@ -395,7 +395,10 @@ async function resolveExportSourcePlanBundle(inputBundle, {
   const verificationGuard = combinedPlanGuard(resourceGuard);
   let source = "codex";
   try {
-    await verifyCodexExportSourcePlan(bundle.codexPlan, { resourceGuard: verificationGuard });
+    // Retain the verified source objects through both checkpoint phases.
+    // The controller's ordinal annotations stay off the frozen bundle.
+    const sourcePlan = structuredClone(bundle.codexPlan);
+    await verifyCodexExportSourcePlan(sourcePlan, { resourceGuard: verificationGuard });
     if (bundle.collectorPlan !== null) {
       source = "collector";
       await verifyCodexCollectorExportSourcePlan(bundle.collectorPlan, { resourceGuard: verificationGuard });
@@ -432,9 +435,7 @@ async function resolveExportSourcePlanBundle(inputBundle, {
     assertBundleEnvelope(inputBundle);
     resourceGuard.observeSourcePlan(totals.sourceFiles, totals.sourceBytes);
     return {
-      // The controller annotates rolloutInfo with a workspace-local ordinal.
-      // Keep those annotations out of the reusable hash-bound capability.
-      sourcePlan: structuredClone(bundle.codexPlan),
+      sourcePlan,
       ...workspacePlans,
       collectorPath: bundle.collectorPlan?.path ?? null,
       claudeStateDirectory: bundle.claudeStatusPlan?.stateDirectory ?? null,

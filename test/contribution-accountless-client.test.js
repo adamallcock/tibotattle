@@ -1380,6 +1380,34 @@ test("successor pass and activation defaults respect explicit caller limits", as
   }
 });
 
+test("only the negotiated successor receives the scheduler's monotonic deadline", async () => {
+  for (const successor of [false, true]) {
+    let selected;
+    const syncDeadlineMonotonicMs = performance.now() + 215_000;
+    const result = await runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      negotiateSuccessors: true, syncDeadlineMonotonicMs, maximumDurationMilliseconds: 20_000,
+      enroll: async () => ({}), claimOwnership: async () => ownershipReceipt(),
+      fetchImpl: async () => jsonResponse(successorCapabilities({ lifecycle: successor ? "accepted" : "staged", granted: successor })),
+      runIncrementalSync: async (options) => { selected = options; return { status: "complete" }; },
+    }));
+    assert.equal(result.status, "complete");
+    assert.equal(selected.maximumDurationMilliseconds, 20_000);
+    assert.equal(Object.hasOwn(selected, "syncDeadlineMonotonicMs"), successor);
+    if (successor) assert.equal(selected.syncDeadlineMonotonicMs, syncDeadlineMonotonicMs);
+    assert.equal(Object.hasOwn(result, "syncDeadlineMonotonicMs"), false);
+  }
+});
+
+test("malformed monotonic deadlines cannot start an accountless pass", async () => {
+  let calls = 0;
+  for (const syncDeadlineMonotonicMs of [null, -1, NaN, Infinity, "1000", {}]) {
+    await assert.rejects(runAccountlessContributionSyncOnce(renewalRunnerOptions({
+      syncDeadlineMonotonicMs, readPreference: async () => { calls++; return preference(); },
+    })), isClientError("invalid_configuration"));
+  }
+  assert.equal(calls, 0);
+});
+
 test("invalid activation timeout overrides are rejected before any network activity", async () => {
   for (const activationTimeoutMilliseconds of [null, 0, 999, 300_001, 1.5, "105000"]) {
     await assert.rejects(runAccountlessContributionSyncOnce(renewalRunnerOptions({

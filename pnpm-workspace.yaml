@@ -3,18 +3,19 @@ packages:
 
 overrides:
   app-builder-lib@26.15.7>@electron/get: 5.1.0
-  app-builder-lib@26.15.7>minimatch: 11.0.12
-  app-builder-lib@26.15.7>tar: 8.1.7
-  '@electron/asar@3.4.1>glob': 14.0.9
-  '@electron/universal@2.0.3>minimatch': 11.0.12
+  app-builder-lib@26.15.7>minimatch: 11.0.25
+  app-builder-lib@26.15.7>tar: 8.2.3
+  '@electron/asar@3.4.1>glob': 15.0.20
+  '@electron/universal@2.0.3>minimatch': 11.0.25
   '@electron/get@5.1.0>undici': 7.30.1
   brace-expansion@1.1.18: 1.1.21
   brace-expansion@2.1.4: 2.1.7
   brace-expansion@5.0.9: 5.0.12
   cross-spawn@7: 7.1.2
   fast-uri: 3.1.9
-  glob@14.0.9>minimatch: 11.0.12
-  node-gyp@12.4.0>tar: 8.1.7
+  glob@15.0.20>minimatch: 11.0.31
+  js-yaml@4: 4.3.3
+  node-gyp@12.4.0>tar: 8.2.3
   plist@3.1.0: 5.0.1
   semver@5: 5.7.3
   semver@7: 7.8.6

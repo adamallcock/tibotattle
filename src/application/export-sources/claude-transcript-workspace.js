@@ -17,9 +17,8 @@ const {
   ClaudeTranscriptExportSourceError,
   createClaudeTranscriptExportCursor,
   createClaudeTranscriptExportSourcePlan,
-  scanClaudeTranscriptExportSource,
+  prepareClaudeTranscriptWorkspaceReader,
   sliceClaudeTranscriptExportSourcePlans,
-  verifyClaudeTranscriptExportSource,
 } = claudeTranscriptExport;
 
 const CLAUDE_TRANSCRIPT_WORKSPACE_SOURCE_VERSION = "claude-transcript-workspace-source-v0.1";
@@ -178,25 +177,28 @@ async function populateClaudeTranscriptWorkspaceSources({
     for (const source of sources) {
       if (source.binding.kind !== "file_prefix"
           || source.parserVersion !== CLAUDE_TRANSCRIPT_SOURCE_CURSOR_VERSION) fail("source_integrity");
-      const privatePlan = loadPrivatePlan(workspace, source, projectsDirectory);
+      let privatePlan = loadPrivatePlan(workspace, source, projectsDirectory);
+      let reader;
       for (;;) {
         const checkpoint = workspace.loadSupplementalSourceCheckpoint(source.sourceKey);
         if (checkpoint.status === "complete") break;
+        if (!reader) {
+          reader = prepareClaudeTranscriptWorkspaceReader(privatePlan, source.sourceKey, { secret });
+          privatePlan = null;
+        }
         const cursor = parseCursor(checkpoint.cursorJson, source.sourceKey);
         const before = resourceGuard.durableSnapshot();
         let scanned;
-        if (privatePlan.sources[0].selectedMessages === 0) {
-          const verified = await verifyClaudeTranscriptExportSource(privatePlan, source.sourceKey, {
-            secret, resourceGuard,
-          });
+        if (reader.selectedMessages === 0) {
+          const verified = await reader.verify({ secret, resourceGuard });
           scanned = { candidates: [], cursor: verified.cursor, complete: true };
         } else {
-          scanned = await scanClaudeTranscriptExportSource(privatePlan, source.sourceKey, {
-            secret, cursor, maximumCandidateRecords: maximumRecords, resourceGuard, verifyWholePrefix: false,
+          scanned = await reader.scan({
+            secret, cursor, maximumCandidateRecords: maximumRecords, resourceGuard,
           });
         }
-        if (scanned.complete && privatePlan.sources[0].selectedMessages > 0) {
-          await verifyClaudeTranscriptExportSource(privatePlan, source.sourceKey, {
+        if (scanned.complete && reader.selectedMessages > 0) {
+          await reader.verify({
             secret, cursor: scanned.cursor, resourceGuard,
           });
         }
