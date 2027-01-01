@@ -1,18 +1,44 @@
 ---
 title: Platform support and qualification
-date: 2026-12-23
+date: 2026-12-28
 type: reference
 status: maintained
 ---
 
 # Platform support and qualification
 
-[TiboTattle 0.1.34](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34)
+[TiboTattle 0.1.36](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36)
 ships Electron installers for macOS Apple silicon, macOS Intel, Windows x64 and
 Linux x86_64. [Current status](../current-status.md) ·
-[0.1.34 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.34/release-manifest.json)
+[0.1.36 artifact hashes and assurances](https://github.com/adamallcock/tibotattle/releases/download/v0.1.36/release-manifest.json)
 
 ## Status matrix
+
+### 0.1.36 artifact qualification
+
+[Build 2026122801](https://github.com/adamallcock/tibotattle/tree/v0.1.36)
+shipped with Mac bundle version `1044`. Both Mac disk images and apps passed
+signature verification, notarization, ticket stapling and Gatekeeper checks.
+Each clean Mac profile started offline, fetched signed catalog v3 with
+sharing disabled and reopened offline with all 49 models.
+
+| Platform | Release checks | Coverage and limits |
+| --- | --- | --- |
+| macOS 14+ Apple silicon | [Clean profile](https://github.com/adamallcock/tibotattle/actions/runs/52374019922), [credentials](https://github.com/adamallcock/tibotattle/actions/runs/52374026864) and [isolated native migration](https://github.com/adamallcock/tibotattle/actions/runs/52374034598) | A synthetic 0.1.20 profile covered Keychain continuity and refusal of invalid or locked credentials. |
+| macOS 14+ Intel | [Clean profile](https://github.com/adamallcock/tibotattle/actions/runs/52375967465) and [isolated native migration](https://github.com/adamallcock/tibotattle/actions/runs/52375983348) | Existing Keychain credentials remain unqualified on Intel. |
+| Windows x64 | [Signed installer and clean install](https://github.com/adamallcock/tibotattle/actions/runs/52371841815) and [installer replacement](https://github.com/adamallcock/tibotattle/actions/runs/52373629016) | The signed, timestamped installer replaced 0.1.34. Automatic replacement remains unqualified. |
+| Linux x86_64 | [AppImage package](https://github.com/adamallcock/tibotattle/actions/runs/52371857554) and [upgrade from 0.1.34](https://github.com/adamallcock/tibotattle/actions/runs/52372540878) | The mounted AppImage rejected an invalid checksum and passed replacement and restart using FUSE and Xvfb on a disposable runner. Live-feed replacement on a physical desktop remains unqualified. |
+
+#### Installed Mac updates through public feeds
+
+| From | Apple silicon | Intel |
+| --- | --- | --- |
+| Electron 0.1.34 | [Plan](https://github.com/adamallcock/tibotattle/actions/runs/52387900234) · [Install](https://github.com/adamallcock/tibotattle/actions/runs/52388178920) | [Plan](https://github.com/adamallcock/tibotattle/actions/runs/52387920089) · [Install](https://github.com/adamallcock/tibotattle/actions/runs/52388236175) |
+| Native 0.1.18 | [Sparkle transition](https://github.com/adamallcock/tibotattle/actions/runs/52390171497) | [Sparkle transition](https://github.com/adamallcock/tibotattle/actions/runs/52390183021) |
+
+All four upgrades preserved retained rows, preferences, salt and opt-out.
+A restart did not duplicate rows. These checks used disposable profiles.
+[Update channels and Homebrew](../receipts/2026-12-28-v0-1-36-release-publication.md#update-channels)
 
 ### 0.1.34 artifact qualification
 

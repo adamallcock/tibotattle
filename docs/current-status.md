@@ -1,24 +1,81 @@
 ---
 title: Current product and release status
-date: 2026-12-23
+date: 2026-12-30
 type: status
 status: current
-source_commit: 9ca2c1f9dece0bdf1331142ea352fb2ea57d6986
-observation_date: 2026-12-23
+source_commit: 35de035ecf32eb98ed72db00599efc9c599d5e16
+observation_date: 2026-12-30
 ---
 
 # Current product and release status
 
-TiboTattle [0.1.34](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.34)
-was published on December 23, 2026 at **05:02:20 UTC**. It was the latest
-GitHub release at independent readback.
-[Release notes](../release-notes/0.1.34.md) ·
-[Platform qualification](./reference/platform-support.md#0134-artifact-qualification) ·
-[Publication receipt](./receipts/2026-12-23-v0-1-34-release-publication.md)
+TiboTattle [0.1.36](https://github.com/adamallcock/tibotattle/releases/tag/v0.1.36)
+was published on December 28, 2026 at **20:53:56 UTC**. GitHub reported it
+as immutable and latest. The direct upgrade is from 0.1.34. The 0.1.35
+candidate stayed unpublished.
+[Release notes](../release-notes/0.1.36.md) ·
+[Platform qualification](./reference/platform-support.md#0136-artifact-qualification) ·
+[Publication receipt](./receipts/2026-12-28-v0-1-36-release-publication.md)
+
+## 0.1.36 release record
+
+All four Electron feeds, both native Mac appcasts and the Homebrew cask
+serve 0.1.36. The [download site](https://tibotattle.com/) links to the
+same four installers. On Apple silicon and Intel, the public feeds upgraded
+Electron 0.1.34 and native 0.1.18 to 0.1.36.
+[Installed update checks](./receipts/2026-12-28-v0-1-36-release-publication.md#installed-mac-updates)
+
+A detailed refresh now shows progress during discovery and rechecks what it
+can reuse after an interruption. The updated timing parser recovers eligible
+first-turn Standard, Fast and Ultrafast measurements from retained logs.
+
+If an old contribution cannot be matched safely, a compatible client and
+the service can agree on a later range. The service keeps the original
+records intact. The app shows the hold in Community and Settings and
+reports only the dates the service confirms. Sharing preferences stay
+in place. [Sharing and sync status](./user-guide.md#optional-community-contribution)
+
+The dashboard separates the last upload, activation, journal change,
+refresh and published evidence day. At the December 28 deployment the public graph
+still ended on December 18, 2026. All 456 previously published days
+matched the pre-deployment comparison. The signed catalog stayed at v3.
+At 21:37 UTC on December 28 the service had completed 134 of 456 dates
+in the historical catalog replay. Earlier verified prices remain labelled.
+[Hosted verification](./receipts/2026-12-28-v0-1-36-release-publication.md#hosted-service)
+
+### Community data on December 30, 2026
+
+At 11:14 UTC the [public daily series](https://tibotattle.com/api/v1/community/daily?from=2026-12-01&to=2026-12-30)
+reached December 30. The scheduled refresh added December 19–30 and
+revised 75 earlier days. All 456 previously published dates remained
+available. The full series had 468 dates and 7,720,652 usage events.
+May 23, 2026 was still missing.
+
+December 30 was a partial day. Public allowance estimates for the combined,
+plan and model views ran through December 29, the last complete UTC day.
+Of 76,967 events on the 12 new dates, 76,439 were fully priced and 528
+remained unpriced. The public counts do not give a reason per event.
+Earlier verified prices remain labelled while historical replay continues.
+
+### Where to start after this release
+
+Check the current revision and branch before making changes.
+
+| Work | Branch | Verified source |
+| --- | --- | --- |
+| App, companion and shared packages | [main](https://github.com/adamallcock/tibotattle/tree/main) | [v0.1.36](https://github.com/adamallcock/tibotattle/tree/v0.1.36), same tree as [#357](https://github.com/adamallcock/tibotattle/pull/357) |
+| Production API, PostgreSQL and analytics | [codex/remote-model-catalog-api](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-api) | [d33b8c2ae](https://github.com/adamallcock/tibotattle/commit/d33b8c2aeef442d00687eb4a75bcb3ea57a36062) |
+| Website and Cloudflare edge | [codex/remote-model-catalog-edge](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-edge) | [a21707884](https://github.com/adamallcock/tibotattle/commit/a2170788436b6cfc7845cbffd602fc3e164dce31) |
+
+Use the [publication runbook](./runbooks/2026-12-20-catalog-publication.md)
+and the [hosted activation runbook](./runbooks/2026-12-21-hosted-catalog-activation.md)
+before promoting a new catalog. The deployed service and main have distinct
+analytics and migration histories.
 
 ## 0.1.34 release record
 
-Install 0.1.34 to receive signed model and price updates. Stable builds
+[Version 0.1.34](../release-notes/0.1.34.md) introduced signed model
+and price updates. Stable builds
 check after startup and about every six hours, including when sharing is
 off. Offline analysis uses the last verified catalog or the built-in one.
 Estimates follow the price that applied on the event date. Missing prices
@@ -33,26 +90,11 @@ physical Linux desktop updates remain unqualified.
 
 The production API selected signed catalog v3. At 16:15 UTC on
 December 23, the hosted replay had completed 75 of 456 dates. The daily
-job continues with 381 dates pending. Usage totals, estimated amounts and
+job had 381 dates pending at that check. Usage totals, estimated amounts and
 coverage matched the pre-activation baseline. All 12 performance views
-used v3. Estimates still using earlier prices are labelled. May 23, 2026
+used v3. Earlier prices were labelled. May 23, 2026
 remained withheld.
 [Hosted replay and remaining work](./receipts/2026-12-23-v0-1-34-release-publication.md#production-verification-after-the-replay-repair)
-
-### Where to start after this release
-
-Check the running revision and current branch before making changes.
-
-| Work | Branch | Verified source |
-| --- | --- | --- |
-| App, companion and shared packages | [main](https://github.com/adamallcock/tibotattle/tree/main) | [v0.1.34](https://github.com/adamallcock/tibotattle/tree/v0.1.34), same tree as [#344](https://github.com/adamallcock/tibotattle/pull/344) |
-| Production API, PostgreSQL and analytics | [codex/remote-model-catalog-api](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-api) | [8a6f2b972](https://github.com/adamallcock/tibotattle/commit/8a6f2b972bd3d203a91629b3ad570c38635ba550) |
-| Website and Cloudflare edge | [codex/remote-model-catalog-edge](https://github.com/adamallcock/tibotattle/tree/codex/remote-model-catalog-edge) | [c3334e9ac](https://github.com/adamallcock/tibotattle/commit/c3334e9aca7a5f6605cdeac8baf38d819d7486a0) |
-
-Use the [publication runbook](./runbooks/2026-12-20-catalog-publication.md)
-and the [hosted activation runbook](./runbooks/2026-12-21-hosted-catalog-activation.md)
-before promoting a new catalog. The deployed service and main have distinct
-analytics and migration histories.
 
 ## 0.1.33 release record
 

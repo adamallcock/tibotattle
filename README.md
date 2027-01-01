@@ -295,11 +295,14 @@ TiboTattle publishes desktop installers for macOS, Windows x64 and Linux x64,
 with an operational optional hosted service. The current published version and
 user-facing history are listed in the [changelog](CHANGELOG.md) and on the
 [GitHub Releases page](https://github.com/adamallcock/tibotattle/releases).
-[Version 0.1.34](release-notes/0.1.34.md) adds signed model and price
-updates. Install it once to receive compatible catalog changes without
-another app upgrade. The app counts usage even when the price is unknown.
-When a price arrives, TiboTattle applies the rate in effect at the time
-of each event.
+[Version 0.1.36](release-notes/0.1.36.md) lets later days sync when an
+older contribution needs review. It also restores eligible first-turn speed
+measurements on a detailed refresh. It preserves your sharing choice.
+
+Signed model and price updates began in [0.1.34](release-notes/0.1.34.md).
+Compatible catalog changes arrive without another app upgrade. The app counts
+usage even when the price is unknown. When a price arrives, TiboTattle applies
+the rate in effect at the time of each event.
 
 If a model name is missing, choose **Update local usage** on the device
 that recorded the usage. TiboTattle can recover the name from retained
